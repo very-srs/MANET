@@ -1556,6 +1556,25 @@ entry. Forget also cancels a pending save for that network for the active built-
 A fresh explicit connection can save it again after association.
 Saved networks are never automatically selected just because they are nearby.
 
+The watcher listens for the saved network before it starts the client at boot,
+after the client exits, and after a completed connection loses association.
+It runs one passive scan of the reserved band, 250 ms per channel, and
+transmits nothing. A refused scan is retried once, and a radio that still
+cannot scan counts as hearing nothing. A connection request from the menu skips the check because
+it comes from a fresh scan. The result decides what happens next:
+
+| Heard | Status | Result |
+| --- | --- | --- |
+| Saved SSID from the saved BSSID | `connecting` | The client starts. It has 30 seconds to complete its join, or the status becomes `join-failed`. |
+| Saved SSID and security, other BSSIDs only | `ap-changed` | Status shows the strongest BSSID as `candidate`. **Use this access point** (`POST /api/uplink/wifi/accept`, CLI `accept`) saves it and connects with the stored password. |
+| Neither | `not-found` | No client starts. |
+
+`not-found`, `ap-changed`, and `join-failed` return the band to its mesh or AP
+role and keep the profile enabled. The result lives in
+`/run/manet-wifi-uplink/presence.json`, so the watcher exits and checks again at
+the next boot or the next connection request. Accepting a changed access point
+does not save a password that was forgotten earlier.
+
 | EUD mode | Upstream | Remaining mesh and AP roles |
 | --- | --- | --- |
 | Wired | wlan0, 2.4 GHz | HaLow and 5 GHz mesh |
@@ -1564,8 +1583,9 @@ Saved networks are never automatically selected just because they are nearby.
 | Wi-Fi | wlan1, 5 GHz | HaLow and 2.4 GHz mesh, shared EUD AP with DFS follower support |
 
 Disconnect a built-in uplink before changing the configured EUD mode.
-Auto mode retains its wired-EUD preference. A reserved uplink PHY never returns
-to mesh until disconnected. A remaining active mesh interface is required.
+Auto mode retains its wired-EUD preference. A reserved uplink PHY returns to
+mesh when disconnected, or when the presence check below gives up for the
+rest of the boot. A remaining active mesh interface is required.
 Selecting wlan0 with Wi-Fi or Auto EUD requires active HaLow. The shared AP is
 `manetap` on wlan1's PHY, uses 20 MHz, and follows the upstream channel locally.
 It does not change the mesh channel plan. The usual 5 dBm AP-only PHY cap is
@@ -1589,8 +1609,8 @@ The CLI uses `scan-plan wlan1` for the interruption check and requires
 The watcher sleeps on supplicant association/channel events, hostapd events,
 link/address changes, and local profile/policy changes. It tries hostapd CSA
 for non-DFS changes and verifies completion, with a three-second check if the
-completion event does not arrive. Losing association stops the shared AP
-before station reconnection. Pending lock, scan-repair, or AP-start work also
+completion event does not arrive. Losing a completed association stops the
+shared AP and the client, then repeats the presence check. Pending lock, scan-repair, or AP-start work also
 retries after three seconds. A healthy follower has no three-second tick.
 Service start/stop hooks cover crashes and replaced control sockets.
 Notifications and scan repair live under `/run/manet-wifi-uplink/`; the shared

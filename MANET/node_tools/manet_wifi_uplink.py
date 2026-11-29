@@ -29,6 +29,14 @@ DFS_AP_REASON = ('EUD hotspot off: the upstream uses a DFS channel. '
                  'another node for access, or choose a non-DFS upstream.')
 SAFETY_INTERVAL = 120
 RECOVERY_INTERVAL = 3
+# Passive dwell per channel in TU (mac80211 applies it as ms). The default
+# is HZ/9, 108 ms at HZ=250, barely one 102.4 TU beacon interval. 250 hears
+# at least two beacons, so one lost beacon does not hide a network.
+PRESENCE_DWELL = 250
+# Seconds a heard network has to complete association and key handshake.
+JOIN_WINDOW = 30
+# Presence results that hand the band back until the next boot or Connect.
+GAVE_UP = ('not-found', 'ap-changed', 'join-failed')
 
 
 OWN_HOTSPOT_REASON = "This network is one of this mesh's own hotspots and cannot be used as an uplink"
@@ -207,6 +215,8 @@ class WifiUplink:
         self.status_path = self.run / 'manet-wifi-uplink.json'
         self.scan_path = self.run / 'manet-wifi-scan.json'
         self.repair_path = self.events_dir / 'scan-repair.json'
+        # Runtime only: a reboot clears it, so every boot checks again.
+        self.presence_path = self.events_dir / 'presence.json'
         self.network = Path(os.environ.get('MANET_NETWORKD_DIR', '/etc/systemd/network'))
         self.hostapd = Path(os.environ.get('MANET_HOSTAPD_CONF', '/etc/hostapd/hostapd.conf'))
         self.lock = self.run / 'manet-wifi-uplink.lock'
@@ -319,15 +329,23 @@ class WifiUplink:
         """Return public local state without credentials or recovery data."""
         profile = self.profile()
         status = json.loads(text(self.status_path, '{}'))
+        gave_up = self.gave_up(profile)
         address = (self.ipv4_address(profile['iface'])
-                   if profile['enabled'] else '')
+                   if profile['enabled'] and not gave_up else '')
         if status.get('state') in ('connected', 'waiting-address'):
             status['state'] = 'connected' if address else 'waiting-address'
         status.update(enabled=profile['enabled'], iface=profile.get('iface', ''),
                       ssid=profile.get('ssid', ''), bssid=profile.get('bssid', ''),
                       security=profile.get('security', ''), choices=self.choices(), ip=address,
-                      gateway=bool(profile['enabled'] and self.radio.gateway.exists()
+                      gateway=bool(profile['enabled'] and not gave_up
+                                   and self.radio.gateway.exists()
                                    and text(self.run / 'upstream_iface') == profile['iface']))
+        status.pop('candidate', None)
+        if gave_up:
+            record = self.presence()
+            status.update(state=record['result'], connected=False)
+            if 'candidate' in record:
+                status['candidate'] = record['candidate']
         if profile.get('blocked_ssid') or is_mesh_hotspot(profile.get('ssid'), self.radio.settings()):
             status.update(enabled=False, connected=False, gateway=False, ip='',
                           state='blocked', error=OWN_HOTSPOT_REASON,
@@ -411,8 +429,12 @@ class WifiUplink:
         self.radio.set_roles(iface)
         atomic_write(self.roles / 'wifi_uplink_if', iface + '\n', mode=0o644)
 
-    def activate(self, profile):
-        """Reserve the PHY, configure DHCP and start its dedicated client."""
+    def activation_plan(self, profile):
+        """Check activation preconditions before any radio change.
+
+        Returns the PHY, its channels, whether the EUD AP shares the PHY,
+        and the rendered client configuration.
+        """
         reject_mesh_hotspot(profile['ssid'], self.radio.settings())
         iface = profile['iface']
         phy, channels = self.capabilities(iface)
@@ -429,6 +451,12 @@ class WifiUplink:
         if not survivors:
             raise ValueError('A working mesh radio must remain after enabling the uplink')
         rendered = client_config(profile, sorted(channels), settings.get('regulatory_domain', ''))
+        return phy, channels, shared, rendered
+
+    def activate(self, profile):
+        """Reserve the PHY, configure DHCP and start its dedicated client."""
+        iface = profile['iface']
+        phy, _, shared, rendered = self.activation_plan(profile)
         if not self.saved.exists():
             self.store(self.saved, {'iface': iface,
                 'ap_interface': text(self.roles / 'ap_interface'),
@@ -562,6 +590,195 @@ class WifiUplink:
         # AP policy runs after all locks are released by the caller.
         self.publish('disabled')
 
+    def now(self):
+        """Return CLOCK_BOOTTIME seconds, which keep counting in suspend."""
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+    def presence(self):
+        """Read this boot's record of the last saved-network check."""
+        return json.loads(text(self.presence_path, '{}'))
+
+    def gave_up(self, profile):
+        """True once this boot found the enabled profile's network unusable."""
+        record = self.presence()
+        return bool(profile['enabled'] and record.get('result') in GAVE_UP
+                    and record.get('save_id') == profile.get('save_id', ''))
+
+    def joining(self, profile):
+        """True while a started client has not yet completed its join."""
+        record = self.presence()
+        return (record.get('result') == 'joining'
+                and record.get('save_id') == profile.get('save_id', ''))
+
+    def attempt(self, profile):
+        """Start the join window for a client that has just started."""
+        self.store(self.presence_path, {'save_id': profile.get('save_id', ''),
+                                        'result': 'joining', 'at': self.now()})
+
+    def associated(self, iface):
+        """Report live station association, independent of DHCP.
+
+        Returns None when iw fails, so a command error is never mistaken
+        for a lost connection.
+        """
+        link = self.invoke(['iw', 'dev', iface, 'link'], optional=True)
+        if re.search(r'^\s*freq: \d+', link, re.M):
+            return True
+        return False if link.startswith('Not connected') else None
+
+    def joined(self, iface):
+        """Report a completed join, including any WPA key handshake."""
+        output = self.invoke(['wpa_cli', '-i', iface, 'status'], optional=True)
+        return 'wpa_state=COMPLETED' in output.splitlines()
+
+    def scan_rows(self, output, channels):
+        """Keep records on this band, disabling radar-unavailable channels."""
+        rows = [dict(row, dfs=channels[row['freq']]['dfs'])
+                for row in scan_records(output, self.radio.settings())
+                if row['freq'] in channels]
+        for row in rows:
+            if channels[row['freq']]['unavailable']:
+                row.update(selectable=False,
+                           reason='Channel unavailable after radar detection')
+        return rows
+
+    def listen(self, profile):
+        """Listen once on the reserved band before starting the client.
+
+        Returns 'present' when the saved access point beacons. Otherwise
+        records 'ap-changed' (same name and security, other BSSIDs only)
+        or 'not-found' for this boot and returns it. The caller holds the
+        client and role locks. The result is also saved as the scan list.
+        """
+        iface = profile['iface']
+        _, channels, shared, _ = self.activation_plan(profile)
+        if shared:
+            self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
+        with locked(self.radio.channel_lock):
+            self.withdraw(iface)
+            # A running client scans too, and the kernel refuses a second
+            # scan with EBUSY.
+            self.invoke(['systemctl', 'stop',
+                         f'manet-wifi-client@{iface}.service'], timeout=30)
+            self.invoke(['systemctl', 'stop',
+                         f'wpa_supplicant@{iface}.service'], timeout=30)
+            if self.radio.attached(iface):
+                self.invoke(['batctl', 'if', 'del', iface])
+            self.invoke(['ip', 'link', 'set', iface, 'down'])
+            self.invoke(['ip', 'link', 'set', iface, 'nomaster'])
+            self.invoke(['iw', 'dev', iface, 'set', 'type', 'managed'])
+            self.invoke(['ip', 'link', 'set', iface, 'up'])
+            # Passive: the check transmits nothing. Every selectable network
+            # broadcasts its name in each beacon. One retry covers a transient
+            # refusal. A radio that cannot scan counts as hearing nothing, so
+            # the band is never held for a check that cannot run.
+            output = ''
+            for attempt in range(2):
+                try:
+                    output = self.invoke(['iw', 'dev', iface, 'scan', 'freq',
+                                          *map(str, sorted(channels)), 'duration',
+                                          str(PRESENCE_DWELL), 'passive'], timeout=35)
+                    break
+                except RuntimeError:
+                    if not attempt:
+                        time.sleep(1)
+        rows = self.scan_rows(output, channels)
+        at = self.now()
+        self.store(self.scan_path, {'iface': iface, 'networks': rows, 'at': at})
+        named = [row for row in rows if row['ssid'] == profile['ssid']]
+        if any(row['bssid'] == profile['bssid'] for row in named):
+            return 'present'
+        # Rows are strongest first. A different security is a different
+        # network, as for saved passwords.
+        others = [row for row in named if row['selectable']
+                  and row['security'] == profile['security']]
+        record = {'save_id': profile.get('save_id', ''), 'at': at,
+                  'result': 'ap-changed' if others else 'not-found'}
+        if others:
+            record['candidate'] = {key: others[0][key] for key in
+                                   ('bssid', 'freq', 'channel', 'signal')}
+        self.store(self.presence_path, record)
+        return record['result']
+
+    def give_up(self):
+        """Return the band to its mesh/AP roles until the next boot or Connect.
+
+        The profile stays enabled and saved. The caller holds the client and
+        role locks and requests AP/gateway policy after releasing them.
+        """
+        record = self.presence()
+        self.release()
+        values = ({'candidate': record['candidate']}
+                  if 'candidate' in record else {})
+        self.publish(record['result'], connected=False, **values)
+
+    def check_join(self, profile):
+        """Give up for this boot when a heard network is not joined in time."""
+        if not self.joining(profile):
+            return False
+        if self.joined(profile['iface']):
+            self.presence_path.unlink(missing_ok=True)
+            return False
+        record = self.presence()
+        if self.now() - record.get('at', 0) < JOIN_WINDOW:
+            return False
+        self.store(self.presence_path, dict(record, result='join-failed'))
+        self.give_up()
+        return True
+
+    def join_left(self):
+        """Seconds until a pending join attempt is judged, or None."""
+        record = self.presence()
+        if record.get('result') != 'joining':
+            return None
+        return max(0.0, record.get('at', 0) + JOIN_WINDOW - self.now())
+
+    def apply(self, desired, old):
+        """Replace the profile, restoring the prior one if activation fails.
+
+        The caller holds the client and role locks.
+        """
+        try:
+            self.release()
+            desired['save_id'] = secrets.token_hex(16)
+            self.store(self.config, desired)
+            self.presence_path.unlink(missing_ok=True)
+            if desired['enabled']:
+                self.activate(desired)
+                self.attempt(desired)
+        except Exception as error:
+            try:
+                self.release()
+                self.store(self.config, old)
+                if old['enabled']:
+                    self.activate(old)
+                    self.attempt(old)
+            except Exception as recovery:
+                self.publish('recovery-failed')
+                raise RuntimeError('Wi-Fi activation and recovery failed; retry or disconnect') from recovery
+            detail = ': ' + str(error) if isinstance(error, ValueError) else ''
+            raise RuntimeError('Wi-Fi activation failed' + detail + '; previous profile restored') from error
+
+    def accept_access_point(self):
+        """Replace the saved BSSID with the one the last check heard."""
+        with locked(self.lock), locked(self.radio.role_lock):
+            old = self.profile()
+            record = self.presence()
+            candidate = record.get('candidate') or {}
+            if not (old['enabled'] and record.get('result') == 'ap-changed'
+                    and record.get('save_id') == old.get('save_id', '')
+                    and candidate.get('bssid')):
+                raise ValueError('No new access point is waiting for approval')
+            desired = validate_profile(dict(old, bssid=candidate['bssid'],
+                                            freq=candidate['freq']))
+            self.apply(desired, old)
+            # The password comes from the profile, not a new request, so a
+            # network forgotten earlier must not be saved again on success.
+            # The watcher cannot observe the join before these locks release.
+            SavedNetworks().keep_unsaved(desired, old.get('save_id', ''))
+        self.refresh_policy()
+        return self.read_status()
+
     def set_profile(self, value):
         """Apply a local admin request, restoring the prior profile on failure."""
         credentials = SavedNetworks()
@@ -586,23 +803,7 @@ class WifiUplink:
                     credentials.public()
                 except (ValueError, OSError):
                     pass
-            try:
-                self.release()
-                desired['save_id'] = secrets.token_hex(16)
-                self.store(self.config, desired)
-                if desired['enabled']:
-                    self.activate(desired)
-            except Exception as error:
-                try:
-                    self.release()
-                    self.store(self.config, old)
-                    if old['enabled']:
-                        self.activate(old)
-                except Exception as recovery:
-                    self.publish('recovery-failed')
-                    raise RuntimeError('Wi-Fi activation and recovery failed; retry or disconnect') from recovery
-                detail = ': ' + str(error) if isinstance(error, ValueError) else ''
-                raise RuntimeError('Wi-Fi activation failed' + detail + '; previous profile restored') from error
+            self.apply(desired, old)
         self.refresh_policy()
         return self.read_status()
 
@@ -753,14 +954,7 @@ class WifiUplink:
                     output = self.invoke(['iw', 'dev', iface, 'scan', 'freq',
                                           *map(str, sorted(channels)),
                                           'passive'], timeout=35)
-                    rows = [dict(row, dfs=channels[row['freq']]['dfs'])
-                            for row in scan_records(output, self.radio.settings())
-                            if row['freq'] in channels]
-                    for row in rows:
-                        if channels[row['freq']]['unavailable']:
-                            row.update(selectable=False, reason=
-                                       'Channel unavailable after radar '
-                                       'detection')
+                    rows = self.scan_rows(output, channels)
                     result = {'iface': iface, 'networks': rows,
                               'at': time.clock_gettime(time.CLOCK_BOOTTIME)}
                     # Save before any restart can fail or lose the browser.
@@ -773,7 +967,7 @@ class WifiUplink:
                 try:
                     self.restore_scan_owner()
                     profile = self.profile()
-                    if profile['enabled']:
+                    if profile['enabled'] and not self.gave_up(profile):
                         self.follow_ap(profile)
                 except (ValueError, RuntimeError, OSError,
                         subprocess.SubprocessError) as error:
@@ -900,12 +1094,18 @@ class WifiUplink:
         """Withdraw saved client roles before setup starts the remaining mesh radios."""
         with locked(self.lock), locked(self.radio.role_lock), locked(self.radio.channel_lock):
             profile = self.profile()
-            if profile['enabled'] and not is_mesh_hotspot(profile['ssid'], self.radio.settings()):
+            if (profile['enabled'] and not self.gave_up(profile)
+                    and not is_mesh_hotspot(profile['ssid'], self.radio.settings())):
                 self.withdraw(profile['iface'])
 
     def reconcile(self, *, disconnected=False):
-        """Recover saved ownership and follow events using live radio state."""
-        blocked = False
+        """Recover saved ownership and follow events using live radio state.
+
+        The client starts only after listen() hears the saved access point:
+        at boot, after a client exit, and after a completed join loses its
+        association. Otherwise the band goes back to mesh/AP use.
+        """
+        blocked = released = False
         with locked(self.lock), locked(self.radio.role_lock):
             profile = self.profile()
             if profile['enabled'] and is_mesh_hotspot(profile['ssid'], self.radio.settings()):
@@ -926,7 +1126,12 @@ class WifiUplink:
                     scan['warning'] = self.scan_warning(error)
                     self.store(self.scan_path, scan)
             profile = self.profile()
-            if profile['enabled']:
+            if self.gave_up(profile):
+                # Finish handing the band back if a release was interrupted.
+                if uplink_owner(self.roles) or self.saved.exists():
+                    self.give_up()
+                    released = True
+            elif profile['enabled']:
                 if disconnected:
                     # A loss/reconnect can be coalesced before this lock is
                     # available. It still resets a failed follower's latch.
@@ -935,14 +1140,26 @@ class WifiUplink:
                     prior.pop('dfs_attempts', None)
                     self.store(self.status_path, prior)
                 iface = profile['iface']
-                if (uplink_owner(self.roles) != iface or not self.radio.active(f'manet-wifi-client@{iface}.service')
-                        or (self.saved.exists() and json.loads(self.saved.read_text()).get('shared')
-                            and not (self.radio.sysnet / AP_VIF).exists())):
-                    self.activate(profile)
-                with locked(self.radio.channel_lock):
-                    self.withdraw(iface)
-                self.follow_ap(profile)
-        if blocked:
+                start = (uplink_owner(self.roles) != iface or not self.radio.active(f'manet-wifi-client@{iface}.service')
+                         or (self.saved.exists() and json.loads(self.saved.read_text()).get('shared')
+                             and not (self.radio.sysnet / AP_VIF).exists()))
+                # During the join window the client may associate and drop
+                # (a wrong password does this). check_join judges that case.
+                lost = (not start and not self.joining(profile)
+                        and self.associated(iface) is False)
+                if start or lost:
+                    if self.listen(profile) == 'present':
+                        self.activate(profile)
+                        self.attempt(profile)
+                    else:
+                        self.give_up()
+                        released = True
+                if not released:
+                    with locked(self.radio.channel_lock):
+                        self.withdraw(iface)
+                    self.follow_ap(profile)
+                    released = self.check_join(profile)
+        if blocked or released:
             self.refresh_policy()
 
     def watch_once(self, *, disconnected=False):
@@ -969,9 +1186,15 @@ class WifiUplink:
             return False
 
     def watch_pending(self):
-        """Exit once disabled cleanup is complete, including interrupted scans."""
-        return (self.profile()['enabled'] or self.saved.exists() or
-                bool(uplink_owner(self.roles)) or self.repair_path.exists())
+        """Exit once cleanup is complete, including interrupted scans.
+
+        A profile given up for this boot needs no watcher: the next boot or
+        a new Connect (a profile write, via the path unit) starts it again.
+        """
+        profile = self.profile()
+        return ((profile['enabled'] and not self.gave_up(profile)) or
+                self.saved.exists() or bool(uplink_owner(self.roles)) or
+                self.repair_path.exists())
 
     def watch(self):
         """Sleep on events while enabled; leave disabled wakeups to systemd.path."""
@@ -1019,6 +1242,11 @@ class WifiUplink:
                 if now >= safety_at:
                     safety_at = now + SAFETY_INTERVAL
                 delay = min(RECOVERY_INTERVAL, safety_at - now) if retry else safety_at - now
+                left = self.join_left()
+                if left is not None:
+                    # Wake to judge the join window. The floor keeps a
+                    # failing pass from spinning faster than the retry.
+                    delay = min(delay, max(left, RECOVERY_INTERVAL))
                 reasons = events.wait(delay)
                 if time.monotonic() >= safety_at:
                     reasons.add('safety')
@@ -1046,7 +1274,7 @@ def wifi_uplink_main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('status', 'set', 'scan',
                         'scan-plan', 'reconcile', 'watch', 'setup-begin',
-                        'reserve', 'forget', 'rewake'))
+                        'reserve', 'forget', 'rewake', 'accept'))
     parser.add_argument('iface', nargs='?')
     parser.add_argument('--allow-ap-stop', action='store_true')
     args = parser.parse_args()
@@ -1058,6 +1286,8 @@ def wifi_uplink_main():
         result = {'saved_networks': SavedNetworks().forget(request.get('ssid'), request.get('security'))}
     elif args.action == 'set':
         result = uplink.set_profile(json.load(sys.stdin))
+    elif args.action == 'accept':
+        result = uplink.accept_access_point()
     elif args.action == 'scan':
         result = uplink.discover(args.iface,
                                  allow_ap_stop=args.allow_ap_stop)

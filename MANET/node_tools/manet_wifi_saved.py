@@ -155,6 +155,25 @@ class SavedNetworks:
             data['completed']['builtin'] = attempt
             self.write(data)
 
+    def keep_unsaved(self, profile, previous):
+        """Carry a forgotten network's no-save state to a reused password.
+
+        Forget marks the running attempt `previous` complete and removes its
+        entry. A password that never completed has no entry either, but its
+        attempt is not marked, so it stays saveable. Open networks have no
+        saved entry and are skipped.
+        """
+        try:
+            key = network_key(profile)
+        except ValueError:
+            return
+        with self.transaction() as data:
+            if (not previous or data['completed'].get('builtin') != previous
+                    or any(network_key(row) == key for row in data['entries'])):
+                return
+            data['completed']['builtin'] = profile.get('save_id', '')
+            self.write(data)
+
     def forget(self, ssid, security):
         """Remove the saved copy without modifying the active client profile."""
         key = network_key({'ssid': ssid, 'security': security})

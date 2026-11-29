@@ -3359,8 +3359,54 @@ rebuilds baseline roles. Both provisioners enable the watcher, radio setup
 reconciles saved ownership before its final radio restarts, and the updater
 requires and activates the new helper and units.
 
-The optional follower now exits when there is no enabled profile, reserved
-radio, or pending scan repair. `manet-wifi-uplink.path` watches the private
+The client starts only after a presence check hears the saved network. The
+check runs before every client start that does not come from a new connection
+request: at boot, after the client process exits, and after a connection that
+completed its join loses association. It stops the client and any shared
+hotspot, then runs one passive scan of the reserved band with a 250 TU dwell
+per channel. mac80211's default passive dwell is HZ/9, 108 ms at HZ=250, which
+covers barely one 102.4 TU beacon interval. The longer dwell hears at least two
+beacons, so one lost beacon does not hide a network. A passive scan transmits
+nothing. Probes add nothing here because the uplink cannot select hidden
+networks, and every selectable network names itself in each beacon. A refused
+scan is retried once after a second. A radio that still cannot scan counts as
+hearing nothing, so a failing check cannot hold the band.
+
+The saved BSSID beaconing the saved SSID means present, and the client
+starts. The same SSID and security from other BSSIDs only means `ap-changed`,
+recorded with the strongest one as the candidate. Anything else is
+`not-found`, including the same name with another security, as for saved
+passwords. A started client then has 30 seconds to reach supplicant
+`COMPLETED`, or the result becomes `join-failed`. The window is judged on
+`COMPLETED`, so a wrong password that associates and drops cannot restart it.
+Loss detection uses `iw` association and applies only after a completed join,
+so rekeying and the handshake itself do not trigger a new check. Only an
+explicit `Not connected` counts as loss. A failed `iw` query leaves the link
+alone.
+
+Each give-up result releases the band through the normal release path,
+restoring the mesh role or the physical AP, and leaves the profile enabled.
+The result is stored in `/run/manet-wifi-uplink/presence.json` with the
+profile's attempt ID. A reboot clears it, and every new connection request
+creates a new attempt ID, so either one checks again. Until then, setup's
+reserve step and the watcher leave the band alone. The check stores its scan
+as the normal scan list, so the picker shows it without another scan.
+
+`ap-changed` waits for approval. `POST /api/uplink/wifi/accept` (the CLI
+`accept` action) replaces the saved BSSID and frequency with the candidate's
+and connects with the profile's existing password, through the same
+apply-and-restore path as a new selection. The browser sends no credentials.
+When Forget, or eviction, removed the network after the previous attempt
+completed, the new attempt ID is also marked complete. Reusing the profile
+password therefore cannot bring back a forgotten entry. A password whose
+previous attempt never completed stays saveable.
+The check only notices a changed BSSID. A copied BSSID passes it, and the WPA2
+or WPA3 password is what stops an impostor from completing a join. An open
+network has neither protection.
+
+The optional follower exits when there is no enabled profile, reserved
+radio, or pending scan repair, and when the enabled profile was given up
+for this boot. `manet-wifi-uplink.path` watches the private
 profile and scan-repair record and starts the service after changes. The
 boot-enabled service wants that path unit, and enabling it also enables the
 path. This keeps disabled nodes free of a resident watcher and periodic
@@ -3443,7 +3489,8 @@ busy guard so they can keep serving clients until agreement finishes.
 Association polling follows upstream channel changes every three seconds.
 For non-DFS changes, hostapd CSA is attempted first and read back on the next
 pass. An unchanged frequency causes an AP restart. A lost station association
-releases the AP's old channel context before requesting station reconnection.
+releases the AP's old channel context. After a completed join, the presence
+check then decides between reconnecting and releasing the band.
 
 The optional DFS follower patch
 adds a paired kernel/hostapd mode for the shared HT20 AP. It is enabled by the

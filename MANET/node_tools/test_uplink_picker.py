@@ -111,7 +111,7 @@ function element(id) { return elements[id] || (elements[id] = {
 }); }
 function Option(text, value) { this.text = text; this.value = value; }
 const document = {getElementById: element, querySelectorAll: () => [],
-  createElement: () => ({textContent: '', className: ''})};
+  createElement: () => ({textContent: '', className: '', dataset: {}})};
 const calls = [];
 let reply = {ok: true, networks: [], iface: 'wlan1'}, fail = false;
 function U(path) { return '/manage' + path; }
@@ -266,6 +266,47 @@ scanWifiUplink();
         self.assertIn('not the current internet', self.value("element('uplink-wifi-current').children[1].textContent"))
         self.assertEqual(self.value("element('uplink-wifi-password').value"), 'keep me')
         self.assertEqual(self.value('uplinkSelected'), 0)
+
+    def test_paused_uplink_states_explain_and_offer_no_accept(self):
+        for state, label, hint in (('not-found', 'Not found nearby', 'listens again'),
+                                   ('join-failed', 'Found, but could not join',
+                                    'Use a different password')):
+            with self.subTest(state=state):
+                status = dict(enabled=True, iface='wlan1', ssid='house', security='wpa2',
+                              bssid='02:00:00:00:00:01', freq=5180, state=state,
+                              connected=False, ip='', gateway=False)
+                self.js.evaluate('uplinkInitialized = true; reply = ' +
+                                 json.dumps({'builtin': status}) + '; loadWifiUplink();')
+                self.assertEqual(self.value("element('uplink-wifi-status').textContent"),
+                                 label + '.')
+                text = self.value("element('uplink-wifi-current').children"
+                                  ".map(c => c.textContent).join(' ')")
+                self.assertIn(hint, text)
+                self.assertEqual(self.value("element('uplink-wifi-current').children"
+                                            ".filter(c => c.dataset.action).length"), 0)
+
+    def test_changed_access_point_shows_both_bssids_and_accepts_without_credentials(self):
+        status = dict(enabled=True, iface='wlan1', ssid='house', security='wpa2',
+                      bssid='02:00:00:00:00:01', freq=5180, state='ap-changed',
+                      connected=False, ip='', gateway=False,
+                      candidate={'bssid': '02:00:00:00:00:09', 'freq': 5200,
+                                 'channel': 40, 'signal': -50})
+        self.js.evaluate('uplinkInitialized = true; reply = ' +
+                         json.dumps({'builtin': status}) + '; loadWifiUplink();')
+        self.assertEqual(self.value("element('uplink-wifi-status').textContent"),
+                         'Different access point, not connected.')
+        text = self.value("element('uplink-wifi-current').children"
+                          ".map(c => c.textContent).join(' ')")
+        for expected in ('02:00:00:00:00:09', 'channel 40', '02:00:00:00:00:01', 'trust'):
+            self.assertIn(expected, text)
+        button = self.value("element('uplink-wifi-current').children"
+                            ".find(c => c.dataset.action === 'accept-uplink-ap')")
+        self.assertEqual(button['textContent'], 'USE THIS ACCESS POINT')
+        self.js.evaluate("calls.length = 0; reply = {ok: true}; acceptUplinkAccessPoint();")
+        sent = self.value('calls[0]')
+        self.assertEqual(sent['url'], '/manage/api/uplink/wifi/accept')
+        self.assertEqual(sent['options']['method'], 'POST')
+        self.assertEqual(sent['options']['body'], '{}')
 
     def test_stale_scan_and_radio_switch_prevent_connecting(self):
         self.prepare()

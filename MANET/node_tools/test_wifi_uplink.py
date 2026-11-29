@@ -61,6 +61,13 @@ class ClientModel(SimTransition):
         self.follower_supported = False
         self.ap_start_fails = False
         self.unexpected_cac = False
+        # None keeps the default SCAN capture. A string replaces it.
+        self.scan_output = None
+        # False models a client that associates but fails its key handshake.
+        self.completes = True
+        # Scans to refuse before scanning normally, and a failing iw link.
+        self.scan_errors = 0
+        self.link_fails = False
 
     def advance_dfs(self, seconds):
         """Model FCC scans blocked for the whole lifetime of a DFS AP."""
@@ -110,12 +117,19 @@ class ClientModel(SimTransition):
         if args[:2] == ['iw', 'dev'] and args[3] == 'scan':
             if self.scan_fails:
                 raise subprocess.CalledProcessError(1, args)
+            if self.scan_errors:
+                self.scan_errors -= 1
+                raise subprocess.CalledProcessError(240, args, stderr='Device or resource busy')
             self.assert_no_ap = 'hostapd.service' not in self.sim.active
+            if self.scan_output is not None:
+                return self.scan_output
             if args[2] == 'wlan0':
                 return (SCAN.replace('5180', '2412').replace('5260', '2437')
                         .replace('5200', '2462'))
             return SCAN
         if args[:2] == ['iw', 'dev'] and args[3] == 'link':
+            if self.link_fails:
+                raise subprocess.TimeoutExpired(args, timeout)
             return f'Connected to {PROFILE["bssid"]}\n\tfreq: {self.associated}\n' if self.associated else 'Not connected.\n'
         if args == ['/usr/sbin/hostapd', '-v']:
             version = 'hostapd v' + (wifi.DFS_FOLLOW_MARKER if self.follower_supported else '2.10')
@@ -136,6 +150,8 @@ class ClientModel(SimTransition):
         if args[0] == 'wpa_cli' and args[-1] == 'status':
             if self.associated is None:
                 return 'wpa_state=SCANNING\n'
+            if not self.completes:
+                return 'wpa_state=4WAY_HANDSHAKE\n'
             profile = json.loads(Path(os.environ['MANET_WIFI_UPLINK_CONFIG']).read_text())
             return ('wpa_state=COMPLETED\nid_str=' + profile.get('save_id', '') +
                     '\nbssid=' + profile.get('bssid', '') + '\n')
@@ -1192,6 +1208,262 @@ class WatcherRewakeTests(unittest.TestCase):
     def test_unit_rewakes_after_the_watcher_exits(self):
         unit = (Path(__file__).parents[1] / 'systemd/manet-wifi-uplink.service').read_text()
         self.assertIn('ExecStopPost=/usr/local/bin/manet_wifi_uplink.py rewake\n', unit)
+
+
+class PresenceTests(UplinkHarness):
+    """Start the client only for a saved network that is beaconing nearby."""
+
+    def joined(self, profile=None):
+        """Connect, associate and complete the join window."""
+        self.choose(profile)
+        self.model.associated = (profile or PROFILE)['freq']
+        self.uplink.reconcile()
+        self.assertFalse(self.uplink.presence_path.exists())
+
+    def boot(self, scan=None):
+        """Power-cycle: /run is cleared and no client or hotspot is running."""
+        for path in (self.uplink.status_path, self.uplink.presence_path,
+                     self.uplink.scan_path):
+            path.unlink(missing_ok=True)
+        for unit in ('manet-wifi-client@wlan0.service', 'manet-wifi-client@wlan1.service',
+                     'hostapd.service'):
+            self.radio.active.discard(unit)
+        if (self.root / 'net/manetap').exists():
+            shutil.rmtree(self.root / 'net/manetap')
+        self.model.associated = None
+        self.model.ap_state = ''
+        self.model.scan_output = scan
+
+    def scans(self):
+        return [c for c in self.radio.calls if re.match(r'iw dev wlan\d scan', c)]
+
+    def test_boot_listens_passively_with_long_dwell_before_client_starts(self):
+        self.joined()
+        self.boot()
+        calls = len(self.radio.calls)
+        self.uplink.reconcile()
+        new = self.radio.calls[calls:]
+        scan = next(i for i, c in enumerate(new) if c.startswith('iw dev wlan1 scan'))
+        start = new.index('systemctl restart manet-wifi-client@wlan1.service')
+        self.assertLess(scan, start)
+        self.assertEqual(new[scan], 'iw dev wlan1 scan freq 5180 5200 5260 5280 '
+                                    'duration 250 passive')
+        self.assertIn('manet-wifi-client@wlan1.service', self.radio.active)
+        self.assertTrue(self.uplink.joining(self.uplink.profile()))
+        # The check doubles as a fresh scan list for the menu.
+        self.assertEqual(self.uplink.read_status()['scan']['networks'][0]['ssid'], 'house')
+
+    def test_absent_network_at_boot_restores_hotspot_and_stops_watching(self):
+        self.joined()
+        self.boot(scan='')
+        self.uplink.reconcile()
+        status = self.uplink.read_status()
+        self.assertEqual(status['state'], 'not-found')
+        self.assertTrue(status['enabled'])
+        self.assertFalse(status['connected'])
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertFalse(self.uplink.saved.exists())
+        self.assertIn('interface=wlan1', (self.root / 'hostapd.conf').read_text())
+        self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
+        self.assertFalse((self.root / 'net/manetap').exists())
+        self.uplink.refresh_policy.assert_called()
+        self.assertFalse(self.uplink.watch_pending())
+        # No retry this boot: later passes and setup leave the band alone.
+        scans = len(self.scans())
+        self.uplink.reconcile()
+        self.uplink.reserve_profile()
+        self.assertEqual(len(self.scans()), scans)
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertEqual(self.uplink.profile()['ssid'], 'house')
+
+    def test_absent_24_uplink_returns_radio_to_mesh(self):
+        self.joined(dict(PROFILE, iface='wlan0', freq=2412))
+        self.assertNotIn('wlan0', self.read('mesh_if').split())
+        self.boot(scan='')
+        self.uplink.reconcile()
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+        self.assertIn('wlan0', self.read('mesh_if').split())
+        self.assertIn('wlan0', self.radio.bat)
+
+    def test_changed_access_point_waits_for_approval(self):
+        self.joined()
+        self.boot(scan=SCAN.replace('02:00:00:00:01:01', '02:00:00:00:01:09'))
+        self.uplink.reconcile()
+        status = self.uplink.read_status()
+        self.assertEqual(status['state'], 'ap-changed')
+        self.assertEqual(status['bssid'], '02:00:00:00:01:01')
+        self.assertEqual(status['candidate'], {'bssid': '02:00:00:00:01:09', 'freq': 5180,
+                                               'channel': 36, 'signal': -39.0})
+        self.assertNotIn(PROFILE['password'], json.dumps(status))
+        self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
+        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        old_attempt = self.uplink.profile()['save_id']
+        result = self.uplink.accept_access_point()
+        self.assertEqual(result['state'], 'connecting')
+        profile = self.uplink.profile()
+        self.assertEqual(profile['bssid'], '02:00:00:00:01:09')
+        self.assertEqual(profile['password'], PROFILE['password'])
+        self.assertNotEqual(profile['save_id'], old_attempt)
+        self.assertIn('bssid=02:00:00:00:01:09',
+                      (self.wpa / 'wpa_supplicant-wlan1-uplink.conf').read_text())
+        self.assertIn('manet-wifi-client@wlan1.service', self.radio.active)
+        self.assertTrue(self.uplink.joining(profile))
+
+    def test_accept_requires_a_pending_change(self):
+        self.joined()
+        with self.assertRaises(ValueError):
+            self.uplink.accept_access_point()
+        self.boot(scan='')
+        self.uplink.reconcile()
+        with self.assertRaises(ValueError):
+            self.uplink.accept_access_point()
+        self.assertEqual(self.uplink.profile()['bssid'], PROFILE['bssid'])
+
+    def test_same_name_with_other_security_counts_as_absent(self):
+        self.joined()
+        other = SCAN.replace('02:00:00:00:01:01', '02:00:00:00:01:09').replace(
+            'Authentication suites: PSK', 'Authentication suites: SAE')
+        self.boot(scan=other)
+        self.uplink.reconcile()
+        status = self.uplink.read_status()
+        self.assertEqual(status['state'], 'not-found')
+        self.assertNotIn('candidate', status)
+
+    def test_lost_connection_listens_and_gives_up_when_gone(self):
+        self.joined()
+        self.model.associated = None
+        self.model.scan_output = ''
+        self.uplink.reconcile()
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
+
+    def test_lost_connection_reconnects_while_network_is_heard(self):
+        self.joined()
+        self.model.associated = None
+        restarts = self.radio.calls.count('systemctl restart manet-wifi-client@wlan1.service')
+        self.uplink.reconcile()
+        self.assertEqual(self.radio.calls.count('systemctl restart manet-wifi-client@wlan1.service'),
+                         restarts + 1)
+        self.assertEqual(self.read('wifi_uplink_if'), 'wlan1')
+        self.assertTrue(self.uplink.joining(self.uplink.profile()))
+        # Further passes inside the join window do not scan again.
+        scans = len(self.scans())
+        self.uplink.reconcile()
+        self.assertEqual(len(self.scans()), scans)
+
+    def test_heard_network_that_never_joins_gives_up_after_window(self):
+        self.choose()
+        start = self.uplink.now()
+        self.uplink.reconcile()
+        self.assertEqual(self.uplink.read_status()['state'], 'connecting')
+        self.assertAlmostEqual(self.uplink.join_left(), wifi.JOIN_WINDOW, delta=5)
+        with mock.patch.object(self.uplink, 'now', return_value=start + wifi.JOIN_WINDOW + 1):
+            self.uplink.reconcile()
+            status = self.uplink.read_status()
+        self.assertEqual(status['state'], 'join-failed')
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertEqual(self.read('ap_interface'), 'wlan1')
+
+    def test_failed_handshake_flapping_does_not_extend_the_window(self):
+        self.model.completes = False
+        self.choose()
+        start = self.uplink.now()
+        for associated in (5180, None, 5180, None):
+            self.model.associated = associated
+            self.uplink.reconcile()
+        self.assertEqual(self.scans(), [])
+        self.assertTrue(self.uplink.joining(self.uplink.profile()))
+        with mock.patch.object(self.uplink, 'now', return_value=start + wifi.JOIN_WINDOW + 1):
+            self.uplink.reconcile()
+            self.assertEqual(self.uplink.read_status()['state'], 'join-failed')
+
+    def test_connect_after_giving_up_tries_again(self):
+        self.joined()
+        self.boot(scan='')
+        self.uplink.reconcile()
+        self.model.scan_output = None
+        result = self.choose()
+        self.assertEqual(result['state'], 'connecting')
+        self.assertEqual(self.read('wifi_uplink_if'), 'wlan1')
+        self.assertTrue(self.uplink.watch_pending())
+        self.assertTrue(self.uplink.joining(self.uplink.profile()))
+
+    def test_transient_scan_refusal_is_retried_once(self):
+        self.joined()
+        self.boot()
+        self.model.scan_errors = 1
+        with mock.patch.object(wifi.time, 'sleep') as pause:
+            self.uplink.reconcile()
+        pause.assert_called_once_with(1)
+        self.assertEqual(len(self.scans()), 2)
+        self.assertIn('manet-wifi-client@wlan1.service', self.radio.active)
+
+    def test_radio_that_cannot_scan_releases_the_band(self):
+        self.joined()
+        self.boot()
+        self.model.scan_errors = 5
+        with mock.patch.object(wifi.time, 'sleep'):
+            self.uplink.reconcile()
+        self.assertEqual(len(self.scans()), 2)
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertFalse(self.uplink.watch_pending())
+
+    def test_failed_link_query_is_not_a_lost_connection(self):
+        self.joined()
+        self.model.link_fails = True
+        restarts = self.radio.calls.count('systemctl restart manet-wifi-client@wlan1.service')
+        self.uplink.reconcile()
+        self.assertEqual(self.scans(), [])
+        self.assertEqual(self.radio.calls.count('systemctl restart manet-wifi-client@wlan1.service'),
+                         restarts)
+        self.assertIn('manet-wifi-client@wlan1.service', self.radio.active)
+
+    def test_accept_does_not_resave_a_forgotten_password(self):
+        from manet_wifi_saved import SavedNetworks
+        self.joined()
+        store = SavedNetworks()
+        self.assertEqual(store.public(), [{'ssid': 'house', 'security': 'wpa2'}])
+        store.forget('house', 'wpa2')
+        self.boot(scan=SCAN.replace('02:00:00:00:01:01', '02:00:00:00:01:09'))
+        self.uplink.reconcile()
+        self.uplink.accept_access_point()
+        self.model.associated = 5180
+        self.uplink.reconcile()
+        self.assertFalse(self.uplink.joining(self.uplink.profile()))
+        self.assertEqual(store.public(), [])
+
+    def test_accept_keeps_a_saved_password_saved(self):
+        from manet_wifi_saved import SavedNetworks
+        self.joined()
+        self.boot(scan=SCAN.replace('02:00:00:00:01:01', '02:00:00:00:01:09'))
+        self.uplink.reconcile()
+        self.uplink.accept_access_point()
+        self.model.associated = 5180
+        self.uplink.reconcile()
+        self.assertEqual(SavedNetworks().public(), [{'ssid': 'house', 'security': 'wpa2'}])
+
+    def test_accept_saves_a_password_that_never_completed_before(self):
+        from manet_wifi_saved import SavedNetworks
+        self.choose()
+        self.assertEqual(SavedNetworks().public(), [])
+        self.boot(scan=SCAN.replace('02:00:00:00:01:01', '02:00:00:00:01:09'))
+        self.uplink.reconcile()
+        self.uplink.accept_access_point()
+        self.model.associated = 5180
+        self.uplink.reconcile()
+        self.assertEqual(SavedNetworks().public(), [{'ssid': 'house', 'security': 'wpa2'}])
+
+    def test_running_client_from_before_this_check_is_listened_for(self):
+        # A client left connecting by an older watcher has no join record.
+        self.choose()
+        self.uplink.presence_path.unlink()
+        self.model.scan_output = ''
+        self.uplink.reconcile()
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
 
 
 if __name__ == '__main__':

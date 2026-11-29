@@ -137,6 +137,10 @@ setup steps and what to expect.
   [use nearby Wi-Fi](internet.md#user-use-nearby-wi-fi).
 - Each radio remembers up to 32 working Wi-Fi networks and their passwords,
   on that radio only. **Forget** removes one.
+- A radio with a saved Wi-Fi uplink listens for that network when it starts
+  and when the connection drops. If the network is not there, the radio goes
+  straight back to its mesh and hotspot use. If the name comes from a
+  different access point, the radio asks before joining.
 - The scan list hides the mesh's own phone hotspots, which lead back into the
   mesh and cannot supply internet.
 - With a 5 GHz Wi-Fi uplink, the radio's own phone hotspot shares that radio

@@ -22,6 +22,7 @@ Routes (relative to /manage):
   GET  /api/uplink/wifi         - Local built-in Wi-Fi uplink status
   POST /api/uplink/wifi         - Set node-local Wi-Fi uplink credentials
   POST /api/uplink/wifi/forget  - Forget a local saved password without disconnecting
+  POST /api/uplink/wifi/accept  - Use the new access point heard for the saved network
 """
 
 import json
@@ -2188,6 +2189,9 @@ function uplinkState(status) {
   if (!status) return 'Checking connection';
   if (status.state === 'blocked' && status.error) return status.error;
   if (!status.enabled) return 'Disconnected';
+  if (status.state === 'not-found') return 'Not found nearby';
+  if (status.state === 'ap-changed') return 'Different access point, not connected';
+  if (status.state === 'join-failed') return 'Found, but could not join';
   if (status.state === 'recovery-failed' || status.error) {
     return 'Connection needs attention. Retry or disconnect';
   }
@@ -2252,6 +2256,50 @@ function renderUplinkCurrent() {
       : 'Phone hotspot could not start. Use a cable or another node. Reconnect Wi-Fi to retry.';
     box.append(note);
   }
+  const paused = {
+    'not-found': 'This radio did not hear this network, so it went back to its normal '
+      + 'mesh and hotspot use. It listens again the next time it starts. Scan and '
+      + 'connect to try now.',
+    'join-failed': 'This radio heard this network but could not join it. Scan, choose '
+      + 'the network and connect again. Choose Use a different password if the '
+      + "router's password changed.",
+  }[current.state];
+  const candidate = current.state === 'ap-changed' && current.candidate;
+  if (paused || candidate) {
+    const note = document.createElement('span');
+    note.className = 'uplink-detail';
+    note.textContent = paused || `This network name now comes from a different access `
+      + `point (${candidate.bssid}, channel ${candidate.channel}) than the saved one `
+      + `(${current.bssid}). A replaced router does this, and so does another device `
+      + 'using the same name. Use it only if you trust it.';
+    box.append(note);
+  }
+  if (candidate) {
+    const accept = document.createElement('button');
+    accept.type = 'button';
+    accept.className = 'btn';
+    accept.dataset.action = 'accept-uplink-ap';
+    accept.disabled = uplinkBusy;
+    accept.textContent = 'USE THIS ACCESS POINT';
+    box.append(accept);
+  }
+}
+
+async function acceptUplinkAccessPoint() {
+  if (uplinkBusy) return;
+  uplinkBusy = true;
+  updateUplinkControls();
+  const feedback = document.getElementById('uplink-wifi-feedback');
+  try {
+    const r = await manageFetch(U('/api/uplink/wifi/accept'), {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}'
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    feedback.textContent = 'Connecting to the new access point.';
+    await loadWifiUplink();
+  } catch (e) { feedback.textContent = uplinkError(e); }
+  finally { uplinkBusy = false; updateUplinkControls(); }
 }
 
 async function loadWifiUplink() {
@@ -2322,6 +2370,7 @@ function updateUplinkControls() {
   document.getElementById('uplink-wifi-saved-password').hidden = !useSaved;
   document.getElementById('btn-uplink-wifi-password').disabled = uplinkBusy;
   for (const button of document.querySelectorAll('[data-action="forget-uplink"]')) button.disabled = uplinkBusy;
+  for (const button of document.querySelectorAll('[data-action="accept-uplink-ap"]')) button.disabled = uplinkBusy;
   document.getElementById('btn-uplink-wifi-apply').disabled = uplinkBusy || !ap || !uplinkFresh();
   document.getElementById('btn-uplink-wifi-disconnect').disabled = uplinkBusy || !uplinkCurrent();
   document.getElementById('uplink-wifi-selected').textContent = ap ? 'Selected: ' + ap.ssid : '';
@@ -2677,6 +2726,7 @@ function handleManageClick(event) {
     case 'different-uplink-password': useDifferentUplinkPassword(); break;
     case 'forget-uplink': forgetUplinkNetwork(Number(data.index)); break;
     case 'disconnect-uplink': applyWifiUplink(false); break;
+    case 'accept-uplink-ap': acceptUplinkAccessPoint(); break;
     case 'voice-step': voiceStepChannel(Number(data.step)); break;
     case 'voice-codec': voiceSetCodec(data.codec); break;
     case 'stage-config': stageChanges(); break;
@@ -4766,6 +4816,12 @@ class ManageRoutes:
         elif path == '/api/uplink/wifi/forget':
             try:
                 self.send_json(dict(builtin_wifi_request('forget', json.loads(body)), ok=True))
+            except Exception as error:
+                self.send_json({'ok': False, 'error': str(error)})
+
+        elif path == '/api/uplink/wifi/accept':
+            try:
+                self.send_json(dict(builtin_wifi_request('accept'), ok=True))
             except Exception as error:
                 self.send_json({'ok': False, 'error': str(error)})
 

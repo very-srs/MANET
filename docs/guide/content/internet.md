@@ -25,6 +25,11 @@ Wi-Fi, the page asks first. Reconnect to see the saved list.
 
 Turn off borrowed Wi-Fi when you do not need it. Its helper then stops.
 
+Took your radio away from the house? When it starts, it listens for the
+house Wi-Fi first. If it cannot hear it, your radio goes straight back to its
+usual job. If a different Wi-Fi box is using the house Wi-Fi's name, your
+radio asks you before it joins.
+
 A working internet cable wins over house Wi-Fi. If that cable stops working,
 the radio can use Wi-Fi again. Give it a few seconds, then try again if your
 picture stops loading.
@@ -106,6 +111,30 @@ normal radio roles. Saving an enabled connection or rebooting with one saved
 starts it again. Normal channel changes and connection loss wake the helper
 as they happen.
 
+Each time the radio starts, and whenever a working connection drops, it
+listens for the saved network for a few seconds before joining. It only
+listens during this check and sends nothing. Then:
+
+1. **Saved network heard.** The radio joins it as usual.
+2. **Saved network not heard.** The radio goes straight back to using that
+   band for the mesh or its phone hotspot. Status shows **Not found nearby**.
+   The connection stays saved, and the radio listens again the next time it
+   starts. To try sooner, scan and connect.
+3. **Same name, different access point.** Every access point has its own
+   hardware address, called a BSSID. If the name only comes from an access
+   point with a different BSSID, the radio does not join. Status shows
+   **Different access point, not connected** with both addresses. A replaced
+   router does this, and so can another device using the same name. Press
+   **Use this access point** only if you trust it. The radio then saves the
+   new address and joins with the saved password. A copy of a WPA2 or WPA3
+   network cannot complete the connection without the right password. An open
+   network has no such protection.
+
+If the radio hears the network but cannot finish joining within about 30
+seconds, status shows **Found, but could not join** and the band goes back to
+its normal use. This usually means the router's password changed. Scan, choose
+the network, and connect with **Use a different password**.
+
 The current network appears at the top with its connection state. **Joined
 Wi-Fi, waiting for a network address** means the nearby router has not yet
 assigned an address. **Connected, sharing internet** means this connection
@@ -130,7 +159,8 @@ Networks marked **DFS** use
 channels where the upstream router watches for radar. With DFS follower
 support installed, this node joins that router first, then starts its shared
 hotspot on the same channel without another radar wait. Losing the house
-connection pauses the hotspot until the connection returns. A house-router
+connection pauses the hotspot while the radio listens for the network. If the
+network is gone, the hotspot comes back on its own channel. A house-router
 channel move also pauses and restarts it, so your phone may need to reconnect.
 
 Without that support, a DFS upstream keeps this node's shared hotspot off.
@@ -224,7 +254,8 @@ The picker groups matching
 SSID bytes by band, security, DFS status, and availability, using the strongest
 BSSID in each group. Hidden names remain separate by BSSID. Different bands,
 security methods, and radar-channel choices stay separate. The connected group
-appears once at the top. A selection pins its BSSID on either built-in radio.
+appears once at the top. A selection pins its BSSID on either built-in radio,
+and a changed BSSID needs approval, as described below.
 Names are escaped as text for rendering. Valid UTF-8 bytes from `iw` display
 as characters, including emoji. Invalid UTF-8 and control bytes stay visible
 as escapes with a disabled-row explanation.
@@ -277,8 +308,8 @@ link/address changes, and local policy changes. Service lifecycle notifications
 and socket replacement also wake it. It prefers hostapd CSA on non-DFS changes,
 verifies completion, and restarts the AP if necessary. A missing completion,
 busy lock, or pending restore gets a three-second retry. Disassociation stops
-the shared AP before requesting station reconnection. With no enabled profile
-or repair work it exits, leaving a systemd path unit to wake it on demand.
+the shared AP. With no enabled profile or repair work, or with a profile given
+up for this boot, it exits, leaving a systemd path unit to wake it on demand.
 An enabled profile has a 120-second safety reconcile for missed events,
 including silent control failures. It calls the uplink dispatcher only when
 the observed policy changes. Node-manager's existing 60-second gateway check
@@ -286,6 +317,30 @@ covers internet reachability changes without local events. Notifications and
 scan repair live under `/run/manet-wifi-uplink/`, and the gateway marker lives
 at `/run/manet-uplink/mesh-gateway.state`. Input and control-socket directories
 are watched directly, so unrelated `/run` activity leaves the follower asleep.
+
+The client starts only after the watcher hears the saved network: at boot,
+after the client exits, and after a completed join loses association. A
+connection request from the menu skips this check because it comes from a
+fresh scan. The watcher stops the client and any shared hotspot and runs one
+passive scan of the reserved band, 250 TU per channel. That is long enough to
+hear two beacons at the usual 102.4 TU interval, and the scan sends no probes.
+A refused scan gets one retry. A radio that still cannot scan counts as
+hearing nothing.
+The saved BSSID means present. The same SSID and security from other BSSIDs
+only records `ap-changed`, with the strongest as the candidate. Anything else
+records `not-found`. A started client has 30 seconds to reach supplicant
+`COMPLETED`, or the result becomes `join-failed`. Association that drops
+during the handshake cannot restart that window. After a completed join, only
+an explicit `Not connected` from `iw` counts as loss.
+
+These three results release the band through the normal disconnect path and
+keep the profile enabled. They live in `/run/manet-wifi-uplink/presence.json`
+under the profile's attempt ID. A reboot or a new connection request
+therefore starts a fresh check, and the watcher exits until then. The scan
+also becomes the picker's saved list. The authenticated accept POST replaces
+the BSSID and frequency with the candidate's and reconnects with the stored
+password, through the same apply-and-restore path as a new selection. A
+network forgotten earlier stays forgotten after the accepted join succeeds.
 
 DFS sharing requires the matched kernel and hostapd follower support. The
 controller checks the loaded kernel option and hostapd version. It starts the

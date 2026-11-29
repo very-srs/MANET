@@ -330,6 +330,19 @@ class HttpSavedTests(unittest.TestCase):
             self.assertEqual(self.store.public(), [])
             self.assertNotIn(PROFILE['password'], response.payload.decode())
 
+    def test_accept_requires_admin_session_and_only_post_mutates(self):
+        url = '/manage/api/uplink/wifi/accept'
+        with patch.object(manage, 'builtin_wifi_request',
+                          return_value={'state': 'connecting'}) as call:
+            self.assertEqual(self.http.request('POST', url, b'{}').status, 401)
+            call.assert_not_called()
+            _, cookie = self.http.login()
+            self.assertEqual(self.http.request('GET', url, cookie=cookie).status, 404)
+            call.assert_not_called()
+            response = self.http.request('POST', url, b'{}', cookie)
+            self.assertTrue(json.loads(response.payload)['ok'])
+            call.assert_called_once_with('accept')
+
     def test_api_transport_errors_never_echo_subprocess_secrets(self):
         password = PROFILE['password']
         psk = hashlib.pbkdf2_hmac('sha1', password.encode(), b'house', 4096, 32).hex()
