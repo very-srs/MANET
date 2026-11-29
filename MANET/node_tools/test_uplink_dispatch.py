@@ -928,6 +928,20 @@ class AcsAutoModeTests(SpeedGateTests):
         self.assertTrue(any('masquerade' in c and 'wlan0' in c for c in calls))
         self.assertFalse((self.root / 'networkd/20-wlan0.network').exists())
 
+    def test_onboard_wifi_client_is_an_uplink(self):
+        self.iface('wlan3')
+        (self.root / 'addr/wlan3').write_text('192.168.50.11')
+        (self.root / 'internet/wlan3').touch()
+        # Without the uplink's marker the onboard radio is not an uplink.
+        self.dispatch('routable', 'wlan3', extra_env={'MANET_IFACE_STATE_DIR': str(self.root)})
+        self.assertNotEqual((self.root / 'run/upstream_iface').read_text().strip()
+                            if (self.root / 'run/upstream_iface').exists() else '', 'wlan3')
+        (self.root / 'wifi_uplink_if').write_text('wlan3\n')
+        calls = self.dispatch('routable', 'wlan3', extra_env={
+            'MANET_IFACE_STATE_DIR': str(self.root)})
+        self.assertEqual((self.root / 'run/upstream_iface').read_text().strip(), 'wlan3')
+        self.assertTrue(any('masquerade' in c and 'wlan3' in c for c in calls))
+
     def test_non_uplink_link_events_do_not_restart_hostapd(self):
         self.uplink('end0')
         self.iface('bat0')

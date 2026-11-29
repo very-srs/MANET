@@ -93,8 +93,10 @@ If a radio cannot keep listening for radar, it leaves the radar channel first.
 A readout that could be the radio's own traffic is never treated as a clear
 channel.
 
-Using a built-in radio as an internet connection removes that band from the
-mesh on this radio. The remaining radios keep their mesh roles. See
+Using a mesh radio as an internet connection removes that band from the
+mesh on this radio. The remaining radios keep their mesh roles. The onboard
+Wi-Fi is not a mesh radio. Using it removes no band, unless its phone hotspot
+moves to the 5 GHz mesh radio. See
 [Wi-Fi uplinks](internet.md#user-use-nearby-wi-fi).
 
 ### Rejoining after separation
@@ -347,7 +349,7 @@ physical lack of radio coverage. See
 [recovery across radios](../../../docs/node-tools-internals.md#recovery-and-reconciliation-across-all-radios)
 and [cold-node recovery](../../../docs/node-tools-internals.md#clock-readiness-and-cold-node-recovery).
 
-A built-in Wi-Fi radio reserved as an internet client is excluded from ACS,
+A mesh radio reserved as an internet client is excluded from ACS,
 channel agreement, and drift repair. Its remaining radios still participate in
 the same component's decisions. A shared 5 GHz EUD AP follows the upstream's
 channel locally. See [Wi-Fi uplinks](internet.md#user-use-nearby-wi-fi).

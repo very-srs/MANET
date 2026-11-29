@@ -83,6 +83,8 @@ reboot() {
             ({'mesh': ('wlan4',), 'band24': 'wlan4'}, ['wlan0'], ['wlan0'], [], [], []),
             ({'mesh': ('wlan4',), 'band5': 'wlan4'}, ['wlan0'], [], ['wlan0'], [], []),
             ({'nonmesh': ('wlan0',)}, [], [], [], [], ['wlan3']),
+            # No MediaTek card: a HaLow card and the onboard Wi-Fi.
+            ({'halow': ('wlan1',), 'nonmesh': ('wlan0',)}, [], [], [], ['wlan2'], ['wlan3']),
             ({'mesh': ('wlan5', 'wlan6', 'wlan7'), 'halow': ('wlan8', 'wlan9'),
               'nonmesh': ('wlan10', 'wlan11'), 'band24': 'wlan5', 'band5': 'wlan6'},
              ['wlan0', 'wlan1', 'wlan7'], ['wlan0'], ['wlan1'],
@@ -108,6 +110,19 @@ reboot() {
                 self.assertEqual(self.roles(), roles)
                 marker = self.root / 'var/lib/radio-setup-reboot-pending'
                 self.assertEqual(marker.read_text(), 'boot-one\n')
+
+    def test_onboard_wifi_takes_the_first_nonmesh_slot(self):
+        # wlan0 has no mesh support and is listed first; wlan1 is the onboard chip.
+        body = '''
+iw() { printf 'phy#0\\n\\tInterface wlan0\\nphy#1\\n\\tInterface wlan1\\nphy#2\\n\\tInterface wlan2\\n'; }
+is_halow_iface() { [ "$1" = wlan2 ]; }
+is_nonmesh_wifi() { [ "$1" = wlan1 ]; }
+iface_supports_mesh() { return 1; }
+mesh_ifaces=(); halow_ifaces=(); nonmesh_ifaces=(); onboard_ifaces=()
+''' + section(SETUP, '# iw lists PHY headings', '# Assign standard mesh roles') + '''
+echo "${nonmesh_ifaces[*]}|${halow_ifaces[*]}"
+'''
+        self.assertEqual(self.shell(body).stdout.strip(), 'wlan1 wlan0|wlan2')
 
     def test_ap_reservation_and_band_survive_rewrite(self):
         for dedicated in (False, True):

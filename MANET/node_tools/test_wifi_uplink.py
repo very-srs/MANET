@@ -89,6 +89,9 @@ class ClientModel(SimTransition):
         if args[:2] == ['iw', 'phy'] and args[-1] == 'info':
             band = '2.4' if args[2] == 'phy0' else '5'
             frequencies = [2412, 2437, 2462] if band == '2.4' else [5180, 5200, 5260, 5280]
+            if args[2] == 'phy3':
+                # The onboard Broadcom radio covers both bands.
+                frequencies = [2412, 2437, 2462, 5180, 5200, 5260, 5280]
             return '* mesh point\n' + '\n'.join(f'* {f}.0 MHz [{wifi.frequency_channel(f)}] (23 dBm)' +
                              (' (radar detection)\n  DFS state: ' +
                               ('unavailable' if self.unavailable else
@@ -176,7 +179,8 @@ class UplinkHarness(Harness):
         self.env2 = mock.patch.dict(os.environ, {
             'MANET_WIFI_UPLINK_CONFIG': str(self.root / 'etc/wifi.json'),
             'MANET_NETWORKD_DIR': str(self.root / 'network'),
-            'MANET_HOSTAPD_CONF': str(self.root / 'hostapd.conf')})
+            'MANET_HOSTAPD_CONF': str(self.root / 'hostapd.conf'),
+            'MANET_AVAHI_ROOT': str(self.root)})
         self.env2.start()
         self.addCleanup(self.env2.stop)
         self.mode('wireless')
@@ -1464,6 +1468,261 @@ class PresenceTests(UplinkHarness):
         self.model.scan_output = ''
         self.uplink.reconcile()
         self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+
+
+ONBOARD = dict(PROFILE, iface='wlan3', hotspot='off')
+
+
+class OnboardUplinkTests(UplinkHarness):
+    """A CM4 layout: MT7916 meshing on both bands, the hotspot on the onboard radio."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / 'drivers/brcmfmac').mkdir()
+        base = self.root / 'net/wlan3'
+        (base / 'device').mkdir(parents=True)
+        (base / 'device/driver').symlink_to(self.root / 'drivers/brcmfmac')
+        (base / 'phy80211').mkdir()
+        (base / 'phy80211/name').write_text('phy3')
+        (base / 'phy80211/macaddress').write_text('dc:a6:32:00:00:03\n')
+        (base / 'address').write_text('dc:a6:32:00:00:03\n')
+        (base / 'flags').write_text('0x1')
+        self.write('ap_interface', 'wlan3')
+        self.write('ap_mesh_band', '')
+        self.write('mesh_if', 'wlan0\nwlan1')
+        self.write('mesh_24_if', 'wlan0')
+        self.write('mesh_5_if', 'wlan1')
+        self.write('no_mesh_if', 'wlan3')
+        self.radio.bat.update({'wlan0', 'wlan1'})
+        self.radio.active.add('wpa_supplicant@wlan1.service')
+        self.radio.kind['wlan1'], self.radio.freq['wlan1'] = 'mesh point', 5180
+        self.hostapd = self.root / 'hostapd.conf'
+        self.hostapd.write_text('interface=wlan3\nbridge=br0\nssid=EUD\n'
+                                'wpa_passphrase=eud-secret\nhw_mode=a\nchannel=36\n'
+                                'ieee80211w=1\n')
+        self.original = self.hostapd.read_text()
+
+    def choice(self):
+        return next(row for row in self.uplink.choices() if row['iface'] == 'wlan3')
+
+    def remove_mediatek(self):
+        for n in (0, 1):
+            (self.root / f'net/wlan{n}/device/driver').unlink()
+        self.write('mesh_if', '')
+        self.write('mesh_24_if', '')
+        self.write('mesh_5_if', '')
+        self.radio.bat.difference_update({'wlan0', 'wlan1'})
+
+    def test_onboard_offered_with_hotspot_choices(self):
+        rows = {row['iface']: row for row in self.uplink.choices()}
+        # The 5 GHz MT7916 shares only a hotspot provisioned on it.
+        self.assertEqual(sorted(rows), ['wlan0', 'wlan3'])
+        self.assertEqual(rows['wlan3']['band'], 'onboard')
+        self.assertEqual(rows['wlan3']['hotspot'], ['move', 'off'])
+        self.assertTrue(wifi.uplink_profile_allowed('wlan3'))
+        self.write('wifi_uplink_if', 'wlan3')
+        self.assertEqual(wifi.uplink_owner(self.lib), 'wlan3')
+
+    def test_without_mediatek_only_off_is_offered(self):
+        self.remove_mediatek()
+        self.assertEqual([row['iface'] for row in self.uplink.choices()], ['wlan3'])
+        self.assertEqual(self.choice()['hotspot'], ['off'])
+        with self.assertRaisesRegex(RuntimeError, 'phone hotspot does'):
+            self.choose(dict(ONBOARD, hotspot='move'))
+        self.choose(ONBOARD)
+        self.assertEqual(self.read('wifi_uplink_if'), 'wlan3')
+        self.assertEqual(self.radio.bat, {'wlan2'})
+        self.assertIn('manet-wifi-client@wlan3.service', self.radio.active)
+
+    def test_hotspot_choice_required_and_validated(self):
+        with self.assertRaisesRegex(RuntimeError, 'phone hotspot does'):
+            self.choose(dict(ONBOARD, hotspot=''))
+        with self.assertRaisesRegex(RuntimeError, 'phone hotspot does'):
+            self.choose(dict(ONBOARD, hotspot='share'))
+        with self.assertRaisesRegex(ValueError, 'phone hotspot choice'):
+            wifi.validate_profile(dict(PROFILE, hotspot='off'))
+        with self.assertRaisesRegex(ValueError, 'phone hotspot choice'):
+            wifi.validate_profile(dict(ONBOARD, hotspot='sometimes'))
+        self.assertFalse(self.uplink.profile()['enabled'])
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
+        self.assertIsNone(self.read('wifi_uplink_if'))
+
+    def test_hotspot_off_leaves_mesh_alone_and_restores(self):
+        self.choose(ONBOARD)
+        self.assertEqual(self.read('wifi_uplink_if'), 'wlan3')
+        self.assertEqual(self.read('ap_interface'), '')
+        # Avahi serves the first no_mesh_if entry: not the house network.
+        self.assertEqual(self.read('no_mesh_if'), '')
+        self.assertNotIn('hostapd.service', self.radio.active)
+        self.assertIn('systemctl disable hostapd.service', self.radio.calls)
+        self.assertEqual(self.radio.bat, {'wlan0', 'wlan1', 'wlan2'})
+        self.assertFalse(any(call.startswith('batctl if del') for call in self.radio.calls))
+        self.assertEqual(self.read('mesh_if').split(), ['wlan0', 'wlan1'])
+        self.assertEqual(self.hostapd.read_text(), self.original)
+        self.assertEqual(self.uplink.read_status()['hotspot_now'], 'off')
+        self.uplink.set_profile({'enabled': False})
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
+        self.assertEqual(self.read('no_mesh_if'), 'wlan3')
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertNotIn('wlan3', self.read('mesh_if').split())
+        self.assertEqual(self.radio.bat, {'wlan0', 'wlan1', 'wlan2'})
+
+    def test_avahi_leaves_onboard_radio_before_client_starts(self):
+        avahi = self.root / 'etc/avahi/avahi-daemon.conf'
+        avahi.parent.mkdir(parents=True)
+        pending = self.root / 'run/manet-avahi-restart-needed'
+        # The isolation pass did not run, did not restart Avahi, or the file
+        # has no interface list: the client must not start.
+        for config, restart_pending in [('[server]\nallow-interfaces=wlan3,br0\n', False),
+                                        ('[server]\nallow-interfaces=br0\n', True),
+                                        ('[server]\n', False), ('\n', False)]:
+            with self.subTest(config=config, pending=restart_pending):
+                avahi.write_text(config)
+                if restart_pending:
+                    pending.touch()
+                with self.assertRaisesRegex(RuntimeError, 'previous profile restored'):
+                    self.choose(ONBOARD)
+                pending.unlink(missing_ok=True)
+                self.assertNotIn('manet-wifi-client@wlan3.service', self.radio.active)
+                self.assertEqual(self.read('ap_interface'), 'wlan3')
+        avahi.write_text('[server]\nallow-interfaces=br0\n')
+        self.radio.calls.clear()
+        self.choose(ONBOARD)
+        self.assertIn('manet-wifi-client@wlan3.service', self.radio.active)
+        calls = self.radio.calls
+        ensure = calls.index('/usr/local/bin/manet-dhcp-isolation.py ensure')
+        self.assertLess(ensure, calls.index('systemctl restart manet-wifi-client@wlan3.service'))
+        self.assertLess(calls.index('systemctl disable hostapd.service'), ensure)
+
+    def test_hotspot_password_changed_while_off_reaches_restored_hotspot(self):
+        self.choose(ONBOARD)
+        conf = self.root / 'mesh.conf'
+        # apply_local writes only mesh.conf while ap_interface is empty.
+        conf.write_text(conf.read_text() + 'lan_ap_key=new-hotspot-key\n')
+        self.uplink.set_profile({'enabled': False})
+        values = wifi.load_kv_file(self.hostapd)
+        self.assertEqual((values['interface'], values['wpa_passphrase']),
+                         ('wlan3', 'new-hotspot-key'))
+
+    def test_failed_activation_still_requests_hotspot_policy(self):
+        self.radio.fail_on.add('systemctl restart manet-wifi-client@wlan3.service')
+        with self.assertRaisesRegex(RuntimeError, 'previous profile restored'):
+            self.choose(ONBOARD)
+        self.uplink.refresh_policy.assert_called()
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
+        self.assertEqual(self.read('no_mesh_if'), 'wlan3')
+        self.assertIsNone(self.read('wifi_uplink_if'))
+
+    def test_hotspot_moves_to_5ghz_radio_and_back(self):
+        self.choose(dict(ONBOARD, hotspot='move'))
+        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertEqual(self.read('ap_mesh_band'), '5')
+        conf = wifi.load_kv_file(self.hostapd)
+        self.assertEqual((conf['interface'], conf['hw_mode'], conf['channel']),
+                         ('wlan1', 'a', '36'))
+        self.assertEqual(conf['ieee80211w'], '1')
+        hotspot_net = self.uplink.network / '05-wlan1-hotspot.network'
+        self.assertIn('Unmanaged=yes', hotspot_net.read_text())
+        # The dispatcher starts it there, which takes the radio out of the mesh.
+        self.model.prepare_ap()
+        self.model.command(['systemctl', 'start', 'hostapd.service'])
+        self.assertNotIn('wlan1', self.read('mesh_if').split())
+        self.assertNotIn('wlan1', self.radio.bat)
+        self.assertEqual(self.uplink.read_status()['hotspot_now'], 'move')
+        self.hostapd.write_text(self.hostapd.read_text().replace('ssid=EUD', 'ssid=changed'))
+        self.uplink.set_profile({'enabled': False})
+        conf = wifi.load_kv_file(self.hostapd)
+        self.assertEqual((conf['interface'], conf['ssid']), ('wlan3', 'changed'))
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
+        self.assertEqual(self.read('ap_mesh_band'), '')
+        self.assertEqual(self.read('mesh_5_if'), 'wlan1')
+        self.assertIn('wlan1', self.read('mesh_if').split())
+        self.assertIn('wlan1', self.radio.bat)
+        self.assertFalse(hotspot_net.exists())
+
+    def test_move_needs_another_mesh_radio(self):
+        self.radio.bat.intersection_update({'wlan1'})
+        with self.assertRaisesRegex(RuntimeError, 'working mesh radio'):
+            self.choose(dict(ONBOARD, hotspot='move'))
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
+        self.assertEqual(self.hostapd.read_text(), self.original)
+
+    def test_wired_mode_asks_nothing_and_restores_roles(self):
+        self.mode('wired')
+        self.write('ap_interface', '')
+        self.assertEqual(self.choice()['hotspot'], [])
+        self.choose(dict(ONBOARD, hotspot=''))
+        self.assertEqual(self.read('no_mesh_if'), '')
+        self.assertFalse(any('hostapd' in call for call in self.radio.calls))
+        self.uplink.set_profile({'enabled': False})
+        self.assertEqual(self.read('no_mesh_if'), 'wlan3')
+        self.assertEqual(self.radio.bat, {'wlan0', 'wlan1', 'wlan2'})
+
+    def test_presence_listens_twice_on_saved_band_without_dwell(self):
+        self.choose(ONBOARD)
+        self.model.associated = 5180
+        self.radio.active.discard('manet-wifi-client@wlan3.service')
+        self.radio.calls.clear()
+        self.uplink.reconcile()
+        scans = [call for call in self.radio.calls if call.startswith('iw dev wlan3 scan')]
+        self.assertEqual(scans, ['iw dev wlan3 scan freq 5180 5200 5260 5280 passive'] * 2)
+        self.assertIn('manet-wifi-client@wlan3.service', self.radio.active)
+        networks = json.loads(self.uplink.scan_path.read_text())['networks']
+        self.assertEqual(len(networks), len({row['bssid'] for row in networks}))
+
+    def test_moved_hotspot_keeps_serving_through_presence_check(self):
+        self.choose(dict(ONBOARD, hotspot='move'))
+        self.model.prepare_ap()
+        self.model.command(['systemctl', 'start', 'hostapd.service'])
+        self.radio.active.discard('manet-wifi-client@wlan3.service')
+        self.radio.calls.clear()
+        self.uplink.reconcile()
+        self.assertNotIn('systemctl stop hostapd.service', self.radio.calls)
+        self.assertIn('hostapd.service', self.radio.active)
+        self.assertIn('manet-wifi-client@wlan3.service', self.radio.active)
+
+    def test_absent_network_gives_hotspot_back(self):
+        self.choose(ONBOARD)
+        self.radio.active.discard('manet-wifi-client@wlan3.service')
+        self.model.scan_output = ''
+        self.uplink.reconcile()
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
+        self.assertEqual(self.read('no_mesh_if'), 'wlan3')
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.uplink.refresh_policy.assert_called()
+
+    def test_scan_stops_and_restores_onboard_hotspot(self):
+        self.radio.active.add('hostapd.service')
+        self.assertTrue(self.uplink.scan_plan('wlan3')['interrupts_ap'])
+        self.uplink.discover('wlan3')
+        self.assertTrue(self.model.assert_no_ap)
+        self.assertIn('hostapd.service', self.radio.active)
+        self.assertIn('iw dev wlan3 scan freq 2412 2437 2462 5180 5200 5260 5280 passive',
+                      self.radio.calls)
+
+    def test_sharing_stays_hidden_until_enabled(self):
+        # radio-setup's file for a dual-band onboard hotspot.
+        self.hostapd.write_text(self.original + 'ieee80211ac=1\n')
+        self.assertNotIn('share', self.choice()['hotspot'])
+        with mock.patch.object(wifi, 'ONBOARD_SHARE', True):
+            self.assertIn('share', self.choice()['hotspot'])
+            self.choose(dict(ONBOARD, hotspot='share', freq=2412))
+            self.assertEqual(self.read('ap_interface'), wifi.AP_VIF)
+            self.assertEqual(self.read('no_mesh_if'), wifi.AP_VIF)
+            self.assertEqual((self.root / 'net/manetap/phy80211/name').read_text(), 'phy3')
+            self.model.associated = 2412
+            self.uplink.prepare_shared_ap()
+            conf = wifi.load_kv_file(self.hostapd)
+            self.assertEqual((conf['interface'], conf['hw_mode'], conf['channel'],
+                              conf['ieee80211h'], conf['ieee80211ac']),
+                             (wifi.AP_VIF, 'g', '1', '0', '0'))
+            self.uplink.reconcile()
+            self.assertFalse(any('chan_switch' in call for call in self.radio.calls))
+            self.uplink.set_profile({'enabled': False})
+            self.assertFalse((self.root / 'net/manetap').exists())
+            self.assertEqual(self.read('ap_interface'), 'wlan3')
+            self.assertEqual(wifi.load_kv_file(self.hostapd)['interface'], 'wlan3')
 
 
 if __name__ == '__main__':

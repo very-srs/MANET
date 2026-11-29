@@ -157,16 +157,17 @@ def has_internet():
 def builtin_wifi_request(action, request=None):
     """Run a local client action behind the existing authenticated admin routes."""
     command = ['/usr/local/bin/manet_wifi_uplink.py', action]
+    radios = ('wlan0', 'wlan1', 'wlan3')   # MT7916 bands and the onboard Wi-Fi
     if action in ('scan', 'scan-plan'):
         iface = (request or {}).get('iface')
-        if iface in ('wlan0', 'wlan1'):
+        if iface in radios:
             command.append(iface)
             if action == 'scan' and request.get('allow_ap_stop') is True:
                 command.append('--allow-ap-stop')
         else:
             raise ValueError('Choose a radio before scanning')
-    if action == 'set' and (request or {}).get('iface') not in ('wlan0', 'wlan1'):
-        raise ValueError('Choose a built-in radio before connecting')
+    if action == 'set' and (request or {}).get('iface') not in radios:
+        raise ValueError('Choose a radio before connecting')
     try:
         result = subprocess.run(command, input=json.dumps(request or {}),
                                 capture_output=True, text=True, timeout=150)
@@ -2202,8 +2203,30 @@ function uplinkState(status) {
   return status.state === 'idle' ? 'Not connected' : 'Connecting';
 }
 
+// What the onboard radio's phone hotspot does while that radio is the uplink.
+const UPLINK_HOTSPOT = {
+  move: ['Move it to the 5 GHz mesh radio',
+    'Phones keep the hotspot. The 5 GHz mesh radio stops carrying mesh traffic while this radio is connected.'],
+  off: ['Turn it off',
+    'Phones cannot join this radio while it is connected. Wired devices still can.'],
+  share: ['Share the onboard radio',
+    'The hotspot uses the same channel as the Wi-Fi network.']
+};
+
+function uplinkChoice() {
+  const iface = document.getElementById('uplink-wifi-radio').value;
+  return (uplinkStatus?.builtin?.choices || []).find(choice => choice.iface === iface) || null;
+}
+
+function uplinkHotspotState(status) {
+  if (!status?.enabled) return '';
+  return {move: ' The phone hotspot is on the 5 GHz mesh radio.',
+    off: ' The phone hotspot is off while this radio is connected.'}[status.hotspot_now] || '';
+}
+
 function uplinkError(error) {
   const message = String(error.message || error);
+  if (/phone hotspot does/i.test(message)) return 'Choose what the phone hotspot does while this radio is connected.';
   if (/fresh list|scan again/i.test(message)) return 'This list is out of date. Scan again and choose the network.';
   if (/Password must/i.test(message)) return 'Check the Wi-Fi password and try again. It may be missing, too short or too long.';
   if (/double quotes/i.test(message)) return 'This radio cannot use a WPA3 password containing double quotes.';
@@ -2312,7 +2335,8 @@ async function loadWifiUplink() {
     if (!uplinkInitialized) {
       radio.replaceChildren();
       for (const choice of d.builtin.choices || []) {
-        radio.add(new Option(`Built-in ${choice.band} GHz`, choice.iface));
+        radio.add(new Option(choice.band === 'onboard' ? 'Onboard Wi-Fi'
+          : `Mesh radio ${choice.band} GHz`, choice.iface));
       }
       radio.value = d.builtin.choices?.some(choice => choice.iface === d.builtin.iface)
         ? d.builtin.iface : (d.builtin.choices?.[0]?.iface || '');
@@ -2324,8 +2348,8 @@ async function loadWifiUplink() {
       updateUplinkChoice();
     }
     document.getElementById('uplink-wifi-status').textContent =
-      d.builtin.choices?.length === 0 ? 'No built-in radio is available for uplink.'
-      : uplinkState(d.builtin) + '.';
+      d.builtin.choices?.length === 0 ? 'No radio is available for uplink.'
+      : uplinkState(d.builtin) + '.' + uplinkHotspotState(d.builtin);
     restoreUplinkScan();
     updateSavedNetworks(d.saved_networks);
     renderUplinkCurrent();
@@ -2371,6 +2395,19 @@ function updateUplinkControls() {
   document.getElementById('btn-uplink-wifi-password').disabled = uplinkBusy;
   for (const button of document.querySelectorAll('[data-action="forget-uplink"]')) button.disabled = uplinkBusy;
   for (const button of document.querySelectorAll('[data-action="accept-uplink-ap"]')) button.disabled = uplinkBusy;
+  const modes = uplinkChoice()?.hotspot || [];
+  const hotspot = document.getElementById('uplink-wifi-hotspot');
+  if ([...hotspot.children].map(option => option.value).join() !== modes.join()) {
+    // Offer the saved choice again, else the first one.
+    const keep = hotspot.value || uplinkStatus?.builtin?.hotspot;
+    hotspot.replaceChildren();
+    for (const mode of modes) hotspot.add(new Option(UPLINK_HOTSPOT[mode]?.[0] || mode, mode));
+    hotspot.value = modes.includes(keep) ? keep : (modes[0] || '');
+  }
+  document.getElementById('uplink-wifi-hotspot-row').hidden = !ap || !modes.length;
+  hotspot.disabled = uplinkBusy;
+  document.getElementById('uplink-wifi-hotspot-note').textContent =
+    modes.length ? UPLINK_HOTSPOT[hotspot.value]?.[1] || '' : '';
   document.getElementById('btn-uplink-wifi-apply').disabled = uplinkBusy || !ap || !uplinkFresh();
   document.getElementById('btn-uplink-wifi-disconnect').disabled = uplinkBusy || !uplinkCurrent();
   document.getElementById('uplink-wifi-selected').textContent = ap ? 'Selected: ' + ap.ssid : '';
@@ -2523,6 +2560,9 @@ async function applyWifiUplink(enabled=true) {
     password: ap.security === 'open' || (ap.saved && !uplinkDifferentPassword)
       ? '' : document.getElementById('uplink-wifi-password').value
   });
+  if (enabled && uplinkChoice()?.hotspot?.length) {
+    request.hotspot = document.getElementById('uplink-wifi-hotspot').value;
+  }
   uplinkBusy = true;
   updateUplinkControls();
   try {
@@ -2748,6 +2788,7 @@ window.addEventListener('load', async () => {
   const halowBw = document.getElementById('halow-bw');
   if (halowBw) halowBw.addEventListener('change', onHalowBandwidthChange);
   document.getElementById('uplink-wifi-radio').addEventListener('change', updateUplinkChoice);
+  document.getElementById('uplink-wifi-hotspot').addEventListener('change', updateUplinkControls);
   setInterval(() => { if (document.getElementById('tab-uplink').style.display !== 'none') loadWifiUplink(); }, 5000);
   startAutoRefresh();
 });
@@ -4473,14 +4514,23 @@ def render_dashboard(nonce=None):
             <label for="uplink-wifi-password">Password</label>
             <input type="password" id="uplink-wifi-password" autocomplete="new-password" autocapitalize="none" spellcheck="false">
           </div>
+          <div id="uplink-wifi-hotspot-row" hidden>
+            <label for="uplink-wifi-hotspot">Phone hotspot while connected</label>
+            <select id="uplink-wifi-hotspot"></select>
+            <p id="uplink-wifi-hotspot-note"></p>
+          </div>
           <button class="btn btn-green" id="btn-uplink-wifi-apply" data-action="apply-uplink" disabled>CONNECT</button>
         </div>
         <details class="uplink-help">
           <summary>How this affects your connection</summary>
           <p>The page asks before a scan needs to stop your phone hotspot.
-          A built-in radio used for internet stops carrying mesh traffic.
+          A mesh radio used for internet stops carrying mesh traffic.
           If your phone uses this node's Wi-Fi and you choose the 2.4 GHz
-          radio, only HaLow connects the other nodes.</p>
+          mesh radio, only HaLow connects the other nodes.</p>
+          <p>The onboard Wi-Fi carries no mesh traffic, so using it leaves
+          the mesh as it is. If it runs your phone hotspot, choose whether
+          the hotspot moves to the 5 GHz mesh radio or turns off while
+          connected.</p>
           <p>With the 5 GHz radio, your phone hotspot shares the nearby
           network's channel. On a radar channel (DFS), the hotspot may pause
           or stay off. Keep access through a cable or another node.
@@ -4489,7 +4539,7 @@ def render_dashboard(nonce=None):
         <p id="uplink-wifi-status" role="status">Checking connection...</p>
         <button class="btn" id="btn-uplink-wifi-disconnect" data-action="disconnect-uplink">DISCONNECT</button>
         <h3 id="uplink-wifi-saved-heading" tabindex="-1">Saved networks</h3>
-        <p>Passwords stay on this node. Both built-in radios share this list. Forget removes
+        <p>Passwords stay on this node. Every radio shares this list. Forget removes
         the saved password without disconnecting the current connection. Next time
         you choose that network, enter its password again.</p>
         <p id="uplink-wifi-saved-empty">No saved networks yet. Connect to a secured network to save its password.</p>

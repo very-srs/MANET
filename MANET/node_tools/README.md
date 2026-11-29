@@ -1508,8 +1508,9 @@ recovery or service startup.
 
 **manet_wifi_uplink.py**
 
-Reserves one built-in MT7916 radio as a local Wi-Fi client. Configure it in
-**Manage → Uplink**, select wlan0 or wlan1, scan, choose the upstream AP, and
+Reserves one radio as a local Wi-Fi client: an MT7916 band (wlan0 or wlan1)
+or the board's onboard Wi-Fi (brcmfmac, wlan3). Configure it in
+**Manage → Uplink**, select the radio, scan, choose the upstream AP, and
 enter its password. Open, WPA2 Personal, and WPA3 Personal networks are
 supported. Hidden and enterprise networks are displayed but cannot be selected.
 WPA3 passwords containing double quotes are rejected by the current renderer.
@@ -1549,7 +1550,7 @@ authoritative for freshness and rejects disabled choices before changing roles.
 
 The shared root-only `0600` store is `/etc/manet/wifi-uplink-saved.json`, managed
 by `manet_wifi_saved.py`. It keys credentials by exact UTF-8 SSID bytes and
-security, so WPA2 and WPA3 copies remain separate. Either built-in radio can reuse the same compatible entry. The store retains at most 32 networks,
+security, so WPA2 and WPA3 copies remain separate. Every uplink radio can reuse the same compatible entry. The store retains at most 32 networks,
 dropping the least recently used entry outside the enabled profiles after a
 successful connection. It uses a
 private file lock and atomic, fsynced replacements. The existing built-in profile migrates
@@ -1574,7 +1575,8 @@ Saved networks are never automatically selected just because they are nearby.
 The watcher listens for the saved network before it starts the client at boot,
 after the client exits, and after a completed connection loses association.
 It runs one passive scan of the reserved band, 250 ms per channel, and
-transmits nothing. A refused scan is retried once, and a radio that still
+transmits nothing. brcmfmac ignores that dwell and listens 120 ms per
+channel, so the onboard Wi-Fi scans its saved network's band twice. A refused scan is retried once, and a radio that still
 cannot scan counts as hearing nothing. A connection request from the menu skips the check because
 it comes from a fresh scan. The result decides what happens next:
 
@@ -1596,6 +1598,23 @@ does not save a password that was forgotten earlier.
 | Wired | wlan1, 5 GHz | HaLow and 2.4 GHz mesh |
 | Wi-Fi | wlan0, 2.4 GHz | HaLow mesh, existing 5 GHz EUD AP |
 | Wi-Fi | wlan1, 5 GHz | HaLow and 2.4 GHz mesh, shared EUD AP with DFS follower support |
+| Any | wlan3, onboard | Every mesh radio. A hotspot on wlan3 moves to wlan1 or stays off |
+
+The onboard Wi-Fi is never a mesh radio. radio-setup lists brcmfmac first
+among non-mesh radios and pins it to wlan3, with or without an MT7916 card.
+When wlan3 is the provisioned hotspot radio and EUD mode is not wired, the
+request carries `hotspot`:
+
+| `hotspot` | While connected |
+| --- | --- |
+| `move` | hostapd runs on wlan1 (channel 36, or the first 5 GHz channel without radar or no-IR), `ap_interface=wlan1`, `ap_mesh_band=5`. wlan1 leaves the mesh while it serves. Offered when an MT7916 wlan1 is present. Connecting also needs another active mesh radio. |
+| `off` | `ap_interface` is empty and hostapd is disabled. Always offered. |
+| `share` | AP VIF on the onboard PHY following the station's channel by restart. Hidden behind `ONBOARD_SHARE` until a hardware test passes. |
+
+Every onboard uplink drops wlan3 from `no_mesh_if` so Avahi does not serve
+the house network, and starts the client only after Avahi has dropped it. Disconnect restores the recorded roles and hostapd file,
+keeping the live SSID, password and PMF, and returns wlan1 to the mesh after
+a move.
 
 Disconnect a built-in uplink before changing the configured EUD mode.
 Auto mode retains its wired-EUD preference. A reserved uplink PHY returns to

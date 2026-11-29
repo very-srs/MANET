@@ -82,7 +82,7 @@ Open **[Manage](http://manet.local/manage/)** and sign in with the admin passwor
 | Radio config | Radio interfaces on/off, supported channel controls, and Wi-Fi transmit power. |
 | Measure | Run iperf throughput or ping measurements. |
 | Sessions | Review and download saved measurement results. |
-| Uplink | Scan this node's built-in Wi-Fi radio, tap a network in the scrolling list, then connect. The current network and its state appear at the top. Hotspots matching this radio's own hotspot naming pattern are omitted. When the saved network comes from a different access point, **Use this access point** appears with the current network. |
+| Uplink | Scan one of this node's mesh radios or its onboard Wi-Fi, tap a network in the scrolling list, then connect. When the onboard Wi-Fi runs the phone hotspot, choose whether the hotspot moves to the 5 GHz mesh radio or turns off while connected. The current network and its state appear at the top. Hotspots matching this radio's own hotspot naming pattern are omitted. When the saved network comes from a different access point, **Use this access point** appears with the current network. |
 | Voice | Check audio health, choose a talk group, or coordinate a codec change. |
 | Node config | Change local client settings and shared mesh settings. |
 

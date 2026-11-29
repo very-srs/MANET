@@ -3359,6 +3359,51 @@ rebuilds baseline roles. Both provisioners enable the watcher, radio setup
 reconciles saved ownership before its final radio restarts, and the updater
 requires and activates the new helper and units.
 
+The onboard Wi-Fi (brcmfmac on a CM4 or Raspberry Pi 4B) is the third uplink
+radio. It is never a mesh radio, so using it costs the mesh nothing, and a
+radio with only a HaLow card can still be a Wi-Fi gateway. Names are the
+contract: radio-setup pins the first non-mesh radio to `wlan3` by MAC
+whether or not an MT7916 is present, and it lists brcmfmac radios first so a
+second non-mesh radio cannot take that pin. The helper accepts `wlan3` only
+with the brcmfmac driver. A BSSID belongs to one band, so the client and its
+presence check keep to the saved network's band. Listening on both would let a
+dual-band router's other BSSID look like a changed access point.
+
+The onboard radio is also radio-setup's first choice for the EUD hotspot. When
+the provisioned hotspot radio is `wlan3` (the restore record keeps the
+original) and EUD mode is not wired, the user chooses what the hotspot does:
+
+- `move` reuses the layout of a board without onboard Wi-Fi.
+  `ap_interface=wlan1` with `ap_mesh_band=5` lets the dispatcher, AP
+  preparation, and `to_mesh` treat wlan1 exactly as on a Rock 3A, including
+  auto mode returning it to the mesh while a wired EUD is present. Channel
+  agreement keeps its parked 5 GHz supplicant config current. An unmanaged
+  `05-wlan1-hotspot.network` sorts ahead of wlan1's mesh file, as radio-setup
+  does for a hotspot radio. Activation stops hostapd only when it runs on the
+  radio being taken, so a hotspot already moved keeps serving through a
+  reboot's presence check.
+- `off` empties `ap_interface`, so the dispatcher's EUD policy returns early,
+  and disables hostapd so boot does not fail trying to start it. The
+  dispatcher's AP start enables it again after disconnect.
+- `share` would put the AP VIF on the onboard PHY. brcmfmac advertises one
+  station and one AP on a single channel, but BCM43455 firmware has been
+  reported to trap with that combination on Trixie (raspberrypi/linux#7092),
+  leaving the hotspot down until the chip is reset. It has no CSA support
+  here, so channel moves restart hostapd, and no DFS follower. It stays
+  behind `ONBOARD_SHARE = False` until a CM4 test with phones repeatedly
+  leaving and upstream channel changes passes.
+
+Avahi serves the first `no_mesh_if` entry, so every onboard uplink removes
+`wlan3` from it. A radio on the house network must not announce the mesh's
+services there. Activation then runs `manet-dhcp-isolation.py ensure` and
+starts the client only once Avahi's `allow-interfaces` excludes `wlan3` and no
+Avahi restart is pending. Otherwise the attempt stops as busy and is retried,
+so the radio never holds a house address while Avahi may announce it. Release restores the recorded `ap_interface`,
+`ap_mesh_band`, `no_mesh_if` and hostapd file (live SSID, password and PMF
+kept), rejoins wlan1 to the mesh after a move unless a wired EUD already
+returned it, and leaves `wlan3` down until the dispatcher restarts its
+hotspot.
+
 The client starts only after a presence check hears the saved network. The
 check runs before every client start that does not come from a new connection
 request: at boot, after the client process exits, and after a connection that
@@ -3366,7 +3411,11 @@ completed its join loses association. It stops the client and any shared
 hotspot, then runs one passive scan of the reserved band with a 250 TU dwell
 per channel. mac80211's default passive dwell is HZ/9, 108 ms at HZ=250, which
 covers barely one 102.4 TU beacon interval. The longer dwell hears at least two
-beacons, so one lost beacon does not hide a network. A passive scan transmits
+beacons, so one lost beacon does not hide a network. brcmfmac does not map the
+requested duration: its scan parameters leave `passive_time` at -1, the
+firmware default it sets to `BRCMF_SCAN_PASSIVE_TIME`, 120 ms. The onboard
+radio therefore runs the passive scan twice and merges the results by BSSID,
+for the same two beacon chances. A passive scan transmits
 nothing. Probes add nothing here because the uplink cannot select hidden
 networks, and every selectable network names itself in each beacon. A refused
 scan is retried once after a second. A radio that still cannot scan counts as

@@ -96,6 +96,11 @@ class ScanNameTests(unittest.TestCase):
             manage.builtin_wifi_request('scan', {
                 'iface': 'wlan1', 'allow_ap_stop': True})
             self.assertIn('--allow-ap-stop', run.call_args.args[0])
+            # The onboard Wi-Fi scans and connects through the same helper.
+            manage.builtin_wifi_request('scan', {'iface': 'wlan3'})
+            self.assertEqual(run.call_args.args[0][-2:], ['scan', 'wlan3'])
+            manage.builtin_wifi_request('set', {'iface': 'wlan3', 'enabled': True})
+            self.assertEqual(run.call_args.args[0][-1], 'set')
 
 
 class PickerTests(unittest.TestCase):
@@ -152,7 +157,48 @@ element('uplink-wifi-radio').value = 'wlan1';
                              choices[0]['iface'] if choices else '')
             self.assertEqual(self.value("element('uplink-wifi-radio').disabled"), len(choices) < 2)
             self.assertEqual(self.value("element('btn-uplink-wifi-scan').disabled"), not choices)
-        self.assertIn('No built-in radio', self.value("element('uplink-wifi-status').textContent"))
+        self.assertIn('No radio is available', self.value("element('uplink-wifi-status').textContent"))
+
+    def test_onboard_radio_asks_what_the_hotspot_does(self):
+        choices = [{'iface': 'wlan1', 'band': '5'},
+                   {'iface': 'wlan3', 'band': 'onboard', 'hotspot': ['move', 'off']}]
+        self.js.evaluate('uplinkInitialized=false; reply=' + json.dumps({
+            'builtin': {'enabled': False, 'choices': choices}}) + '; loadWifiUplink();')
+        self.assertEqual(self.value("element('uplink-wifi-radio').children.map(o => o.text)"),
+                         ['Mesh radio 5 GHz', 'Onboard Wi-Fi'])
+        # A mesh radio has no hotspot question.
+        self.prepare()
+        self.js.evaluate('selectUplinkNetwork(0);')
+        self.assertTrue(self.value("element('uplink-wifi-hotspot-row').hidden"))
+        self.js.evaluate('applyWifiUplink();')
+        self.assertNotIn('hotspot', json.loads(self.value('calls.at(-1).options.body')))
+        self.js.evaluate("element('uplink-wifi-radio').value = 'wlan3';"
+                         "uplinkNetworks = " + json.dumps([network()]) + ";"
+                         "uplinkScanIface = 'wlan3'; uplinkScanDevice = 'wlan3'; uplinkScannedAt = Date.now();"
+                         'selectUplinkNetwork(0);')
+        self.assertFalse(self.value("element('uplink-wifi-hotspot-row').hidden"))
+        self.assertEqual(self.value("element('uplink-wifi-hotspot').children.map(o => o.value)"),
+                         ['move', 'off'])
+        self.assertIn('5 GHz mesh radio stops carrying mesh traffic',
+                      self.value("element('uplink-wifi-hotspot-note').textContent"))
+        self.js.evaluate("element('uplink-wifi-hotspot').value = 'off'; updateUplinkControls();")
+        self.assertIn('Wired devices still can',
+                      self.value("element('uplink-wifi-hotspot-note').textContent"))
+        self.js.evaluate('calls.length = 0; applyWifiUplink();')
+        request = json.loads(self.value('calls[0].options.body'))
+        self.assertEqual((request['iface'], request['hotspot']), ('wlan3', 'off'))
+
+    def test_status_says_where_the_hotspot_went(self):
+        choices = [{'iface': 'wlan3', 'band': 'onboard', 'hotspot': ['move', 'off']}]
+        for now, text in [('move', 'on the 5 GHz mesh radio'), ('off', 'hotspot is off')]:
+            with self.subTest(now=now):
+                self.js.evaluate('reply=' + json.dumps({'builtin': {
+                    'enabled': True, 'connected': True, 'state': 'connected', 'ip': '192.0.2.9',
+                    'gateway': True, 'ssid': 'House', 'iface': 'wlan3', 'hotspot': now,
+                    'hotspot_now': now, 'choices': choices}}) + '; loadWifiUplink();')
+                status = self.value("element('uplink-wifi-status').textContent")
+                self.assertIn('Connected, sharing internet.', status)
+                self.assertIn(text, status)
 
     def test_grouping_keeps_strongest_bssid_but_preserves_operator_choices(self):
         rows = [network(signal=-80), network(bssid='02:00:00:00:00:02', signal=-30),

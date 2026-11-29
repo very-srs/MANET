@@ -23,7 +23,20 @@ DFS_FOLLOW_CAP = Path('/sys/module/cfg80211/parameters/dfs_follow_ap_v1')
 DFS_FOLLOW_MARKER = '2.10-manet-dfs-follow-v1'
 DFS_FAILURE_REASON = ('EUD hotspot off: DFS follower startup failed. The Wi-Fi '
                       'uplink can stay connected. Reconnect the uplink to retry.')
+# The MT7916 mesh radios, each limited to one band.
 BANDS = {'wlan0': '2.4', 'wlan1': '5'}
+# The board's own Wi-Fi, pinned to wlan3 by radio-setup. It is never a mesh
+# radio, so using it as the uplink leaves every mesh band in place.
+ONBOARD = 'wlan3'
+RADIOS = (*BANDS, ONBOARD)
+DRIVERS = {'wlan0': 'mt7915e', 'wlan1': 'mt7915e', ONBOARD: 'brcmfmac'}
+# What the onboard radio's phone hotspot does while that radio is the uplink:
+# move to the MT7916 5 GHz radio, stay off, or share the onboard chip.
+HOTSPOT_MODES = ('move', 'off', 'share')
+MOVED_AP = 'wlan1'
+# Broadcom firmware has been reported to crash running a hotspot and a client
+# together. Sharing stays hidden until it passes a hardware test.
+ONBOARD_SHARE = False
 DFS_AP_REASON = ('EUD hotspot off: the upstream uses a DFS channel. '
                  'The Wi-Fi uplink can stay connected. Use Ethernet or '
                  'another node for access, or choose a non-DFS upstream.')
@@ -59,7 +72,7 @@ def reject_mesh_hotspot(ssid, settings=None):
 
 def uplink_profile_allowed(iface):
     """Gate gateway qualification even before the client watcher cleans up."""
-    if iface not in BANDS:
+    if iface not in RADIOS:
         return False
     path = Path(os.environ.get('MANET_WIFI_UPLINK_CONFIG', '/etc/manet/wifi-uplink.json'))
     profile = json.loads(text(path, '{}'))
@@ -72,7 +85,7 @@ def uplink_owner(roles=None):
     """Return the reserved physical radio, even before its client associates."""
     roles = Path(roles or os.environ.get('MANET_IFACE_STATE_DIR', '/var/lib'))
     value = text(roles / 'wifi_uplink_if')
-    return value if value in BANDS else ''
+    return value if value in RADIOS else ''
 
 
 def uplink_owned(iface, roles=None):
@@ -155,11 +168,15 @@ def validate_profile(value):
     iface, ssid = value.get('iface'), value.get('ssid')
     password, security = value.get('password', ''), value.get('security')
     freq, bssid = value.get('freq'), value.get('bssid', '')
-    if iface not in BANDS or type(freq) is not int:
-        raise ValueError('Choose a built-in radio and a scanned network')
+    hotspot = value.get('hotspot', '')
+    if iface not in RADIOS or type(freq) is not int:
+        raise ValueError('Choose a radio and a scanned network')
     frequency_channel(freq)
-    if (freq < 3000) != (iface == 'wlan0'):
+    if iface in BANDS and (freq < 3000) != (iface == 'wlan0'):
         raise ValueError('Upstream band does not match the selected radio')
+    # Only the onboard radio can be the provisioned hotspot radio.
+    if hotspot not in ('', *HOTSPOT_MODES) or (hotspot and iface != ONBOARD):
+        raise ValueError('Invalid phone hotspot choice')
     if not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32:
         raise ValueError('SSID must be 1 to 32 UTF-8 bytes')
     if not isinstance(password, str) or any(c in ssid + password for c in '\r\n\0'):
@@ -170,8 +187,11 @@ def validate_profile(value):
         raise ValueError('Only open, WPA2 Personal and WPA3 Personal are supported')
     if security != 'open' and not 8 <= len(password.encode()) <= 63:
         raise ValueError('Password must be 8 to 63 UTF-8 bytes')
-    return dict(enabled=True, iface=iface, ssid=ssid, password=password,
-                security=security, freq=freq, bssid=bssid.lower())
+    profile = dict(enabled=True, iface=iface, ssid=ssid, password=password,
+                   security=security, freq=freq, bssid=bssid.lower())
+    if hotspot:
+        profile['hotspot'] = hotspot
+    return profile
 
 
 def client_config(profile, frequencies, country):
@@ -256,12 +276,17 @@ class WifiUplink:
         atomic_write(path, json.dumps(value, sort_keys=True) + '\n', mode=0o600)
 
     def capabilities(self, iface):
-        """Require the physical MT7916 band and parse live channel restrictions."""
-        if iface not in BANDS:
-            raise ValueError('Choose wlan0 or wlan1')
+        """Require a known uplink radio and parse live channel restrictions.
+
+        Each MT7916 radio keeps to its own band. The onboard radio offers both.
+        """
+        if iface not in RADIOS:
+            raise ValueError('Choose a radio for the uplink')
         driver = (self.radio.sysnet / iface / 'device/driver').resolve().name
-        if driver != 'mt7915e':
-            raise ValueError('Selected radio is not an MT7916 interface')
+        if driver != DRIVERS[iface]:
+            raise ValueError('Selected radio is not an MT7916 interface'
+                             if iface in BANDS else
+                             'Selected radio is not the onboard Wi-Fi')
         phy = text(self.radio.sysnet / iface / 'phy80211/name')
         if not re.fullmatch(r'phy\d+', phy):
             raise ValueError('Radio PHY is unavailable')
@@ -272,7 +297,8 @@ class WifiUplink:
             if match:
                 freq = int(match[1])
                 current = None
-                if (freq < 3000) != (iface == 'wlan0') or 'disabled' in match[3]:
+                if ((iface in BANDS and (freq < 3000) != (iface == 'wlan0'))
+                        or 'disabled' in match[3]):
                     continue
                 try:
                     frequency_channel(freq)
@@ -285,22 +311,73 @@ class WifiUplink:
         return phy, channels
 
     def choices(self):
-        """Offer present built-in bands and describe their EUD consequences."""
+        """Offer present uplink radios and describe their EUD consequences."""
         settings = self.radio.settings()
         eud = settings.get('eud', 'wireless')
-        ap = text(self.roles / 'ap_interface')
+        ap = self.hotspot_radio()
         result = []
-        for iface in BANDS:
+        for iface in RADIOS:
             try:
                 self.capabilities(iface)
                 # Shared operation needs the MT7916 5 GHz EUD configuration.
                 if iface == 'wlan1' and eud != 'wired' and ap not in ('wlan1', AP_VIF):
                     continue
-                result.append({'iface': iface, 'band': BANDS[iface],
-                               'shared_ap': iface == 'wlan1' and eud != 'wired'})
+                choice = {'iface': iface, 'band': BANDS.get(iface, 'onboard'),
+                          'shared_ap': iface == 'wlan1' and eud != 'wired'}
+                if iface == ONBOARD:
+                    choice['hotspot'] = self.hotspot_options()
+                result.append(choice)
             except (ValueError, RuntimeError):
                 continue
         return result
+
+    def hotspot_radio(self):
+        """Return the provisioned hotspot radio, as it was before any uplink."""
+        saved = json.loads(text(self.saved, '{}'))
+        if 'ap_interface' in saved:
+            return saved['ap_interface']
+        return text(self.roles / 'ap_interface')
+
+    def hotspot_options(self):
+        """List the hotspot choices for an onboard uplink, empty if none apply.
+
+        A choice applies only while the onboard radio is the hotspot radio
+        and EUD mode can use a hotspot.
+        """
+        if (self.hotspot_radio() != ONBOARD
+                or self.radio.settings().get('eud', 'wireless') == 'wired'):
+            return []
+        options = []
+        try:
+            self.moved_channel()
+            options.append('move')
+        except (ValueError, RuntimeError):
+            pass
+        options.append('off')
+        if ONBOARD_SHARE:
+            options.append('share')
+        return options
+
+    def moved_channel(self):
+        """Pick the moved hotspot's 5 GHz channel the way radio-setup does.
+
+        Channel 36 is radio-setup's default. Otherwise the first channel
+        that needs no radar detection and allows transmitting.
+        """
+        _, channels = self.capabilities(MOVED_AP)
+        usable = [freq for freq, row in sorted(channels.items())
+                  if not (row['dfs'] or row['no_ir'] or row['unavailable'])]
+        if not usable:
+            raise ValueError('The 5 GHz radio has no channel for the phone hotspot')
+        return 5180 if 5180 in usable else usable[0]
+
+    def hotspot_on(self, iface):
+        """True when hostapd's radio is this PHY, directly or by the AP VIF."""
+        ap = text(self.roles / 'ap_interface')
+        if ap == AP_VIF:
+            vif = text(self.radio.sysnet / AP_VIF / 'phy80211/name')
+            return bool(vif) and vif == text(self.radio.sysnet / iface / 'phy80211/name')
+        return ap == iface
 
     def ap_wanted(self):
         """Follow current wireless/auto EUD policy without acquiring dispatcher locks."""
@@ -339,7 +416,13 @@ class WifiUplink:
                       security=profile.get('security', ''), choices=self.choices(), ip=address,
                       gateway=bool(profile['enabled'] and not gave_up
                                    and self.radio.gateway.exists()
-                                   and text(self.run / 'upstream_iface') == profile['iface']))
+                                   and text(self.run / 'upstream_iface') == profile['iface']),
+                      hotspot=profile.get('hotspot', ''),
+                      # What the hotspot is doing now: 'vif', 'move', 'off' or ''.
+                      hotspot_now=json.loads(text(self.saved, '{}')).get('hotspot', '')
+                      if profile['enabled'] and not gave_up else '')
+        if status['hotspot_now'] == 'none':
+            status['hotspot_now'] = ''
         status.pop('candidate', None)
         if gave_up:
             record = self.presence()
@@ -360,7 +443,8 @@ class WifiUplink:
 
     def shared(self):
         """Identify the virtual EUD AP associated with the active client."""
-        return uplink_owner(self.roles) == 'wlan1' and text(self.roles / 'ap_interface') == AP_VIF
+        return (uplink_owner(self.roles) in ('wlan1', ONBOARD)
+                and text(self.roles / 'ap_interface') == AP_VIF)
 
     def ap_status(self):
         """Read hostapd state, including DFS CAC, without relying on carrier."""
@@ -386,20 +470,22 @@ class WifiUplink:
         """Validate shared AP start without downing or retyping the client PHY."""
         if not self.shared() or not (self.radio.sysnet / AP_VIF).exists():
             raise ValueError('Shared AP is not ready')
+        owner = uplink_owner(self.roles)
         # Starts from policy/watchdogs must recheck the station, since its
         # channel can change between watcher passes.
-        link = self.invoke(['iw', 'dev', 'wlan1', 'link'], optional=True)
+        link = self.invoke(['iw', 'dev', owner, 'link'], optional=True)
         match = re.search(r'^\s*freq: (\d+)', link, re.M)
         if not match:
             raise ValueError('Waiting for upstream association before '
                              'starting the EUD AP')
         freq = int(match[1])
-        _, channels = self.capabilities('wlan1')
+        _, channels = self.capabilities(owner)
         channel = channels.get(freq)
         if not channel or channel['unavailable']:
             raise ValueError('Upstream channel is unavailable for the EUD AP')
         if channel['dfs']:
-            if not self.dfs_follow_supported():
+            # The DFS follower is built for the MT7916 only.
+            if owner != 'wlan1' or not self.dfs_follow_supported():
                 raise ValueError(DFS_AP_REASON)
             prior = json.loads(text(self.status_path, '{}'))
             if prior.get('dfs_failed_freq') == freq:
@@ -410,8 +496,13 @@ class WifiUplink:
 
     def write_ap_channel(self, freq, *, dfs_follow=False):
         """Set HT20, enabling the paired follower mode only for the shared DFS AP."""
+        five = freq > 3000
         values = {'interface': AP_VIF, 'channel': str(frequency_channel(freq)),
-                  'hw_mode': 'a', 'ieee80211d': '1', 'ieee80211h': '1',
+                  'hw_mode': 'a' if five else 'g', 'ieee80211d': '1',
+                  'ieee80211h': '1' if five else '0',
+                  # radio-setup enables 802.11ac for a dual-band onboard
+                  # radio. hostapd refuses it in 2.4 GHz mode.
+                  **({} if five else {'ieee80211ac': '0'}),
                   'ctrl_interface': '/run/hostapd', 'ht_capab': '',
                   'vht_oper_chwidth': '0', 'vht_oper_centr_freq_seg0_idx': '0'}
         # Stock hostapd must never see the private follower option, even =0.
@@ -432,39 +523,65 @@ class WifiUplink:
     def activation_plan(self, profile):
         """Check activation preconditions before any radio change.
 
-        Returns the PHY, its channels, whether the EUD AP shares the PHY,
-        and the rendered client configuration.
+        Returns the PHY, its channels, what happens to the EUD hotspot, and
+        the rendered client configuration. The hotspot handling is 'vif'
+        (an AP VIF shares the PHY), 'move', 'off' or 'none'.
         """
         reject_mesh_hotspot(profile['ssid'], self.radio.settings())
         iface = profile['iface']
         phy, channels = self.capabilities(iface)
-        if not any(row['iface'] == iface for row in self.choices()):
+        choice = next((row for row in self.choices() if row['iface'] == iface), None)
+        if choice is None:
             raise ValueError('Radio is unavailable in this EUD mode')
         if profile['freq'] not in channels:
             raise ValueError('Selected channel is disabled on this radio')
         settings = self.radio.settings()
-        shared = iface == 'wlan1' and settings.get('eud') != 'wired'
-        members = self.invoke(['batctl', 'if'])
-        survivors = set(re.findall(r'^(\S+):\s+active', members, re.M)) - {iface}
-        if iface == 'wlan0' and settings.get('eud') != 'wired':
-            survivors &= set(text(self.roles / 'halow_if').split())
-        if not survivors:
-            raise ValueError('A working mesh radio must remain after enabling the uplink')
+        if iface == ONBOARD:
+            # A BSSID belongs to one band. Keeping to it matches the MT7916
+            # radios and keeps a dual-band router's other BSSID from looking
+            # like a changed access point.
+            channels = {freq: row for freq, row in channels.items()
+                        if (freq < 3000) == (profile['freq'] < 3000)}
+            options = choice['hotspot']
+            mode = profile.get('hotspot', '')
+            if options and mode not in options:
+                raise ValueError('Choose what the phone hotspot does while connected')
+            handling = ({'move': 'move', 'off': 'off', 'share': 'vif'}[mode]
+                        if options else 'none')
+            # The onboard radio is never a mesh radio. Only a move takes one.
+            taken = {MOVED_AP} if handling == 'move' else set()
+        else:
+            handling = 'vif' if iface == 'wlan1' and settings.get('eud') != 'wired' else 'none'
+            taken = {iface}
+        if taken:
+            members = self.invoke(['batctl', 'if'])
+            survivors = set(re.findall(r'^(\S+):\s+active', members, re.M)) - taken
+            if iface == 'wlan0' and settings.get('eud') != 'wired':
+                survivors &= set(text(self.roles / 'halow_if').split())
+            if not survivors:
+                raise ValueError('A working mesh radio must remain after enabling the uplink')
         rendered = client_config(profile, sorted(channels), settings.get('regulatory_domain', ''))
-        return phy, channels, shared, rendered
+        return phy, channels, handling, rendered
 
     def activate(self, profile):
         """Reserve the PHY, configure DHCP and start its dedicated client."""
         iface = profile['iface']
-        phy, _, shared, rendered = self.activation_plan(profile)
+        phy, _, handling, rendered = self.activation_plan(profile)
         if not self.saved.exists():
             self.store(self.saved, {'iface': iface,
                 'ap_interface': text(self.roles / 'ap_interface'),
                 'ap_mesh_band': text(self.roles / 'ap_mesh_band'),
                 'no_mesh_if': text(self.roles / 'no_mesh_if'),
-                'hostapd': text(self.hostapd), 'shared': shared})
-        if shared:
+                'hostapd': text(self.hostapd), 'shared': handling == 'vif',
+                'hotspot': handling})
+        # After a reboot a moved hotspot is already serving from the 5 GHz
+        # radio, and keeps serving.
+        if handling in ('vif', 'off') or self.hotspot_on(iface):
             self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
+        if handling == 'off':
+            # Boot must not start it either. The dispatcher enables it again
+            # when the hotspot radio comes back.
+            self.invoke(['systemctl', 'disable', 'hostapd.service'], timeout=30)
         with locked(self.radio.channel_lock):
             self.withdraw(iface)
             self.invoke(['systemctl', 'stop', f'wpa_supplicant@{iface}.service'], timeout=30)
@@ -479,12 +596,31 @@ class WifiUplink:
             self.radio.wpa.mkdir(parents=True, exist_ok=True)
             target = self.radio.wpa / f'wpa_supplicant-{iface}-uplink.conf'
             atomic_write(target, rendered, mode=0o600)
-            if shared:
+            # Avahi serves the first no_mesh_if entry. A radio on the house
+            # network must not be in it.
+            nonmesh = set(text(self.roles / 'no_mesh_if').split()) - {iface}
+            if handling == 'vif':
                 self.create_ap(phy)
                 atomic_write(self.roles / 'ap_interface', AP_VIF + '\n')
                 atomic_write(self.roles / 'ap_mesh_band', '\n')
-                nonmesh = set(text(self.roles / 'no_mesh_if').split()) - {iface}
-                atomic_write(self.roles / 'no_mesh_if', '\n'.join(sorted(nonmesh | {AP_VIF})) + '\n')
+                nonmesh |= {AP_VIF}
+            elif handling == 'move':
+                self.move_hotspot()
+                atomic_write(self.roles / 'ap_interface', MOVED_AP + '\n')
+                atomic_write(self.roles / 'ap_mesh_band', BANDS[MOVED_AP] + '\n')
+            elif handling == 'off':
+                atomic_write(self.roles / 'ap_interface', '\n')
+                atomic_write(self.roles / 'ap_mesh_band', '\n')
+            if handling == 'vif' or iface == ONBOARD:
+                atomic_write(self.roles / 'no_mesh_if', '\n'.join(sorted(nonmesh)) + '\n')
+            if iface == ONBOARD:
+                # Rewrite Avahi's interfaces before the client gets a house
+                # address, not at the next IP manager pass. Without that the
+                # client does not start: the watcher and callers retry.
+                self.invoke(['/usr/local/bin/manet-dhcp-isolation.py', 'ensure'],
+                            timeout=30, optional=True)
+                if self.avahi_serves(iface):
+                    raise RuntimeError('Radio transition busy; retry shortly')
             self.network.mkdir(parents=True, exist_ok=True)
             atomic_write(self.network / f'05-{iface}-wifi-uplink.network',
                 f'[Match]\nName={iface}\n[Link]\nRequiredForOnline=no\nMTUBytes=1500\n'
@@ -495,12 +631,12 @@ class WifiUplink:
             self.invoke(['networkctl', 'reload'])
             self.invoke(['systemctl', 'restart', f'manet-wifi-client@{iface}.service'], timeout=30)
             self.invoke(['networkctl', 'reconfigure', iface])
-        self.publish('connecting', shared_ap=shared)
+        self.publish('connecting', shared_ap=handling == 'vif')
 
     def ap_address(self, phy):
         """Derive a stable unicast AP MAC, excluding all local addresses."""
         source = next((self.radio.sysnet / iface / 'phy80211/macaddress'
-                       for iface in BANDS
+                       for iface in RADIOS
                        if text(self.radio.sysnet / iface / 'phy80211/name')
                        == phy), None)
         address = text(source) if source else ''
@@ -539,14 +675,65 @@ class WifiUplink:
                      '[Match]\nName=manetap\n[Link]\nUnmanaged=yes\n'
                      'ActivationPolicy=manual\n', mode=0o644)
 
+    def avahi_serves(self, iface):
+        """True while Avahi may still announce the mesh's services on iface.
+
+        manet-dhcp-isolation.py writes allow-interfaces and clears its restart
+        marker only after Avahi restarts. A config without the line allows
+        every interface. No config means Avahi is not installed.
+        """
+        root = Path(os.environ.get('MANET_AVAHI_ROOT', '/'))
+        path = root / 'etc/avahi/avahi-daemon.conf'
+        if not path.exists():
+            return False
+        # An empty file leaves Avahi on its defaults: every interface.
+        match = re.search(r'^\s*allow-interfaces\s*=(.*)$', text(path), re.M)
+        return (match is None or iface in (name.strip() for name in match[1].split(','))
+                or (root / 'run/manet-avahi-restart-needed').exists())
+
+    def move_hotspot(self):
+        """Point hostapd at the MT7916 5 GHz radio, as on boards without onboard Wi-Fi.
+
+        The dispatcher starts it there, which takes that radio out of the
+        mesh while the hotspot runs. The caller holds the channel lock.
+        """
+        values = {'interface': MOVED_AP, 'hw_mode': 'a',
+                  'channel': str(frequency_channel(self.moved_channel())),
+                  'ieee80211n': '1', 'ieee80211ac': '1',
+                  'ieee80211w': load_kv_file(self.hostapd).get('ieee80211w') or '1'}
+        atomic_write(self.hostapd, rewrite_keys(self.hostapd.read_text(), values))
+        # Like radio-setup's file for a hotspot radio: hostapd, not networkd,
+        # owns the link and its bridge port.
+        self.network.mkdir(parents=True, exist_ok=True)
+        atomic_write(self.network / f'05-{MOVED_AP}-hotspot.network',
+                     f'[Match]\nName={MOVED_AP}\n[Link]\nUnmanaged=yes\n'
+                     'ActivationPolicy=manual\n', mode=0o644)
+
+    def rejoin_mesh(self, iface):
+        """Return a mesh radio to its band on the committed channel.
+
+        The caller holds the channel lock. Disconnect must work during
+        agreement, so this reads the existing commitment (or recovery
+        anchor) without starting a round or changing agreement state.
+        """
+        self.radio.set_roles(iface, BANDS[iface])
+        if self.radio.disabled(iface):
+            return
+        acs = self.radio.settings().get('acs', '').lower() in ('y', 'yes', 'true', '1')
+        freq, _ = self.radio.select_frequency(iface, BANDS[iface], acs, allow_busy=True)
+        conf = self.radio.wpa / f'wpa_supplicant-{iface}.conf'
+        atomic_write(conf, self.radio.render_config(self.radio.settings(), freq))
+        self.radio.start_mesh(iface, freq)
+
     def release(self):
         """Stop client ownership and restore current mesh/AP policy on this PHY."""
         saved = json.loads(text(self.saved, '{}'))
         iface = saved.get('iface') or uplink_owner(self.roles)
         if not iface:
             return
-        shared = saved.get('shared', False)
-        if shared:
+        # Records from before the onboard uplink carry only 'shared'.
+        handling = saved.get('hotspot') or ('vif' if saved.get('shared') else 'none')
+        if handling != 'none':
             self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
         with locked(self.radio.channel_lock):
             self.invoke(['systemctl', 'stop', f'manet-wifi-client@{iface}.service'], timeout=30)
@@ -554,12 +741,15 @@ class WifiUplink:
             self.invoke(['ip', 'addr', 'flush', 'dev', iface])
             (self.network / f'05-{iface}-wifi-uplink.network').unlink(missing_ok=True)
             (self.radio.wpa / f'wpa_supplicant-{iface}-uplink.conf').unlink(missing_ok=True)
-            if shared:
+            if handling == 'vif':
                 if (self.radio.sysnet / AP_VIF).exists():
                     self.invoke(['iw', 'dev', AP_VIF, 'del'])
                 (self.network / '05-manetap.network').unlink(missing_ok=True)
+            (self.network / f'05-{MOVED_AP}-hotspot.network').unlink(missing_ok=True)
+            if saved and (handling != 'none' or iface == ONBOARD):
                 for name in ('ap_interface', 'ap_mesh_band', 'no_mesh_if'):
                     atomic_write(self.roles / name, saved.get(name, '') + '\n')
+            if handling in ('vif', 'move'):
                 # Preserve local EUD SSID/password changes, and write the AP in
                 # the current format: carry the live ieee80211w, else default to
                 # PMF-optional (the EUD AP is WPA2). This keeps a restored pre-PMF
@@ -571,21 +761,27 @@ class WifiUplink:
                           if key in current}
                 values['ieee80211w'] = current.get('ieee80211w') or '1'
                 atomic_write(self.hostapd, rewrite_keys(original, values))
+            elif handling == 'off':
+                # With ap_interface empty, a hotspot password change reached
+                # only mesh.conf. Bring it to the restored hotspot.
+                key = self.radio.settings().get('lan_ap_key', '')
+                if 8 <= len(key.encode()) <= 63 and load_kv_file(self.hostapd).get('wpa_passphrase') != key:
+                    atomic_write(self.hostapd, rewrite_keys(self.hostapd.read_text(),
+                                                            {'wpa_passphrase': key}))
             (self.roles / 'wifi_uplink_if').unlink(missing_ok=True)
-            if iface != text(self.roles / 'ap_interface'):
-                self.radio.set_roles(iface, BANDS[iface])
-                if not self.radio.disabled(iface):
-                    acs = self.radio.settings().get('acs', '').lower() in ('y', 'yes', 'true', '1')
-                    # Disconnect must work during agreement. Under the channel
-                    # lock, read the existing commitment (or recovery anchor),
-                    # without starting a round or changing agreement state.
-                    freq, _ = self.radio.select_frequency(
-                        iface, BANDS[iface], acs, allow_busy=True)
-                    conf = self.radio.wpa / f'wpa_supplicant-{iface}.conf'
-                    atomic_write(conf, self.radio.render_config(self.radio.settings(), freq))
-                    self.radio.start_mesh(iface, freq)
+            # The onboard radio has no mesh role. It stays down until the
+            # dispatcher starts its hotspot again.
+            if iface in BANDS and iface != text(self.roles / 'ap_interface'):
+                self.rejoin_mesh(iface)
+            if handling == 'move' and not (
+                    MOVED_AP in text(self.roles / 'mesh_if').split()
+                    and self.radio.attached(MOVED_AP)):
+                # A wired EUD in auto mode may already have returned it.
+                self.rejoin_mesh(MOVED_AP)
             self.invoke(['networkctl', 'reload'])
             self.invoke(['networkctl', 'reconfigure', iface])
+            if handling == 'move':
+                self.invoke(['networkctl', 'reconfigure', MOVED_AP])
         self.saved.unlink(missing_ok=True)
         # AP policy runs after all locks are released by the caller.
         self.publish('disabled')
@@ -651,8 +847,9 @@ class WifiUplink:
         client and role locks. The result is also saved as the scan list.
         """
         iface = profile['iface']
-        _, channels, shared, _ = self.activation_plan(profile)
-        if shared:
+        _, channels, handling, _ = self.activation_plan(profile)
+        # A moved hotspot keeps serving phones from the other radio.
+        if handling == 'vif' or self.hotspot_on(iface):
             self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
         with locked(self.radio.channel_lock):
             self.withdraw(iface)
@@ -672,17 +869,24 @@ class WifiUplink:
             # broadcasts its name in each beacon. One retry covers a transient
             # refusal. A radio that cannot scan counts as hearing nothing, so
             # the band is never held for a check that cannot run.
-            output = ''
-            for attempt in range(2):
-                try:
-                    output = self.invoke(['iw', 'dev', iface, 'scan', 'freq',
-                                          *map(str, sorted(channels)), 'duration',
-                                          str(PRESENCE_DWELL), 'passive'], timeout=35)
-                    break
-                except RuntimeError:
-                    if not attempt:
-                        time.sleep(1)
-        rows = self.scan_rows(output, channels)
+            # mac80211 applies the dwell. brcmfmac ignores it and listens for
+            # 120 ms, about one beacon, so the onboard radio listens twice.
+            args = ['iw', 'dev', iface, 'scan', 'freq', *map(str, sorted(channels))]
+            if iface in BANDS:
+                args += ['duration', str(PRESENCE_DWELL)]
+            outputs = []
+            for _ in range(1 if iface in BANDS else 2):
+                for attempt in range(2):
+                    try:
+                        outputs.append(self.invoke(args + ['passive'], timeout=35))
+                        break
+                    except RuntimeError:
+                        if not attempt:
+                            time.sleep(1)
+        heard = set()
+        # Rows are strongest first. Keep one row per access point.
+        rows = [row for row in self.scan_rows('\n'.join(outputs), channels)
+                if not (row['bssid'] in heard or heard.add(row['bssid']))]
         at = self.now()
         self.store(self.scan_path, {'iface': iface, 'networks': rows, 'at': at})
         named = [row for row in rows if row['ssid'] == profile['ssid']]
@@ -761,22 +965,29 @@ class WifiUplink:
 
     def accept_access_point(self):
         """Replace the saved BSSID with the one the last check heard."""
-        with locked(self.lock), locked(self.radio.role_lock):
-            old = self.profile()
-            record = self.presence()
-            candidate = record.get('candidate') or {}
-            if not (old['enabled'] and record.get('result') == 'ap-changed'
-                    and record.get('save_id') == old.get('save_id', '')
-                    and candidate.get('bssid')):
-                raise ValueError('No new access point is waiting for approval')
-            desired = validate_profile(dict(old, bssid=candidate['bssid'],
-                                            freq=candidate['freq']))
-            self.apply(desired, old)
-            # The password comes from the profile, not a new request, so a
-            # network forgotten earlier must not be saved again on success.
-            # The watcher cannot observe the join before these locks release.
-            SavedNetworks().keep_unsaved(desired, old.get('save_id', ''))
-        self.refresh_policy()
+        attempted = False
+        try:
+            with locked(self.lock), locked(self.radio.role_lock):
+                old = self.profile()
+                record = self.presence()
+                candidate = record.get('candidate') or {}
+                if not (old['enabled'] and record.get('result') == 'ap-changed'
+                        and record.get('save_id') == old.get('save_id', '')
+                        and candidate.get('bssid')):
+                    raise ValueError('No new access point is waiting for approval')
+                desired = validate_profile(dict(old, bssid=candidate['bssid'],
+                                                freq=candidate['freq']))
+                attempted = True
+                self.apply(desired, old)
+                # The password comes from the profile, not a new request, so a
+                # network forgotten earlier must not be saved again on success.
+                # The watcher cannot observe the join before these locks release.
+                SavedNetworks().keep_unsaved(desired, old.get('save_id', ''))
+        finally:
+            # A failed apply restores the roles but can leave the hotspot
+            # stopped. Only the dispatcher starts it, after these locks.
+            if attempted:
+                self.refresh_policy()
         return self.read_status()
 
     def set_profile(self, value):
@@ -785,26 +996,33 @@ class WifiUplink:
         desired = validate_profile(credentials.resolve(value))
         if desired['enabled']:
             reject_mesh_hotspot(desired['ssid'], self.radio.settings())
-        with locked(self.lock), locked(self.radio.role_lock):
-            old = self.profile()
-            if is_mesh_hotspot(old.get('ssid'), self.radio.settings()):
-                old = {'enabled': False, 'blocked_ssid': old['ssid'], 'blocked_iface': old['iface']}
-            if desired['enabled']:
-                scans = json.loads(text(self.scan_path, '{}'))
-                age = time.clock_gettime(time.CLOCK_BOOTTIME) - scans.get('at', -1000)
-                matches = [r for r in scans.get('networks', []) if r.get('selectable') and all(
-                    desired[k] == r.get(k) for k in ('ssid', 'bssid', 'freq', 'security'))]
-                if scans.get('iface') != desired['iface'] or not 0 <= age <= 300 or not matches:
-                    raise ValueError('Scan again and choose a network from the fresh list')
-            if desired['enabled']:
-                credentials.public()
-            else:
-                try:
+        attempted = False
+        try:
+            with locked(self.lock), locked(self.radio.role_lock):
+                old = self.profile()
+                if is_mesh_hotspot(old.get('ssid'), self.radio.settings()):
+                    old = {'enabled': False, 'blocked_ssid': old['ssid'], 'blocked_iface': old['iface']}
+                if desired['enabled']:
+                    scans = json.loads(text(self.scan_path, '{}'))
+                    age = time.clock_gettime(time.CLOCK_BOOTTIME) - scans.get('at', -1000)
+                    matches = [r for r in scans.get('networks', []) if r.get('selectable') and all(
+                        desired[k] == r.get(k) for k in ('ssid', 'bssid', 'freq', 'security'))]
+                    if scans.get('iface') != desired['iface'] or not 0 <= age <= 300 or not matches:
+                        raise ValueError('Scan again and choose a network from the fresh list')
+                if desired['enabled']:
                     credentials.public()
-                except (ValueError, OSError):
-                    pass
-            self.apply(desired, old)
-        self.refresh_policy()
+                else:
+                    try:
+                        credentials.public()
+                    except (ValueError, OSError):
+                        pass
+                attempted = True
+                self.apply(desired, old)
+        finally:
+            # A failed apply restores the roles but can leave the hotspot
+            # stopped. Only the dispatcher starts it, after these locks.
+            if attempted:
+                self.refresh_policy()
         return self.read_status()
 
     def refresh_policy(self):
@@ -832,10 +1050,10 @@ class WifiUplink:
             _, channels = self.capabilities(iface)
         ap_iface = text(self.roles / 'ap_interface')
         was_ap = (iface == ap_iface or
-                  (iface == 'wlan1' and ap_iface == AP_VIF))
+                  (iface == uplink_owner(self.roles) and ap_iface == AP_VIF))
         was_ap = was_ap and self.radio.active('hostapd.service')
         keep_ap = False
-        if was_ap and self.shared() and iface == 'wlan1':
+        if was_ap and self.shared() and iface == uplink_owner(self.roles):
             link = self.invoke(['iw', 'dev', iface, 'link'], optional=True)
             match = re.search(r'^\s*freq: (\d+)', link, re.M)
             ap = self.ap_status()
@@ -973,7 +1191,7 @@ class WifiUplink:
                         subprocess.SubprocessError) as error:
                     if result is not None:
                         if not self.repair_path.exists() and self.shared():
-                            self.store(self.repair_path, {'iface': 'wlan1',
+                            self.store(self.repair_path, {'iface': uplink_owner(self.roles),
                                        'kind': 'ap', 'at': result['at']})
                         result['warning'] = self.scan_warning(error)
                         self.store(self.scan_path, result)
@@ -1021,7 +1239,8 @@ class WifiUplink:
         freq = int(match[1])
         _, channels = self.capabilities(iface)
         allowed = channels.get(freq)
-        follower = bool(allowed and allowed['dfs'] and
+        # The DFS follower is built for the MT7916 only.
+        follower = bool(allowed and allowed['dfs'] and iface == 'wlan1' and
                         self.dfs_follow_supported())
         ap_channel = channels.get(int(ap.get('freq') or 0), {})
         configured_follow = ap.get('dfs_follow_station') == '1'
@@ -1082,7 +1301,9 @@ class WifiUplink:
         with locked(self.radio.channel_lock):
             self.write_ap_channel(freq, dfs_follow=follower)
         # Non-DFS CSA is preferred. An OK is only acceptance: verify next pass.
-        if ap.get('state') == 'ENABLED' and not follower and not ap_channel.get('dfs'):
+        # brcmfmac hotspots cannot switch channel, so the onboard one restarts.
+        if (ap.get('state') == 'ENABLED' and iface in BANDS and not follower
+                and not ap_channel.get('dfs')):
             result = self.invoke(['hostapd_cli', '-s', str(self.run), '-i', AP_VIF, 'chan_switch', '5', str(freq),
                                   'bandwidth=20', f'center_freq1={freq}', 'ht'], optional=True)
             if 'OK' in result.splitlines() and prior.get('state') != 'ap-starting':

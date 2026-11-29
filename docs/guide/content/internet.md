@@ -13,7 +13,10 @@
 No internet? The radios can still talk to each other. If the way out changes,
 you may have to start your RedTube download again.
 
-A radio can also borrow house Wi-Fi. That uses one of its built-in radios.
+A radio can also borrow house Wi-Fi. That uses one of its mesh radios, or
+the onboard Wi-Fi on a Raspberry Pi board. If the onboard Wi-Fi runs your
+phone hotspot, the page asks whether to move the hotspot or turn it off while
+you borrow.
 Open **Manage → Uplink**, scan, and tap the network's name. A lock means it
 needs a password. Scroll the list to see more names.
 A key and **Saved** mean this radio remembers the password. Tap the name,
@@ -73,8 +76,11 @@ probe or busy service can add time before the change is applied.
 ### Use nearby Wi-Fi
 
 Open **Manage → Uplink** on the node
-that should connect. Choose an available built-in 2.4 GHz or 5 GHz radio,
-then press **Scan**. Tap a network in the list. Stronger signals come first.
+that should connect. Choose a radio, then press **Scan**. **Mesh radio
+2.4 GHz** and **Mesh radio 5 GHz** are the mesh card's two bands. **Onboard
+Wi-Fi** is the board's own Wi-Fi on a CM4 or Raspberry Pi 4B. The list shows
+only the radios that can connect in the current EUD mode. Tap a network in
+the list. Stronger signals come first.
 Scroll to see more names. Each row shows signal bars, the Wi-Fi band, and a
 lock for a secured network. Grey rows explain why they cannot be selected.
 Hidden networks stay visible but cannot be selected because their names are
@@ -88,7 +94,7 @@ a house router or another independent internet connection. Radios using a
 different hotspot name are outside this name-based check.
 
 After choosing a network, enter its password and press **Connect**. Open
-networks do not show a password field. Built-in radios support WPA2 and WPA3
+networks do not show a password field. Every radio supports WPA2 and WPA3
 personal passwords. Passwords stay on
 this node and are separate from the mesh key and your phone hotspot password.
 
@@ -100,13 +106,13 @@ not replace the saved one. A password saved for WPA2 is separate from one
 saved for WPA3, even when the network name is the same.
 
 The **Saved networks** list shows the names and security types remembered
-on this node. Both built-in radios share that list. **Forget** removes
+on this node. Every radio shares that list. **Forget** removes
 the saved copy without disconnecting a connection already in use. The next
 time you choose that network, enter its password again. This radio remembers
 up to 32 networks and drops the one unused longest when it needs room.
 It does not pick a different saved network automatically when you move.
 
-When built-in Wi-Fi uplink is disabled, its helper stops after restoring the
+When the Wi-Fi uplink is disabled, its helper stops after restoring the
 normal radio roles. Saving an enabled connection or rebooting with one saved
 starts it again. Normal channel changes and connection loss wake the helper
 as they happen.
@@ -143,11 +149,27 @@ a cable carries internet instead. Try an internet application to confirm the
 full path works. Use **Rescan** to refresh the list. After five minutes, scan
 again before connecting. Changing radios clears the previous selection.
 
-With a wired client connection, either built-in band can supply the uplink.
+With a wired client connection, either mesh band can supply the uplink.
 That band leaves the mesh. With a Wi-Fi client connection and a 2.4 GHz
 uplink, only HaLow carries mesh traffic, so expect lower speed. With a 5 GHz
 uplink, this node's own Wi-Fi hotspot shares the radio and follows the house
 network's channel. Other nodes keep their agreed mesh channels.
+
+The onboard Wi-Fi is not a mesh radio, so using it for internet leaves every
+mesh band in place. With a wired client connection it has no hotspot to look
+after. When it runs your phone hotspot, choose under **Phone hotspot while
+connected**:
+
+- **Move it to the 5 GHz mesh radio.** Phones reconnect to the same hotspot
+  name and password. The 5 GHz mesh radio stops carrying mesh traffic until
+  you disconnect.
+- **Turn it off.** Phones cannot join this radio while it is connected.
+  Wired devices still can.
+
+A radio built without the mesh card, such as one with a HaLow card and its
+onboard Wi-Fi, offers only **Turn it off**. The other radios then reach the
+house internet through it over HaLow. Status says where the hotspot is while
+connected. **Disconnect** puts the hotspot back on the onboard Wi-Fi.
 
 A shared hotspot with a working house connection normally stays up during a
 scan. When the hotspot must stop, the page asks first and warns of about
@@ -250,7 +272,7 @@ the upstream connection's data allowance.
 
 ### Local client and shared hotspot
 
-The Uplink picker scans built-in radios. Before storing or
+The Uplink picker scans the MT7916 bands and the onboard Wi-Fi. Before storing or
 grouping observations, it removes exact matches of the current local
 `lan_ap_ssid` plus `-` and four lowercase hexadecimal characters. The prefix
 is fixed at flash time, literal, and case-sensitive. Use the same base name
@@ -269,7 +291,7 @@ The picker groups matching
 SSID bytes by band, security, DFS status, and availability, using the strongest
 BSSID in each group. Hidden names remain separate by BSSID. Different bands,
 security methods, and radar-channel choices stay separate. The connected group
-appears once at the top. A selection pins its BSSID on either built-in radio,
+appears once at the top. A selection pins its BSSID on any uplink radio,
 and a changed BSSID needs approval, as described below.
 Names are escaped as text for rendering. Valid UTF-8 bytes from `iw` display
 as characters, including emoji. Invalid UTF-8 and control bytes stay visible
@@ -280,7 +302,7 @@ or from a different interface. Credentials travel in the local POST body
 and helper stdin, never through mesh coordination.
 
 `manet_wifi_saved.py` owns `/etc/manet/wifi-uplink-saved.json`, a root-only
-`0600` credential store shared by the built-in radios. Entries use exact UTF-8
+`0600` credential store shared by every uplink radio. Entries use exact UTF-8
 SSID bytes and security as their key. The store retains the 32 most recently
 used networks, updating order only after successful association and protecting
 the enabled profiles from eviction. A separate
@@ -311,6 +333,31 @@ supplicant owns wlan0 or wlan1. A shared 5 GHz EUD AP uses `manetap`, so AP
 preparation cannot change the station into a mesh interface. Client DHCP and
 NAT reuse the existing gateway path without bridging the upstream to br0.
 
+The onboard Wi-Fi is the brcmfmac radio. radio-setup lists it first among
+non-mesh radios and pins it to `wlan3` by MAC, with or without an MT7916
+card. The helper accepts `wlan3` only with that driver, and on both bands.
+The radio has no mesh role, so no surviving-radio check applies unless the
+hotspot moves. When `ap_interface`, or the original in the restore record, is
+`wlan3` and EUD mode is not wired, the profile must carry a `hotspot` choice:
+
+- `move` points hostapd at `wlan1` on channel 36, or the first 5 GHz channel
+  without radar or no-IR flags. It sets `ap_interface=wlan1` and
+  `ap_mesh_band=5` and writes an unmanaged `05-wlan1-hotspot.network`. The
+  dispatcher then starts the hotspot there through normal AP preparation, as
+  on a Rock 3A, and channel agreement keeps the parked 5 GHz config current.
+  It needs another active mesh radio.
+- `off` clears `ap_interface` and disables hostapd.
+- `share` runs an AP VIF on the onboard PHY that restarts on channel moves,
+  with no CSA and no DFS follower. It stays hidden behind `ONBOARD_SHARE`
+  until a hardware test passes, because BCM43455 firmware has been reported to
+  crash running a hotspot and a client together.
+
+Every onboard uplink removes `wlan3` from `no_mesh_if`, so Avahi does not
+serve the house network. The client starts only after Avahi has dropped it. Disconnect restores the recorded roles and hostapd
+file, keeping the live SSID, password and PMF setting. After a move it returns
+`wlan1` to the mesh. It leaves `wlan3` down for the dispatcher to restart its
+hotspot.
+
 The networkd files and ownership marker are readable as soon as they are
 published. Client credentials remain private. The shared AP uses a stable,
 locally administered unicast address derived from its PHY, avoiding the
@@ -339,6 +386,9 @@ connection request from the menu skips this check because it comes from a
 fresh scan. The watcher stops the client and any shared hotspot and runs one
 passive scan of the reserved band, 250 TU per channel. That is long enough to
 hear two beacons at the usual 102.4 TU interval, and the scan sends no probes.
+brcmfmac ignores the dwell and listens 120 ms per channel, so the onboard
+radio scans its saved network's band twice and merges the results. A hotspot
+moved to the 5 GHz radio keeps serving during the check.
 A refused scan gets one retry. A radio that still cannot scan counts as
 hearing nothing.
 The saved BSSID means present. The same SSID and security from other BSSIDs

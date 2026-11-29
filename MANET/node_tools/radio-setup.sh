@@ -443,6 +443,8 @@ fi
 mesh_ifaces=()
 halow_ifaces=()
 nonmesh_ifaces=()
+# The board's onboard Wi-Fi goes first, so it always takes the wlan3 pin.
+onboard_ifaces=()
 
 
 # Classify an interface by Morse driver or missing Wi-Fi anchor frequencies.
@@ -508,13 +510,14 @@ for iface in $(iw dev | awk '$1 == "Interface" {print $2}'); do
     if is_halow_iface "$iface"; then
         halow_ifaces+=("$iface")
     elif is_nonmesh_wifi "$iface"; then
-        nonmesh_ifaces+=("$iface")
+        onboard_ifaces+=("$iface")
     elif iface_supports_mesh "$iface"; then
         mesh_ifaces+=("$iface")
     else
         nonmesh_ifaces+=("$iface")
     fi
 done
+nonmesh_ifaces=("${onboard_ifaces[@]}" "${nonmesh_ifaces[@]}")
 
 # Assign standard mesh roles by capabilities, not array position or wlanX name.
 # Prefer single-band matches, then distinct devices supporting each lobby

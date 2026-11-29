@@ -125,7 +125,9 @@ setup steps and what to expect.
   mesh traffic, voice, and services keep working without internet. See
   [share an internet connection](internet.md).
 - A radio can get internet from Ethernet to a router, a USB Ethernet adapter, a
-  USB phone tether or cellular modem, or one of its built-in Wi-Fi radios.
+  USB phone tether or cellular modem, one of its mesh radios, or the board's
+  onboard Wi-Fi. The onboard Wi-Fi leaves every mesh band in place, so a radio
+  with only a HaLow card can bring house Wi-Fi to the mesh.
 - Ethernet works out by itself whether it leads to a router or to your device.
 - A connection only counts as internet after a real check succeeds. A hotel
   sign-in page or a router with no service fails that check.

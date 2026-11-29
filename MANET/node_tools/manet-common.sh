@@ -245,7 +245,8 @@ is_nonmesh_wifi() {
 is_builtin_wifi_uplink_iface() {
     local roles="${MANET_IFACE_STATE_DIR:-/var/lib}" owner=""
     [ ! -r "$roles/wifi_uplink_if" ] || read -r owner < "$roles/wifi_uplink_if"
-    case "$owner" in wlan0|wlan1) [ "$1" = "$owner" ] ;; *) return 1 ;; esac
+    # wlan0/wlan1 are the MT7916 bands, wlan3 the board's onboard Wi-Fi.
+    case "$owner" in wlan0|wlan1|wlan3) [ "$1" = "$owner" ] ;; *) return 1 ;; esac
 }
 
 # Try to enable a disabled unit without failing its caller.
