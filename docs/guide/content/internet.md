@@ -217,6 +217,21 @@ page still only answers its own connected devices. The
 [additional scripts guide](../../../MANET/provisioning/additional-scripts/README.md)
 includes an example that sets it.
 
+### Containers on a radio
+
+Containers that you run on a radio with Docker, Podman, or LXC can reach
+that radio, the other radios, and the internet through any gateway, with no
+firewall changes of your own. This works whether or not the container engine
+manages its own firewall rules. The radio translates container addresses
+(such as 172.17.0.2) to its own address, so the other radios need no extra
+routes. To offer a service from a container to the mesh, publish its port, such as
+`docker run -p 8080:80`. Other radios and connected devices then reach it at
+this radio's address on port 8080. Leave ports 80 and 5201 to the radio
+itself. A container's own address answers only on this radio, and containers
+on different container networks cannot reach each other. Radio web pages still only answer each radio's own
+connected devices. Use the engine's default bridge or a network it creates.
+Containers on host networking use the radio's own interfaces directly.
+
 ### Speed and data use
 
 A fast router cannot make a slow mesh path faster. Several hops, shared
@@ -393,6 +408,17 @@ ahead of the masquerade rule and a forward accept from the uplink into `br0`
 for each one. They are not standalone rules because the rebuild flushes both
 chains and the forward policy drops. See the
 [uplink internals](../../../docs/node-tools-internals.md#gateway-choice-and-uplink-speed).
+
+Every reconcile, on any radio, also restores container access after those
+rebuilds. The container bridges are `docker0`, `br-*`, `podman*`,
+`cni-podman*`, and `lxcbr0`. In `inet filter`, `manet_containers_in` accepts
+their traffic to the radio itself, and `manet_containers` forwards it to
+`br0` and the gateway's uplink, with replies and DNAT-mapped published ports.
+Container networks cannot reach each other. Jumps into the chains are added
+to input and forward only where an existing chain lacks one. A separate
+`ip manet_containers` NAT table, at `srcnat - 1`, masquerades container
+traffic leaving through `br0` or the uplink, so the gateway NAT flush cannot
+remove it.
 
 ### Selecting a Linux default route
 

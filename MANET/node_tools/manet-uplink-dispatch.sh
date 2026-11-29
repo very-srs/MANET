@@ -446,6 +446,67 @@ configure_firewall() {
     nft add rule ip mangle forward tcp flags syn tcp option maxseg size set rt mtu
 }
 
+# Bridges of local container engines: Docker (docker0, br-*), Podman
+# (podman*, cni-podman*) and LXC (lxcbr0). nft treats a trailing * as a
+# name prefix.
+CONTAINER_BRIDGES=(docker0 'br-*' 'podman*' 'cni-podman*' lxcbr0)
+
+# Let local containers reach this radio, the mesh and, through the uplink in
+# $1 when this radio is a gateway, the internet. Egress is limited to br0
+# and that uplink, so separate container networks stay apart.
+# configure_firewall flushes input and forward, and an nftables reload
+# replaces the whole ruleset, so every reconcile restores the jumps into
+# chains owned here. Masquerade has its own table, which the gateway NAT
+# flushes never touch: other radios have no route back to container
+# addresses. The whole change is one atomic nft transaction.
+ensure_container_firewall() {
+    local uplink="${1:-}" listing chain target bridge out
+    local -a jumps=() egress=(br0)
+    [ -z "$uplink" ] || egress+=("$uplink")
+    listing=$(nft list table inet filter 2>/dev/null) || return 0
+    for chain in input forward; do
+        target=manet_containers
+        [ "$chain" = forward ] || target=manet_containers_in
+        # Print absent, missing or jumped for the named base chain. Only
+        # existing chains get a jump: adding one never creates a policy.
+        if [ "$(awk -v want="$chain" -v target="$target" '
+                $1 == "chain" { inside = ($2 == want); if (inside) found = 1; next }
+                inside && $1 == "jump" && $2 == target { jumped = 1 }
+                END { print found ? (jumped ? "jumped" : "missing") : "absent" }' \
+                <<<"$listing")" = missing ]; then
+            jumps+=("$chain $target")
+        fi
+    done
+    {
+        echo 'add chain inet filter manet_containers_in'
+        echo 'flush chain inet filter manet_containers_in'
+        echo 'add chain inet filter manet_containers'
+        echo 'flush chain inet filter manet_containers'
+        for bridge in "${CONTAINER_BRIDGES[@]}"; do
+            echo "add rule inet filter manet_containers_in iifname \"$bridge\" accept"
+            for out in "${egress[@]}"; do
+                echo "add rule inet filter manet_containers iifname \"$bridge\" oifname \"$out\" accept"
+            done
+            echo "add rule inet filter manet_containers oifname \"$bridge\" ct state established,related accept"
+            # Published ports: only connections an engine's DNAT rule mapped.
+            echo "add rule inet filter manet_containers oifname \"$bridge\" ct status dnat accept"
+        done
+        for chain in "${jumps[@]}"; do
+            echo "add rule inet filter ${chain% *} jump ${chain#* }"
+        done
+        # Adding first gives the delete a target on the first run.
+        echo 'add table ip manet_containers'
+        echo 'delete table ip manet_containers'
+        echo 'add table ip manet_containers'
+        echo 'add chain ip manet_containers postrouting { type nat hook postrouting priority srcnat - 1; policy accept; }'
+        for bridge in "${CONTAINER_BRIDGES[@]}"; do
+            for out in "${egress[@]}"; do
+                echo "add rule ip manet_containers postrouting iifname \"$bridge\" oifname \"$out\" masquerade"
+            done
+        done
+    } | nft -f - 2>/dev/null || log "Could not install container network access"
+}
+
 # Flush the gateway NAT and MSS chains without changing filter rules.
 clear_firewall() {
     nft flush chain ip nat postrouting 2>/dev/null || true
@@ -746,10 +807,11 @@ reconcile() {
     working=$(find_working_uplink || true)
     if [ -n "$working" ]; then
         promote_gateway "$working"
-        return 0
+    else
+        demote_gateway "$current"
     fi
-
-    demote_gateway "$current"
+    # After any firewall rebuild above.
+    ensure_container_firewall "$working"
 }
 
 # Link events from the AP radio, mesh radios and bridges say nothing about

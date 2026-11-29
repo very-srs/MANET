@@ -153,6 +153,9 @@ setup steps and what to expect.
 - Devices on your own private network, such as a ZeroTier network, can reach
   the radios and their devices through the gateway. See
   [reach the mesh from your own network](internet.md#user-reach-the-mesh-from-your-own-network).
+- Docker, Podman, and LXC containers on a radio reach that radio, the mesh,
+  and the internet through a gateway without firewall changes. See
+  [containers on a radio](internet.md#user-containers-on-a-radio).
 
 ### Push to talk voice
 

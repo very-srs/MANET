@@ -1412,6 +1412,21 @@ stay limited to each radio's own clients. The bundled
 [`30-routed-uplink.sh.disabled`](../provisioning/additional-scripts/30-routed-uplink.sh.disabled)
 sets it at first boot.
 
+Containers in Docker, Podman, or LXC on a radio reach that radio, the mesh,
+and the internet through any gateway. The bridges are `docker0`, `br-*`,
+`podman*`, `cni-podman*`, and `lxcbr0`. Every reconcile refills two chains in
+`inet filter` and adds the jumps into them when a firewall rebuild or an
+nftables reload removed them. `manet_containers_in`, jumped from input,
+accepts traffic from the bridges to the radio itself. `manet_containers`,
+jumped from forward, accepts traffic from the bridges to `br0` and, on a
+gateway, to its uplink, replies to it, and published ports that an engine's
+DNAT rule maps to a container. Container networks cannot reach each other.
+The `ip manet_containers` table masquerades container traffic leaving through
+`br0` or the uplink, so other radios need no route to container addresses.
+Other new connections into a container are dropped. Radio web pages still
+answer only each radio's own connected devices. This works with the engine's
+own firewall management on or off.
+
 Ethernet promotion requires an interface-bound IPv4 HTTP 204 response from
 one of two connectivity endpoints. ICMP alone and HTTP 200/302 portal replies
 cannot qualify it. This probe needs no TLS clock, and speed-test failure does

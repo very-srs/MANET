@@ -3673,6 +3673,35 @@ network, which do nothing. An entry may contain the mesh network: the usual
 ZeroTier setup gives the mesh a slice of the ZeroTier range. The forward
 accept therefore excludes `ipv4_network` as a source, so mesh addresses
 arriving from the uplink, which can only be spoofed, are still dropped. Input from the uplink is already accepted.
+
+Local container bridges need the same kind of accept, because a container
+engine's rules live in their own tables and cannot override the drop policy
+of `inet filter` input and forward. `ensure_container_firewall` runs at the
+end of every reconcile, on gateways and other radios alike, after any
+`configure_firewall` flush, with the selected uplink when there is one. It
+lists `inet filter` once and applies one atomic transaction. The transaction
+refills the regular chains `manet_containers_in` and `manet_containers`, adds
+a jump to each from input and forward respectively only where an existing
+chain lacks it (it never creates a base chain or a policy), and recreates the
+`ip manet_containers` table. The bridges are `docker0`, `br-*`, `podman*`,
+`cni-podman*`, and `lxcbr0`. Input accepts any traffic from them. Forward
+accepts them toward `br0` and the uplink only, so separate container networks
+stay apart even with an engine's own isolation rules turned off. It also
+accepts established and related replies toward them, and connections with
+`ct status dnat` toward them. That last rule admits published ports when an
+engine maps them with DNAT. A userland proxy instead arrives through the
+input accept. The `manet_ui` table still limits ports 80 and 5201 to each
+radio's own pool, so radio web pages stay closed to containers, as to any
+other remote source.
+
+The NAT chain runs at `srcnat - 1` and masquerades traffic from each bridge
+leaving through `br0` or the uplink. Container addresses such as
+172.17.0.0/16 are unknown to other radios, and the earlier priority binds the
+mapping before the gateway's `ip nat postrouting`. Demotion flushes that
+chain on every pass, and the separate table keeps container NAT out of its
+reach. Only these MANET chains are restored. An nftables reload also removes
+an engine's own rules, such as its DNAT for published ports, until that
+engine recreates them.
 `manet-ui-firewall.sh` still limits port 80 to the local DHCP pool. Only the
 gateway runs this code, so the key is inert on other radios.
 

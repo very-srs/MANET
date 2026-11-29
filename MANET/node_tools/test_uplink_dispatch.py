@@ -58,6 +58,12 @@ case "$(basename "$0")" in
       "link set "*" nomaster") rm -f "$T/net/$3/master" ;;
       "link set "*" master br0") ln -sfn ../br0 "$T/net/$3/master" ;;
     esac ;;
+  nft)
+    # A listing comes from $T/nft-filter. Transactions are kept for review.
+    case "$*" in
+      "list table inet filter") [ ! -f "$T/nft-filter" ] || cat "$T/nft-filter" ;;
+      "-f -") cat >> "$T/nft-input" ;;
+    esac ;;
   systemctl)
     case "$1" in
       is-active) [ -f "$T/active/${@: -1}" ]; exit $? ;;
@@ -975,6 +981,110 @@ class AcsAutoModeTests(SpeedGateTests):
 for _name in [n for n in dir(SpeedGateTests) if n.startswith('test_')]:
     setattr(AcsAutoModeTests, _name, None)
 del _name
+
+
+PROVISIONED_FILTER = '''table inet filter {
+\tchain input {
+\t\ttype filter hook input priority filter; policy drop;
+\t\tiifname "br0" accept
+\t}
+\tchain forward {
+\t\ttype filter hook forward priority filter; policy drop;
+\t\tiifname "br0" oifname "br0" accept
+\t}
+}
+'''
+
+
+class ContainerFirewallTests(DispatchHarness):
+    """Containers on any radio reach it, the mesh and a gateway's uplink."""
+
+    BRIDGES = ('docker0', 'br-*', 'podman*', 'cni-podman*', 'lxcbr0')
+
+    def uplink(self, name):
+        self.iface(name)
+        (self.root / 'addr' / name).write_text('192.168.1.20')
+        (self.root / 'gw' / name).write_text('192.168.1.1')
+        (self.root / 'internet' / name).touch()
+
+    def script(self):
+        path = self.root / 'nft-input'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_every_radio_admits_container_bridges_and_masquerades_them(self):
+        (self.root / 'nft-filter').write_text(PROVISIONED_FILTER)
+        calls = self.dispatch()
+        self.assertFalse((self.root / 'run/manet-uplink/mesh-gateway.state').exists())
+        self.assertIn('nft -f -', calls)
+        script = self.script()
+        for bridge in self.BRIDGES:
+            self.assertIn(f'add rule inet filter manet_containers_in iifname "{bridge}" accept', script)
+            self.assertIn(f'add rule inet filter manet_containers iifname "{bridge}" '
+                          'oifname "br0" accept', script)
+            self.assertIn(f'add rule inet filter manet_containers oifname "{bridge}" '
+                          'ct state established,related accept', script)
+            self.assertIn(f'add rule inet filter manet_containers oifname "{bridge}" '
+                          'ct status dnat accept', script)
+            self.assertIn(f'add rule ip manet_containers postrouting iifname "{bridge}" '
+                          'oifname "br0" masquerade', script)
+        # Without an uplink, br0 is the only way out.
+        self.assertFalse([line for line in script
+                          if ' iifname ' in line and 'oifname' in line and '"br0"' not in line])
+        self.assertIn('add rule inet filter input jump manet_containers_in', script)
+        self.assertIn('add rule inet filter forward jump manet_containers', script)
+        # Chains are refilled, never appended, and NAT sits outside the
+        # gateway chain that demotion flushes.
+        self.assertLess(script.index('flush chain inet filter manet_containers'),
+                        script.index('add rule inet filter manet_containers iifname "docker0" '
+                                     'oifname "br0" accept'))
+        self.assertLess(script.index('delete table ip manet_containers'),
+                        script.index('add chain ip manet_containers postrouting '
+                                     '{ type nat hook postrouting priority srcnat - 1; policy accept; }'))
+        self.assertFalse([c for c in calls if 'ip nat postrouting' in c and 'docker0' in c])
+
+    def test_container_networks_cannot_reach_each_other(self):
+        (self.root / 'nft-filter').write_text(PROVISIONED_FILTER)
+        self.dispatch()
+        for line in self.script():
+            if ' iifname ' in line and ' oifname ' in line:
+                with self.subTest(line=line):
+                    self.assertFalse(any(f'oifname "{bridge}"' in line for bridge in self.BRIDGES))
+
+    def test_existing_jumps_are_not_added_again(self):
+        (self.root / 'nft-filter').write_text(PROVISIONED_FILTER.replace(
+            'priority filter; policy drop;\n\t\tiifname "br0" accept\n',
+            'priority filter; policy drop;\n\t\tiifname "br0" accept\n\t\tjump manet_containers_in\n')
+            .replace('oifname "br0" accept\n', 'oifname "br0" accept\n\t\tjump manet_containers\n'))
+        self.dispatch()
+        script = self.script()
+        self.assertFalse([line for line in script if 'jump' in line])
+        self.assertIn('add rule inet filter manet_containers_in iifname "docker0" accept', script)
+
+    def test_a_jump_to_the_other_chain_does_not_count(self):
+        (self.root / 'nft-filter').write_text(PROVISIONED_FILTER.replace(
+            'oifname "br0" accept\n', 'oifname "br0" accept\n\t\tjump manet_containers_in\n'))
+        self.dispatch()
+        self.assertIn('add rule inet filter forward jump manet_containers', self.script())
+
+    def test_absent_base_chains_are_never_created(self):
+        (self.root / 'nft-filter').write_text('table inet filter {\n}\n')
+        self.dispatch()
+        self.assertFalse([line for line in self.script() if 'jump' in line or 'hook input' in line
+                          or 'hook forward' in line])
+
+    def test_gateway_also_lets_containers_out_through_its_uplink(self):
+        (self.root / 'nft-filter').write_text(PROVISIONED_FILTER)
+        self.uplink('end0')
+        calls = self.dispatch()
+        self.assertTrue((self.root / 'run/manet-uplink/mesh-gateway.state').exists())
+        self.assertLess(calls.index('nft flush chain inet filter forward'), calls.index('nft -f -'))
+        script = self.script()
+        self.assertIn('add rule inet filter forward jump manet_containers', script)
+        for bridge in self.BRIDGES:
+            self.assertIn(f'add rule inet filter manet_containers iifname "{bridge}" '
+                          'oifname "end0" accept', script)
+            self.assertIn(f'add rule ip manet_containers postrouting iifname "{bridge}" '
+                          'oifname "end0" masquerade', script)
 
 
 if __name__ == '__main__':
