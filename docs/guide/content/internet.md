@@ -170,8 +170,8 @@ Reconnect the uplink to retry after correcting the problem. A separate
 hotspot on another radio is unaffected.
 **Disconnect** releases the uplink
 radio back to its normal mesh or hotspot role. Disconnect it before changing
-the EUD mode setting. A wrong password leaves it
-trying to connect until corrected or disconnected.
+the EUD mode setting. A wrong password ends in **Found, but could not
+join**, and the radio goes back to its normal use.
 
 Disconnect remains available while mesh channel agreement is in progress.
 
