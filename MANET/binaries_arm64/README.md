@@ -108,6 +108,13 @@ without restarting the old process cannot enable DFS.
 A source patch alone does not update the prebuilt binary.
 Rebuild and restart the Wi-Fi mesh supplicants before the automatic DFS bench.
 
+Patch 0009 stops unauthenticated SAE frames from crashing the supplicant. A
+spoofed frame from the address of an established mesh peer could make the
+supplicant dereference cleared SAE state, overflow the resent Commit with a
+long anti-clogging token, or keep an invalid peer element for a Confirm
+retransmission. The fix was reported to the hostap maintainer. Drop the patch
+once the source base includes it.
+
 Mesh configs use the global setting `mesh_max_inactivity=10`. The patched
 Wi-Fi build frees an established peer when kernel inactivity reaches ten
 seconds. Received beacons refresh activity, so an idle peer in range remains
@@ -187,7 +194,8 @@ recipe with mesh enabled, carries its feature-indication patch and header,
 and removes OpenWrt ubus and optional desktop dependencies. The hostapd
 feature-indication hunk is rebased to the tag's DPP initialization context.
 The resulting candidate has the same SAE timeout, stale-station repair, and
-INFO diagnostics as the Wi-Fi build.
+INFO diagnostics as the Wi-Fi build. Patch 0006 carries the same SAE crash fix
+as Wi-Fi patch 0009.
 
 ```sh
 bash MANET/binaries_arm64/wpa_supplicant-s1g-manet/build.sh /tmp/manet-s1g
