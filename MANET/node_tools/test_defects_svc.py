@@ -567,6 +567,93 @@ class SyncthingConfigTests(ShellFixture):
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.config.read_bytes(), before)
 
+    LOCAL_ONLY = {'globalAnnounceEnabled': 'false', 'relaysEnabled': 'false',
+                  'natEnabled': 'false', 'crashReportingEnabled': 'false',
+                  'urAccepted': '-1', 'autoUpgradeIntervalH': '0'}
+
+    def enforce(self, options, active=True):
+        """Correct one options section, with a recorded systemctl stub."""
+        self.config.write_text(
+            '<configuration version="37">\n' + options +
+            '    <device id="EXISTING"><address>dynamic</address></device>\n'
+            '</configuration>\n')
+        self.config.chmod(0o600)
+        self.events.write_text('')
+        self.stub('systemctl', 'printf "%s\\n" "$*" >> "$EVENTS"\n'
+                  f'[ "$1" != is-active ] || exit {0 if active else 3}\n')
+        return self.enforce_again()
+
+    def enforce_again(self):
+        """Run the correction on the config as it stands."""
+        return self.shell(functions('syncthing-peer-manager.sh') +
+                          '\nSYNCTHING_CONFIG_FILE="$TEST_ROOT/config.xml"\n'
+                          'SYNCTHING_USER=field\nenforce_local_only\n')
+
+    def assert_local_only(self):
+        """Each outside setting must appear once, with its local-only value."""
+        options = ET.parse(self.config).find('options')
+        for name, value in self.LOCAL_ONLY.items():
+            self.assertEqual([item.text for item in options.findall(name)],
+                             [value], name)
+        return options
+
+    def test_local_only_replaces_defaults_and_old_duplicates(self):
+        """Older setup added copies above the defaults, which still won."""
+        defaults = '''        <listenAddress>default</listenAddress>
+        <globalAnnounceEnabled>true</globalAnnounceEnabled>
+        <localAnnounceEnabled>true</localAnnounceEnabled>
+        <relaysEnabled>true</relaysEnabled>
+        <relayReconnectIntervalM>10</relayReconnectIntervalM>
+        <natEnabled>true</natEnabled>
+        <urAccepted>0</urAccepted>
+        <autoUpgradeIntervalH>12</autoUpgradeIntervalH>
+        <crashReportingEnabled>true</crashReportingEnabled>
+    </options>
+'''
+        added = ('<globalAnnounceEnabled>false</globalAnnounceEnabled>\n'
+                 '<relaysEnabled>false</relaysEnabled>\n')
+        for extra in ('', added):
+            with self.subTest(duplicates=bool(extra)):
+                result = self.enforce('    <options>\n' + extra + defaults)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                options = self.assert_local_only()
+                self.assertEqual(options.findtext('localAnnounceEnabled'),
+                                 'true')
+                self.assertEqual(options.findtext('relayReconnectIntervalM'),
+                                 '10')
+                self.assertEqual(
+                    ET.parse(self.config).findtext('device/address'), 'dynamic')
+                self.assertEqual(stat.S_IMODE(self.config.stat().st_mode),
+                                 0o600)
+                self.assertEqual(self.events.read_text().splitlines(), [
+                    'is-active --quiet syncthing@field.service',
+                    'stop syncthing@field.service',
+                    'start syncthing@field.service'])
+
+    def test_local_only_is_quiet_once_correct(self):
+        """A corrected config must not restart Syncthing at every boot."""
+        self.enforce('    <options>\n    </options>\n')
+        self.assert_local_only()
+        before = self.config.read_bytes()
+        self.events.write_text('')
+        result = self.enforce_again()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.events.read_text(), '')
+
+    def test_local_only_leaves_stopped_service_stopped(self):
+        """First-boot setup edits the config before Syncthing has started."""
+        result = self.enforce('    <options>\n    </options>\n', active=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_local_only()
+        self.assertNotIn('start', self.events.read_text().split())
+
+    def test_local_only_reports_missing_options(self):
+        """An unreadable layout is an error, never a silent pass."""
+        result = self.enforce('')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.events.read_text(), '')
+
     def harden_gui(self, gui):
         """Run the exact provisioning sed edit on generated-style XML."""
         self.config.write_text(

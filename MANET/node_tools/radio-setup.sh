@@ -1761,9 +1761,9 @@ if [[ "$FIRST_BOOT_UNIT_ENABLED" -eq 1 && ! -f "$FIRST_BOOT_STAGE_MARKER" ]]; th
     chown -R "$MANET_SSH_USER:$MANET_SSH_GROUP" "$MANET_SSH_HOME/.config/syncthing"
 
     SYNCTHING_CONFIG="$MANET_SSH_HOME/.config/syncthing/config.xml"
+    # The peer manager owns the local-only settings and checks them each boot.
+    provision_try "Syncthing local-only setup failed" /usr/local/bin/syncthing-peer-manager.sh --local-only
     echo " >> Hardening Syncthing for local-only operation..."
-    # Insert discovery/relay options at the options element.
-    sed -i '/<options>/a <globalAnnounceEnabled>false</globalAnnounceEnabled>\n<relaysEnabled>false</relaysEnabled>' "$SYNCTHING_CONFIG"
     # Gather the GUI block before editing its address, preserving other fields.
     sed -i '/<gui[[:space:]>]/ {
         :gui

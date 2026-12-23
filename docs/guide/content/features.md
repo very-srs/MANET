@@ -218,7 +218,7 @@ setup steps and what to expect.
 - Mumble hosts a voice server for Mumble apps the same way. It is off by
   default and separate from push to talk.
 - Syncthing keeps a shared folder in step between radios, including Mumble's
-  saved accounts and channels.
+  saved accounts and channels. It does not use Syncthing's public servers.
 - The mesh chooses each service's host from how well connected the radios
   are, keeps the current host unless another is clearly better, and moves the
   service when its host leaves. The old host keeps serving until the new one

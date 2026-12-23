@@ -3115,8 +3115,12 @@ for unattended-radio SA and admitted phone position rewrites. MediaMTX unicast d
 outside the sets. No election, registry, service configuration, or other
 firewall policy is changed. Syncthing's optional UPnP router search **does**
 use SSDP 1900: the requested block prevents discovering a UPnP gateway across
-`bat0`, while preserving local discovery and mesh file transfers. Setup
-disables global discovery/relays, but does not explicitly disable NAT mapping.
+`bat0`, while preserving local discovery and mesh file transfers.
+`syncthing-peer-manager.sh` turns NAT mapping off, along with global discovery,
+relays, crash and usage reports, and update checks. Syncthing uses the last copy
+of a repeated option, so the script edits the existing lines and removes
+duplicates. It stops Syncthing for the edit and does nothing when the config is
+already correct.
 
 Protocol references: [Alfred sockets](https://raw.githubusercontent.com/open-mesh-mirror/alfred/main/netsock.c)
 and [Alfred protocol analysis](https://downloads.open-mesh.org/batman/papers/Positionsdaten_in_Wireless_Mesh_Networks.pdf),

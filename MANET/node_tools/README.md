@@ -1793,7 +1793,15 @@ Discovers and configures Syncthing peers across the mesh. It checks the
 registry every 60 seconds, adds newly discovered peers to the local Syncthing
 config, shares the default folder with each one, and restarts Syncthing when
 the configuration changes. `mumble-election.sh` uses it to replicate the Mumble
-database.
+database. It works on the SSH account named in `mesh.conf`.
+
+Syncthing stays on the local network and the mesh. At each start, the peer
+manager turns off global discovery, relays, NAT mapping, crash and usage
+reports, and update checks in the Syncthing config, and restarts Syncthing only
+if something had to change. Local discovery stays on. First-boot setup runs the
+same step with `syncthing-peer-manager.sh --local-only`, and updates restart the
+service, so existing nodes are corrected too. Turning one of these settings on
+in the Syncthing UI lasts until the peer manager next starts.
 
 ---
 

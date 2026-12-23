@@ -61,7 +61,9 @@ can land in the old host's retired copy instead of on the new host. A sudden
 power loss or unsynchronized partition can still leave the newest changes
 unavailable. Keep a separate backup of
 important configuration. Syncthing is a file synchronization mechanism.
-Deletions and unwanted changes can synchronize too.
+Deletions and unwanted changes can synchronize too. Radios synchronize with each
+other over the mesh or a shared local network, never through Syncthing's public
+servers, even when they have internet.
 
 ## Developer
 
@@ -129,7 +131,9 @@ shared folder instead of over the shared file. The newest three copies per
 owner are kept, none older than 30 days. Integrity checks and backups guard
 those local transfers. Syncthing peer management discovers
 device IDs through the registry, adds peers to the configured share, and
-restarts only when its configuration changes.
+restarts only when its configuration changes. At each start it also turns off
+Syncthing's global discovery, relays, NAT mapping, reports, and update checks,
+which leaves local discovery as the only way peers find each other.
 
 Database synchronization and host election are different consistency
 mechanisms. A shared filename is not a transactional multi-writer database.

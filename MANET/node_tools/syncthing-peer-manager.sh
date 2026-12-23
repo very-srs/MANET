@@ -1,9 +1,15 @@
 #!/bin/bash
-# Discover and configure Syncthing peers from the mesh node registry.
+# Discover and configure Syncthing peers from the mesh node registry, and keep
+# Syncthing on the local network and mesh.
+# Usage: syncthing-peer-manager.sh [--local-only]
+#   --local-only  Correct the outside-contact settings once, then exit.
+
+. "${MANET_TOOLS_DIR:-$(dirname "${BASH_SOURCE[0]}")}/manet-common.sh" || exit 1
+manet_load_ssh_account || exit 1
 
 # Configuration
-SYNCTHING_USER="radio"
-SYNCTHING_CONFIG_DIR="/home/${SYNCTHING_USER}/.config/syncthing"
+SYNCTHING_USER="$MANET_SSH_USER"
+SYNCTHING_CONFIG_DIR="${MANET_SSH_HOME}/.config/syncthing"
 SYNCTHING_CONFIG_FILE="${SYNCTHING_CONFIG_DIR}/config.xml"
 REGISTRY_STATE_FILE="/var/run/mesh_node_registry" # Central registry file
 
@@ -13,6 +19,73 @@ LOOP_INTERVAL=60 # Check every minute
 # Print the peer-manager message to stderr.
 log() {
     printf '%s\n' "SYNC-MGR: $1" >&2
+}
+
+# Print the config with every feature that contacts Syncthing's public servers
+# off: discovery, relays, NAT mapping and STUN, crash and usage reports, update
+# checks. Local discovery stays on. Syncthing uses the last copy of a repeated
+# option, so change the first copy in place and drop the others.
+local_only_config() {
+    awk '
+        BEGIN {
+            count = split("globalAnnounceEnabled=false relaysEnabled=false " \
+                "natEnabled=false crashReportingEnabled=false " \
+                "urAccepted=-1 autoUpgradeIntervalH=0", settings, " ")
+            for (i = 1; i <= count; i++) {
+                split(settings[i], pair, "=")
+                name[i] = pair[1]; value[i] = pair[2]
+            }
+        }
+        /<options>/ { inside = 1 }
+        inside {
+            for (i = 1; i <= count; i++) {
+                if (index($0, "<" name[i] ">")) {
+                    if (!seen[i]++) print option(i)
+                    next
+                }
+            }
+        }
+        inside && /<\/options>/ {
+            for (i = 1; i <= count; i++) if (!seen[i]) print option(i)
+            inside = 0; closed = 1
+        }
+        { print }
+        END { exit !closed }
+        function option(i) {
+            return "        <" name[i] ">" value[i] "</" name[i] ">"
+        }
+    ' "$SYNCTHING_CONFIG_FILE"
+}
+
+# Correct a config that still allows outside contact. Syncthing is stopped for
+# the edit, so it cannot save its old settings over the new ones.
+enforce_local_only() {
+    local unit="syncthing@${SYNCTHING_USER}.service" active=false result=0
+    local tmp="$SYNCTHING_CONFIG_FILE.tmp"
+
+    if ! local_only_config > /dev/null; then
+        log "No complete options section in $SYNCTHING_CONFIG_FILE."
+        return 1
+    fi
+    # cmp stops at the first difference, which makes awk report a closed pipe.
+    if ! local_only_config 2>/dev/null | cmp -s - "$SYNCTHING_CONFIG_FILE"; then
+        log "Turning off Syncthing's contact with outside servers."
+        if systemctl is-active --quiet "$unit"; then
+            active=true
+            systemctl stop "$unit"
+        fi
+        cp --preserve=mode,ownership "$SYNCTHING_CONFIG_FILE" "$tmp" &&
+            local_only_config > "$tmp" &&
+            sync "$tmp" && mv "$tmp" "$SYNCTHING_CONFIG_FILE" || result=1
+        if [ "$result" -ne 0 ]; then
+            rm -f "$tmp"
+            log "Could not correct $SYNCTHING_CONFIG_FILE."
+        fi
+        if [ "$active" = true ]; then
+            systemctl start "$unit"
+        fi
+    fi
+    return "$result"
 }
 
 # Gets the local Syncthing Device ID (needed for filtering)
@@ -79,6 +152,18 @@ if [[ $EUID -ne 0 ]]; then
    exit 1
 fi
 
+if [ "${1:-}" = --local-only ]; then
+    enforce_local_only
+    exit
+fi
+
+# Correct older nodes before anything else. A missing or unreadable config is
+# tried again on each pass.
+LOCAL_ONLY=false
+if [ -f "$SYNCTHING_CONFIG_FILE" ] && enforce_local_only; then
+    LOCAL_ONLY=true
+fi
+
 # Give Syncthing and node-manager a moment on fresh boot
 sleep 30
 
@@ -90,6 +175,9 @@ while true; do
         log "Syncthing config ($SYNCTHING_CONFIG_FILE) not found. Waiting..."
         sleep 30
         continue
+    fi
+    if [ "$LOCAL_ONLY" = false ] && enforce_local_only; then
+        LOCAL_ONLY=true
     fi
     if [ ! -s "$REGISTRY_STATE_FILE" ]; then
         log "Mesh registry ($REGISTRY_STATE_FILE) not found or empty. Waiting..."

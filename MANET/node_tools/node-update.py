@@ -49,8 +49,9 @@ RUNTIME_SERVICES = (
     'mesh-voice.service', 'button-monitor.service', 'sae-watchdog.service',
     'batman-enslave-watch.service', 'led-boot.service', 'manet-wifi-uplink.service',
 )
-# Units written on the node whose shipped binaries the archive replaces.
-NODE_SERVICES = ('alfred.service',)
+# Units written on the node whose shipped binaries the archive replaces. The
+# peer manager corrects Syncthing's outside-contact settings when it starts.
+NODE_SERVICES = ('alfred.service', 'syncthing-peer-manager.service')
 RESTARTED_SERVICES = RUNTIME_SERVICES + NODE_SERVICES
 MARKERS = {"etc/manet_version.txt", "usr/local/bin/version.txt"}
 # A newer release's updater installs that release, not the one running now.
