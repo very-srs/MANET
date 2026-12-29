@@ -61,6 +61,7 @@ class ClientModel(SimTransition):
         self.cac_at = None
         self.scan_busy = 0
         self.follower_supported = False
+        self.moves_to_radar = False
         self.ap_start_fails = False
         self.unexpected_cac = False
         # None keeps the default SCAN capture. A string replaces it.
@@ -150,7 +151,9 @@ class ClientModel(SimTransition):
             raise subprocess.CalledProcessError(1, args, stderr=version)
         if args[0] == 'hostapd_cli':
             if 'status' in args:
-                return f'state={self.ap_state}\nfreq={self.ap_freq or ""}\ndfs_follow_station={int(self.ap_follow)}\n'
+                return (f'state={self.ap_state}\nfreq={self.ap_freq or ""}\n'
+                        f'dfs_follow_station={int(self.ap_follow)}\n'
+                        + 'csa_dfs_available=1\n' * self.moves_to_radar)
             if 'chan_switch' in args:
                 freq = int(args[args.index('chan_switch') + 2])
                 if self.csa_works:
@@ -332,12 +335,12 @@ class MeshHotspotTests(UplinkHarness):
     def test_unsafe_or_rejected_csa_releases_the_ap(self):
         stop = 'systemctl --no-block stop hostapd.service'
         self.model.dfs_available = True
-        for freq, count, quiet in ((5260, 5, False), (5200, 1, False),
-                                   (5200, 3, True), (5785, 5, False)):
+        for freq, count in ((5260, 5), (5200, 1), (5785, 5)):
             self.radio.calls.clear()
             self.uplink.mesh_switching = False
-            self.uplink.mesh_switch('wlan1', freq, count, quiet=quiet)
-            self.assertEqual(self.radio.calls, [stop])
+            self.uplink.mesh_switch('wlan1', freq, count)
+            self.assertEqual(self.radio.calls[-1], stop)
+            self.assertFalse([c for c in self.radio.calls if 'chan_switch' in c])
         for reply in ('FAIL', '', 'OK'):
             self.uplink.mesh_switching = False
             with mock.patch.object(self.model, 'command',
@@ -348,6 +351,37 @@ class MeshHotspotTests(UplinkHarness):
                     command.assert_called_once()
                     self.uplink.mesh_switch('wlan1', 5180, 5)
                 self.assertEqual(' '.join(command.call_args.args[0]), stop)
+
+    def test_phones_are_told_about_radar_moves(self):
+        self.model.moves_to_radar = True
+        self.uplink.store(self.model.run / 'manet-dfs-contract.json', {'operating': {
+            'channels': {'5': 5260}, 'dfs': {'fallback': {'5': 5200}}}})
+        # Onto the cleared channel: hostapd learns the backup channel first.
+        self.uplink.mesh_switch('wlan1', 5260, 10)
+        calls = [c for c in self.radio.calls if 'chanlist' in c or 'chan_switch' in c]
+        self.assertTrue(calls[0].endswith('set chanlist 40'))
+        self.assertIn('chan_switch 9 5260', calls[1])
+        self.assertNotIn('blocktx', calls[1])
+        # Away from it: data stops at once and both requests are accepted.
+        self.radio.calls.clear()
+        self.uplink.mesh_switching = False
+        for _ in range(2):
+            self.uplink.mesh_switch('wlan1', 5200, 3, quiet=True)
+        self.assertEqual(len(self.radio.calls), 2)
+        for call in self.radio.calls:
+            self.assertIn('chan_switch 2 5200', call)
+            self.assertTrue(call.endswith('blocktx'))
+        self.assertEqual(self.model.ap_state, 'ENABLED')
+
+    def test_radar_report_leaves_time_for_the_announced_move(self):
+        from manet_dfs import attr
+        events = wifi.UplinkEvents.__new__(wifi.UplinkEvents)
+        events.family, events.mesh, events.uplink = 22, 'wlan1', self.uplink
+        for event, waits in ((1, False), (0, True)):  # CAC finished, radar
+            body = bytes([94, 1, 0, 0]) + attr(168, struct.pack('I', event))
+            self.uplink.mesh_settle = 0
+            events.mesh_events(struct.pack('IHHII', len(body) + 16, 22, 0, 0, 0) + body)
+            self.assertEqual(self.uplink.mesh_settle > time.monotonic(), waits)
 
     def test_mt7916_mesh_only_he_and_pinned_radar_recovery(self):
         device = self.model.sysnet / 'wlan1/device/device'
@@ -381,6 +415,11 @@ class MeshHotspotTests(UplinkHarness):
             path.unlink()
         self.model.prepare_ap()
         self.assertIn('chanlist=52', self.uplink.hostapd.read_text())
+        plan['dfs'] = {'fallback': {'5': 5200}}
+        self.uplink.store(self.model.run / 'manet-dfs-contract.json',
+                          {'operating': plan})
+        self.model.prepare_ap()
+        self.assertIn('chanlist=40', self.uplink.hostapd.read_text())
 
     def test_mask_and_pending_job_do_not_spend_attempts(self):
         self.model.ap_state = ''

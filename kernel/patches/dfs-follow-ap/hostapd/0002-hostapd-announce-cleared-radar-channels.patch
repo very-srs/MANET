@@ -1,0 +1,87 @@
+Subject: [PATCH] hostapd 2.10: announce moves to cleared radar channels
+
+An AP beside the mesh moves with it. Announce a move to a radar channel
+that another receiver has already cleared, as for any other channel. The
+kernel checks the clearance again. Accept a repeated request for the move
+that is already announced or done, so that callers need not know who was
+first.
+Status reports csa_dfs_available=1.
+
+diff --git a/hostapd/ctrl_iface.c b/hostapd/ctrl_iface.c
+--- a/hostapd/ctrl_iface.c
++++ b/hostapd/ctrl_iface.c
+@@ -62,6 +62,7 @@
+ #include "ap/rrm.h"
+ #include "ap/dpp_hostapd.h"
+ #include "ap/dfs.h"
++#include "ap/hw_features.h"
+ #include "wps/wps_defs.h"
+ #include "wps/wps.h"
+ #include "fst/fst_ctrl_iface.h"
+@@ -2755,6 +2756,34 @@
+ #endif /* NEED_AP_MLME */
+ 
+ 
++#ifdef NEED_AP_MLME
++static int hostapd_ctrl_chan_cleared(struct hostapd_iface *iface, int freq)
++{
++	struct hostapd_hw_modes *modes;
++	u16 num_modes, flags;
++	u8 dfs_domain;
++	int i, j, cleared = 0;
++
++	/* iface->hw_features misses the CAC results of other interfaces. */
++	modes = hostapd_get_hw_feature_data(iface->bss[0], &num_modes, &flags,
++					    &dfs_domain);
++	for (i = 0; modes && i < num_modes; i++) {
++		for (j = 0; j < modes[i].num_channels; j++) {
++			if (modes[i].channels[j].freq == freq &&
++			    (modes[i].channels[j].flag &
++			     HOSTAPD_CHAN_DFS_MASK) ==
++			    HOSTAPD_CHAN_DFS_AVAILABLE)
++				cleared = 1;
++		}
++	}
++	if (modes)
++		hostapd_free_hw_features(modes, num_modes);
++
++	return cleared;
++}
++#endif /* NEED_AP_MLME */
++
++
+ static int hostapd_ctrl_iface_chan_switch(struct hostapd_iface *iface,
+ 					  char *pos)
+ {
+@@ -2806,6 +2835,20 @@
+ 		dfs_range += hostapd_is_dfs_overlap(
+ 			iface, bandwidth, settings.freq_params.center_freq2);
+ 
++	/* This move is already announced, for example after radar, or done. */
++	if (iface->bss[0]->csa_in_progress ?
++	    iface->bss[0]->cs_freq_params.freq == settings.freq_params.freq :
++	    iface->freq == settings.freq_params.freq &&
++	    bandwidth == CHAN_WIDTH_20 && !iface->conf->secondary_channel)
++		return 0;
++
++	/* A radar channel that another receiver has cleared needs no CAC here.
++	 * The kernel refuses the switch if the clearance is gone.
++	 */
++	if (dfs_range && bandwidth == CHAN_WIDTH_20 &&
++	    hostapd_ctrl_chan_cleared(iface, settings.freq_params.freq))
++		dfs_range = 0;
++
+ 	if (dfs_range) {
+ 		ret = ieee80211_freq_to_chan(settings.freq_params.freq, &chan);
+ 		if (ret == NUM_HOSTAPD_MODES) {
+diff --git a/src/ap/ctrl_iface_ap.c b/src/ap/ctrl_iface_ap.c
+--- a/src/ap/ctrl_iface_ap.c
++++ b/src/ap/ctrl_iface_ap.c
+@@ -687,6 +687,7 @@
+ 
+ 	ret = os_snprintf(buf + len, buflen - len,
+ 			  "dfs_follow_station=%d\n"
++			  "csa_dfs_available=1\n"
+ 			  "state=%s\n"
+ 			  "phy=%s\n"
+ 			  "freq=%d\n"

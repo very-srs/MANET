@@ -1506,7 +1506,8 @@ Ethernet auto-detection. Setup records the dedicated non-mesh radio in
 `/var/lib/ap_interface`. Without one, hostapd uses `manetap` on the live
 5 GHz mesh channel. Both interfaces use 20 MHz and a 100 TU beacon interval.
 The mesh stays attached to bat0. The Wi-Fi event service answers nl80211
-channel switch announcements and checks the result. A fresh supplicant join
+channel switch announcements and checks the result. Phones hear about moves to
+and from radar channels the same way. A fresh supplicant join
 stops hostapd first. The hotspot waits for the mesh to return and for any
 required radar clearance. The journal records why it stays off.
 

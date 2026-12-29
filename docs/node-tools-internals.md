@@ -435,7 +435,7 @@ interrupted.
 
 When supplied at build time, `manet-release-setup.py` verifies SHA-256 for the
 native Debian `hostapd` package and regulatory DB before invoking dpkg. It
-requires package version `2:2.10-24+manet1`, architecture arm64, the installed
+requires package version `2:2.10-24+manet2`, architecture arm64, the installed
 follower version marker, and the expected APT candidate. The shipped preference
 uses `Package: hostapd`, `Pin: version 2:2.10-24+manet*`, and
 `Pin-Priority: 1001`. Package setup is idempotent and runs before version commit
@@ -2761,17 +2761,32 @@ event service (`manet_wifi_uplink.py watch`) owns its hostapd:
   on hostapd, then both interfaces are checked. Hostapd announces one beacon
   less than the mesh has left, at least two, so it never holds back the mesh.
   Planned moves count ten beacons, about one second, because a sleeping phone
-  listens only about every half second. Radar moves keep their short count.
+  listens only about every half second.
+- Moves to a radar channel are announced too. Hostapd
+  `2.10-24+manet2` accepts one when the driver lists the channel as cleared,
+  and shows `csa_dfs_available=1` in its status. With an older hostapd the
+  hotspot stops before such a move and starts again on the cleared channel.
+- After a radar report both interfaces stop sending data and announce the
+  agreed backup channel, the mesh for three beacons. The radar guardian, the
+  event service and hostapd's own radar handling can each act first.
+  All three name the same channel: `chanlist` in the hostapd configuration
+  holds the backup from `/run/manet-dfs-contract.json`, and hostapd answers a
+  repeated request for a move in progress or already done with OK, without
+  announcing it again. If hostapd refuses, or
+  `manetap` is still on the old channel after 1.5 seconds, the guardian
+  stops the hotspot.
+- The mesh and `manetap` share one channel context. The kernel completes the
+  switch only when both have reserved the new channel. If one is missing, it
+  stops the interface that is ready.
 - A neighbor's switch can be heard so late that hostapd has no time to follow.
   The kernel then drops the mesh and the AP together. The service restarts the
   mesh supplicant once, unless a radar channel is configured. The AP follows
   when the mesh is back.
-- Before a fresh supplicant join, and before a switch to a radar channel,
-  hostapd stops. It starts again when the mesh is up on a channel that needs no
-  radar check or has passed it. The third receive chain keeps a finished
-  background check while hostapd stops, which needs
+- Before a fresh supplicant join hostapd stops. It starts again when the mesh
+  is up on a channel that needs no radar check or has passed it. The third
+  receive chain keeps a finished background check while hostapd stops, which
+  needs
   `kernel/patches/manet-mt7916/mt76/0051-serve-a-hotspot-beside-the-mesh.patch`.
-- A radar report on the live channel takes hostapd down together with the mesh.
 - A start that fails is tried a second time and then waits for a change of
   channel, mesh or credentials. A crashed hostapd is restarted by systemd
   (`Restart=on-abnormal`).

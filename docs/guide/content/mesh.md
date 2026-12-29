@@ -106,7 +106,8 @@ uses one when:
 
 If radar appears, the radio that hears it stops transmitting at once and
 switches to the backup. The other radios follow its announcement, or the
-message passed through 2.4 GHz and HaLow. The mesh then reconnects on the
+message passed through 2.4 GHz and HaLow. A hotspot on the same radio tells
+its phones to move there too. The mesh then reconnects on the
 backup by itself and stays off radar channels for 30 minutes.
 
 Radar protection stays on while a radio changes settings or installs an update.

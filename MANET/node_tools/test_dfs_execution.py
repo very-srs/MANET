@@ -80,7 +80,7 @@ class DfsNetlinkTests(unittest.TestCase):
             self.assertEqual(cmd, 102)
             parsed = dict(dfs.attributes(b''.join(attrs)))
             self.assertEqual(parsed[191], b'')
-            self.assertEqual(struct.unpack('I', parsed[183])[0], 5)
+            self.assertEqual(struct.unpack('I', parsed[183])[0], 10)
             self.assertEqual(struct.unpack('I', parsed[159])[0], 1)
             self.assertEqual(struct.unpack('I', parsed[38])[0], 5260)
             self.assertEqual(struct.unpack('I', parsed[160])[0], 5260)
@@ -222,11 +222,21 @@ class DfsCsaTests(unittest.TestCase):
                     patch.object(runtime.dfs,'external_owner'), \
                     patch('manet_ap_mesh.pause_mesh_ap',
                           side_effect=lambda iface: calls.append(['pause', iface])), \
+                    patch.object(runtime, 'mesh_hotspot') as hotspot, \
                     patch.object(runtime.dfs, 'switch_dfs',
                                  side_effect=lambda *a: calls.append(list(a))):
+                # An older hostapd would start its own radar check.
+                hotspot.return_value.radar_channel_ready.return_value = False
                 runner.apply({'5':5260})
                 self.assertLess(calls.index(['pause', 'mesh5']),
-                                calls.index(['mesh5', 5260]))
+                                calls.index(['mesh5', 5260, 10]))
+                hotspot.return_value.announce_move.assert_not_called()
+                calls.clear()
+                hotspot.return_value.radar_channel_ready.return_value = True
+                runner.apply({'5':5260})
+                self.assertNotIn(['pause', 'mesh5'], calls)
+                hotspot.return_value.announce_move.assert_called_once_with(
+                    'mesh5', 5260, 9, quiet=False, timeout=.2)
             self.assertFalse(any('reconfigure' in c or 'restart' in c for c in calls))
             self.assertIn('frequency=5260',config.read_text())
             hold.write_text(json.dumps(dict(main_active=False)))

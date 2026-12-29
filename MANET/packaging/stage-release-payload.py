@@ -17,11 +17,11 @@ def stage(destination, package, regdb, board):
     ).splitlines()
     if metadata != [
         'Package: hostapd',
-        'Version: 2:2.10-24+manet1',
+        'Version: 2:2.10-24+manet2',
         'Architecture: arm64',
     ]:
         raise ValueError(
-            'expected the native Debian 2:2.10-24+manet1 arm64 hostapd package'
+            'expected the native Debian 2:2.10-24+manet2 arm64 hostapd package'
         )
     if board == 'cm4' and (regdb is None or regdb.read_bytes()[:4] != b'RGDB'):
         raise ValueError('invalid regulatory.db header')
@@ -40,7 +40,7 @@ def stage(destination, package, regdb, board):
             dict(
                 schema=1,
                 board=board,
-                hostapd_version='2:2.10-24+manet1',
+                hostapd_version='2:2.10-24+manet2',
                 files=files,
             ),
             sort_keys=True,

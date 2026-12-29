@@ -53,11 +53,11 @@ class ReleaseSetupTests(unittest.TestCase):
 
     def command(self, args, **kwargs):
         if args[0] == 'dpkg-deb':
-            output = 'Package: hostapd\nVersion: 2:2.10-24+manet1\nArchitecture: arm64\n'
+            output = 'Package: hostapd\nVersion: 2:2.10-24+manet2\nArchitecture: arm64\n'
         elif args[0] == 'dpkg-query':
-            output = 'install ok installed 2:2.10-24+manet1 arm64'
+            output = 'install ok installed 2:2.10-24+manet2 arm64'
         elif args[0] == 'apt-cache':
-            output = '  Candidate: 2:2.10-24+manet1\n'
+            output = '  Candidate: 2:2.10-24+manet2\n'
         elif args[-1] == '-v':
             return SimpleNamespace(
                 returncode=1,

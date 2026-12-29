@@ -347,7 +347,7 @@ def start_cac(iface, frequency):
     request(iface, 94, channel_attrs(frequency) + [attr(308, b'')])
 
 
-def switch_dfs(iface, frequency):
+def switch_dfs(iface, frequency, beacons=10):
     """CSA includes HANDLE_DFS, required for a mesh entering radar channels."""
     request(iface, 102, channel_attrs(frequency) +
-            [attr(183, struct.pack('I', 5)), attr(191, b'')])
+            [attr(183, struct.pack('I', beacons)), attr(191, b'')])

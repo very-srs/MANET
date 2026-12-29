@@ -18,6 +18,9 @@ import time
 
 from manet_dfs import attributes, netlink_messages, subscribe_wireless
 
+# Seconds after a radar report before the hotspot is judged. The mesh and
+# hostapd announce their move and land within about half a second.
+RADAR_SETTLE = 1.5
 
 CONTROL_EVENTS = (
     'CTRL-EVENT-CONNECTED', 'CTRL-EVENT-DISCONNECTED',
@@ -254,6 +257,10 @@ class UplinkEvents:
                 continue
             if body[0] == 94:  # CAC or radar event
                 changed.add('change')
+                event = dict(attributes(body[4:])).get(168, b'')
+                if len(event) == 4 and not struct.unpack('I', event)[0]:
+                    # Radar. The move that follows takes the hotspot along.
+                    self.uplink.mesh_settle = time.monotonic() + RADAR_SETTLE
             if body[0] not in (110, 88):  # CH_SWITCH_STARTED_NOTIFY, CH_SWITCH_NOTIFY
                 continue
             fields = dict(attributes(body[4:]))

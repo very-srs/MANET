@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 
-from manet_ap_mesh import Transition, active_ap, borrowed_radio, locked, read_json, text
+from manet_ap_mesh import (Transition, active_ap, borrowed_radio, locked, radar_backup,
+                           read_json, text)
 from manet_config_io import atomic_write, load_kv_file, rewrite_keys, supplicant_string
 from manet_dfs import dfs_states
 from manet_wifi_events import UplinkEvents
@@ -250,6 +251,7 @@ class WifiUplink:
         self.mesh_missing = None
         self.mesh_starts = 0
         self.mesh_switching = False
+        self.mesh_target = None
         self.defer_ap_until = 0
         self.lost_at = None
 
@@ -510,8 +512,10 @@ class WifiUplink:
                         '', self.hostapd.read_text(), flags=re.M)
         parent = self.radio.mesh_parent()
         if parent:
-            # Restrict hostapd's autonomous radar recovery to this channel.
-            values['chanlist'] = values['channel']
+            # After radar hostapd announces a move by itself, to a channel
+            # of this list: the backup that the mesh moves to as well.
+            backup = radar_backup(self.run, freq)
+            values['chanlist'] = str(frequency_channel(backup or freq))
             values['beacon_int'] = '100'
             if five and self.mesh_he(parent):
                 values['ieee80211ax'] = '1'
@@ -1402,29 +1406,43 @@ class WifiUplink:
             self.store(self.status_path, previous)
             return False
 
+    def radar_channel_ready(self, timeout=.2):
+        """Only the MANET hostapd announces moves to cleared radar channels."""
+        return self.ap_status(timeout=timeout).get('csa_dfs_available') == '1'
+
+    def announce_move(self, iface, freq, beacons, *, quiet=False, timeout=.05):
+        """Tell phones which channel the mesh moves to. Return False if refused.
+
+        Quiet moves stop data at once, as radar rules ask. The MANET hostapd
+        accepts a repeated request, so the watcher, the agreement and the
+        radar guardian may all ask for the same move.
+        """
+        control = ['hostapd_cli', '-s', str(self.run), '-i', AP_VIF]
+        backup = radar_backup(self.run, freq)
+        if backup:
+            self.invoke([*control, 'set', 'chanlist', str(frequency_channel(backup))],
+                        timeout=timeout, optional=True)
+        reply = self.invoke([
+            *control, 'chan_switch', str(beacons), str(freq), f'center_freq1={freq}',
+            'bandwidth=20', 'ht', 'vht', *(['he'] if self.mesh_he(iface) else []),
+            *(['blocktx'] if quiet else [])], timeout=timeout, optional=True)
+        return reply.strip() == 'OK'
+
     def mesh_switch(self, iface, freq, count, *, quiet=False):
         """Give up the AP reservation if a joint switch is unsafe or late."""
         if self.radio.mesh_parent() != iface:
             return
         self.mesh_settle = time.monotonic() + RECOVERY_INTERVAL
-        overlap = self.mesh_switching
-        self.mesh_switching = True
-        # DFS CHAN_SWITCH triggers hostapd's own channel selection and CAC.
-        if (not quiet and not overlap and count >= 2
-                and freq in self.radio.csa_channels
-                and active_ap(self.run) == AP_VIF):
-            # Announce as long as the mesh does, for phones that sleep. The AP
-            # must not finish last, or it would hold back the mesh.
-            beacons = max(2, count - 1)
-            # Spend at most half a 100 TU beacon waiting for the reply.
-            he = ['he'] if self.mesh_he(iface) else []
-            reply = self.invoke([
-                'hostapd_cli', '-s', str(self.run), '-i', AP_VIF,
-                'chan_switch', str(beacons), str(freq), f'center_freq1={freq}',
-                'bandwidth=20', 'ht', 'vht', *he],
-                timeout=.05, optional=True)
-            if reply.strip() == 'OK':
-                return
+        overlap = self.mesh_switching and self.mesh_target != freq
+        self.mesh_switching, self.mesh_target = True, freq
+        if (not overlap and count >= 2 and active_ap(self.run) == AP_VIF
+                and (freq in self.radio.csa_channels or
+                     freq in self.radio.radar_channels and self.radar_channel_ready(.05))
+                # Announce as long as the mesh does, for phones that sleep.
+                # The AP must not finish last, or it would hold back the mesh.
+                # Each call may take at most half a 100 TU beacon.
+                and self.announce_move(iface, freq, max(2, count - 1), quiet=quiet)):
+            return
         self.invoke(['systemctl', '--no-block', 'stop', 'hostapd.service'],
                     timeout=1, optional=True)
 

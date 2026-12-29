@@ -63,7 +63,9 @@ class RadarFallbackTests(unittest.TestCase):
         marker = self.runner.run_dir / ACTIVE_AP
         marker.parent.mkdir()
         marker.write_text('manetap')
+        from manet_wifi_uplink import WifiUplink
         with patch.object(Transition, 'mesh_parent', return_value='mesh5'), \
+                patch.object(WifiUplink, 'announce_move', return_value=False), \
                 patch.object(runtime, 'command', side_effect=self.command):
             self.runner.vacate_dfs(self.plan)
         self.assertEqual(self.calls[0][-1], 'block-tx')
@@ -75,6 +77,29 @@ class RadarFallbackTests(unittest.TestCase):
                 patch.object(runtime, 'command', side_effect=self.command):
             runtime.fence_mesh_hotspot('mesh5', self.runner.run_dir)
         self.assertFalse(self.calls)
+
+    def test_radar_takes_the_hotspot_along_and_checks_that_it_left(self):
+        from manet_ap_mesh import ACTIVE_AP, Transition
+        from manet_wifi_uplink import WifiUplink
+        marker = self.runner.run_dir / ACTIVE_AP
+        marker.parent.mkdir()
+        marker.write_text('manetap')
+        fence = ['ip', 'link', 'set', 'dev', 'manetap', 'down']
+        with patch.object(Transition, 'mesh_parent', return_value='mesh5'), \
+                patch.object(WifiUplink, 'announce_move', return_value=True) as announce, \
+                patch.object(runtime.threading, 'Timer') as timer, \
+                patch.object(runtime, 'command', side_effect=self.command):
+            self.runner.vacate_dfs(self.plan)
+            self.assertEqual(announce.call_args.args, ('mesh5', 5200, 3))
+            self.assertTrue(announce.call_args.kwargs['quiet'])
+            self.assertNotIn(fence, self.calls)
+            _, check, args = timer.call_args.args
+            self.lands_at = 0  # The hotspot moved.
+            check(*args)
+            self.assertNotIn(fence, self.calls)
+            self.lands_at = 1e9  # It is still on the radar channel.
+            check(*args)
+            self.assertIn(fence, self.calls)
 
     def test_three_second_csa_keeps_mesh_bss_and_sae(self):
         self.pending()

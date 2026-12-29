@@ -115,9 +115,14 @@ radio-specific boot profile or operator policy file. The fallback mechanism
 has been benched, and the generic field health policy has confirmed real CM4
 kernel updates.
 
+`pack-ots-bundle.sh` turns a finished OpenTAKServer bundle folder into the
+release file `manet-ots-arm64.tar` and its checksum. `collect-ots-sources.py`
+gathers the source code that the programs in it require. Publication is in the
+[release guide](../releases/README.md).
+
 Release userland inputs use `MANET_HOSTAPD_DEB` and, for CM4,
 `MANET_REGDB`. The former must be the native Debian ARM64
-`hostapd_2.10-24+manet1_arm64.deb`, not a standalone cross-built binary.
+`hostapd_2.10-24+manet2_arm64.deb`, not a standalone cross-built binary.
 The latter is the DFS-tags-only database. All builders validate package
 identity and stage a digest inventory and APT pin. Only CM4 carries this
 unsigned regulatory DB. Rock 3A enforces signatures and must retain its
@@ -128,7 +133,7 @@ installed follower marker and APT candidate, and copies the DB for next boot.
 Missing requested inputs fail the build. No package is downloaded implicitly.
 
 ```bash
-MANET_HOSTAPD_DEB=/path/to/hostapd_2.10-24+manet1_arm64.deb \
+MANET_HOSTAPD_DEB=/path/to/hostapd_2.10-24+manet2_arm64.deb \
 MANET_REGDB=/path/to/regulatory.db \
 MANET_KERNEL_BOARD=cm4 MANET_LEGACY_BOOTSTRAP=1 \
 SBC_OVERLAY_DIR=/path/to/matched-cm4-overlay \

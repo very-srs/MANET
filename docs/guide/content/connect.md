@@ -34,12 +34,13 @@ An end-user device, or **EUD**, is the phone or computer attached to a radio. To
 | Auto | A wired device takes priority. With automatic channel selection enabled, the hotspot serves only while the radio is a gateway. |
 
 The hotspot uses dedicated Wi-Fi when available. Otherwise it shares the 5 GHz
-mesh radio and its channel, and that radio stays in the mesh. Phones may drop
-for a few seconds when the mesh changes channel or restarts, then reconnect by
-themselves. The hotspot is off while the 5 GHz mesh is off or waiting for a
-radar check. A radio with no 5 GHz mesh lends another mesh Wi-Fi radio to the
-hotspot and takes it back when the hotspot turns off. You can change the
-connection mode in [Node config](settings.md).
+mesh radio and its channel, and that radio stays in the mesh. When the mesh
+changes channel, the hotspot tells its phones the new channel and they move
+along, also when radar forces the change. A phone that misses the message
+reconnects by itself after a few seconds. The hotspot is off while the 5 GHz
+mesh is off or waiting for a radar check. A radio with no 5 GHz mesh lends
+another mesh Wi-Fi radio to the hotspot and takes it back when the hotspot
+turns off. You can change the connection mode in [Node config](settings.md).
 
 ### Open the local dashboard
 
@@ -129,7 +130,7 @@ management actions.
 
 ### AP ownership during ACS
 
-With `acs=y` and Auto EUD mode, a gateway can serve the AP. On `manetap` the AP follows every channel move of the 5 GHz mesh, and the mesh stays attached to `bat0`. Before a move to a radar channel hostapd stops, and it starts again on the cleared channel. A radar report stops it together with the mesh. If the AP borrows a mesh radio instead, its stored mesh configuration follows the agreed channel plan. Losing gateway status turns the AP off and returns a borrowed radio to mesh operation. Gateways do not perform Wi-Fi tourguide excursions.
+With `acs=y` and Auto EUD mode, a gateway can serve the AP. On `manetap` the AP follows every channel move of the 5 GHz mesh, and the mesh stays attached to `bat0`. Hostapd announces each move to its clients, including moves to and from radar channels. After a radar report both stop sending data and announce the agreed backup channel together. If the AP borrows a mesh radio instead, its stored mesh configuration follows the agreed channel plan. Losing gateway status turns the AP off and returns a borrowed radio to mesh operation. Gateways do not perform Wi-Fi tourguide excursions.
 
 
 ### ATAK boundary

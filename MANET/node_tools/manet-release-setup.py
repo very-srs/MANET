@@ -12,7 +12,7 @@ import sys
 
 from manet_kernel_update import sha256
 
-PACKAGE_VERSION = '2:2.10-24+manet1'
+PACKAGE_VERSION = '2:2.10-24+manet2'
 PIN = (
     'Package: hostapd\nPin: version 2:2.10-24+manet*\n' 'Pin-Priority: 1001\n'
 )

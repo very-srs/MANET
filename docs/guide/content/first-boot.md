@@ -21,7 +21,7 @@ The green heartbeat reports setup completion. Check the dashboard to see whether
 
 After [flashing](flash.md), insert the storage if it is removable (an eMMC enabled CM4 is the intended hardware). Connect the Ethernet port to a router with internet access, then connect a reliable power supply. Keep both connected while setup runs. A card written with [offline setup](flash.md#user-set-up-radios-without-internet) needs no internet, only the power supply.
 
-The radio downloads the selected MANET release, or takes it from the card after offline setup, then installs its software, configures the radios, and restarts several times. Allow about ten minutes. Download speed and hardware affect the time needed.
+The radio downloads the selected MANET release, or takes it from the card after offline setup, then installs its software, configures the radios, and restarts several times. Allow about ten minutes. Download speed and hardware affect the time needed. If the mesh uses OpenTAKServer, allow another ten minutes and the time for a 500 MB download. If that download fails, setup finishes without the server. Connect the radio to the internet and [install it later](../../../MANET/share/manet/ots/README.md#provision-and-start).
 
 ### Read the result
 

@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from manet_admin import AdminTransport, clock_ready, private_json_write, require_clock
@@ -49,6 +50,12 @@ GUARD_SECONDS = 5
 # Three mesh beacons can take over three seconds. TX stays blocked while
 # waiting for the accepted CSA; expiry uses interface-down recovery.
 DFS_CSA_WAIT_SECONDS = 10
+# Beacons that announce a 5 GHz move, 0.1 s apart. A sleeping phone listens
+# about every 0.5 s. Radar allows less time.
+MOVE_BEACONS = 10
+RADAR_BEACONS = 3
+# Hostapd announces a radar move for 5 beacons when it acts first.
+HOTSPOT_MOVE_SECONDS = 1.5
 WAKE_MARGIN = 0.05  # Lands a pass after a whole-second boundary, not before.
 # Local drift needs sustained idle observations; attempts use boot seconds.
 DRIFT_GRACE = 60
@@ -304,11 +311,51 @@ def deliver_background_radar(runtime, event, delivered):
     runtime.fence_unowned_radar(event[3])
 
 
+def mesh_hotspot(iface, run):
+    """Return the control object of a hotspot that shares this mesh radio."""
+    from manet_ap_mesh import Transition, active_ap
+    from manet_wifi_uplink import AP_VIF, WifiUplink
+    radio = Transition()
+    if active_ap(run) != AP_VIF or radio.mesh_parent() != iface:
+        return None
+    return WifiUplink(radio)
+
+
+def move_mesh_hotspot(iface, run, freq, *, beacons=RADAR_BEACONS, quiet=True):
+    """Announce the mesh's move to phones, or stop the hotspot at once."""
+    try:
+        hotspot = mesh_hotspot(iface, run)
+        if hotspot is None:
+            return
+        if hotspot.announce_move(iface, freq, beacons, quiet=quiet, timeout=.2):
+            if quiet:
+                check = threading.Timer(HOTSPOT_MOVE_SECONDS, check_hotspot_moved, (iface, run, freq))
+                check.daemon = True
+                check.start()
+            return
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f'Cannot move mesh hotspot: {error}', file=sys.stderr)
+    fence_mesh_hotspot(iface, run)
+
+
+def check_hotspot_moved(iface, run, freq):
+    """A hotspot that announced a move must not stay on a radar channel."""
+    try:
+        info = command(['iw', 'dev', 'manetap', 'info'], timeout=2)
+        match = re.search(r'channel.*\((\d+) MHz\)', info)
+        if not match or int(match[1]) == freq:
+            return
+    except subprocess.CalledProcessError:
+        return  # The interface is gone.
+    except (OSError, subprocess.SubprocessError):
+        pass  # Unknown readback cannot justify transmission.
+    fence_mesh_hotspot(iface, run)
+
+
 def fence_mesh_hotspot(iface, run):
     """Release the AP reservation after blocking mesh TX, without locks."""
-    from manet_ap_mesh import Transition, active_ap
     from manet_wifi_uplink import AP_VIF
-    if active_ap(run) != AP_VIF or Transition().mesh_parent() != iface:
+    if mesh_hotspot(iface, run) is None:
         return
     # The mesh block does not stop a second beaconing interface.
     for args in (['ip', 'link', 'set', 'dev', AP_VIF, 'down'],
@@ -353,7 +400,7 @@ def record_dfs_peer_switch(change, run):
         # Repeated notifications cannot renew the original bounded window.
         record['started_boottime'] = min(previous['started_boottime'], record['started_boottime'])
     private_json_write(path, record)
-    fence_mesh_hotspot(iface, run)
+    move_mesh_hotspot(iface, run, change['frequency'])
 
 
 def watch_background_radar(path=None):
@@ -945,14 +992,14 @@ class Runtime:
                 frequency = plan['dfs']['fallback']['5']
                 requested_at = boot_time()
                 command(['iw', 'dev', iface, 'switch', 'freq', str(frequency),
-                         'HT20', 'beacons', '3', 'block-tx'], timeout=2)
+                         'HT20', 'beacons', str(RADAR_BEACONS), 'block-tx'], timeout=2)
                 acknowledged_at = boot_time()
                 # Persist only after the kernel accepted TX blocking and CSA.
                 private_json_write(self.run_dir / 'manet-dfs-csa.json',
                     dict(plan=protocol.digest(plan), boot=self.boot,
                          frequency=frequency, requested_boottime=requested_at,
                          acknowledged_boottime=acknowledged_at))
-                fence_mesh_hotspot(iface, self.run_dir)
+                move_mesh_hotspot(iface, self.run_dir, frequency)
                 write_frequency(interface[1], frequency)
                 return True
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -1478,17 +1525,25 @@ class Runtime:
             # 5 GHz beacons every 0.1 s, and a sleeping phone wakes about
             # every 0.5 s. 2.4 GHz beacons once a second.
             command(['iw', 'dev', iface, 'switch', 'freq', str(freq),
-                     'HT20', 'beacons', '10' if freq >= 5000 else '5'], timeout=2)
+                     'HT20', 'beacons', str(MOVE_BEACONS) if freq >= 5000 else '5'], timeout=2)
 
         busy = set()
         for iface, freq in changes:
             command(['iw', 'dev', iface, 'set', 'bitrates'], timeout=2)
             try:
                 if freq in protocol.DFS_CHANNELS:
-                    # hostapd cannot join a mesh CSA into DFS.
-                    from manet_ap_mesh import pause_mesh_ap
-                    pause_mesh_ap(iface)
-                    dfs.switch_dfs(iface, freq)
+                    hotspot = mesh_hotspot(iface, self.run_dir)
+                    if hotspot and not hotspot.radar_channel_ready():
+                        from manet_ap_mesh import pause_mesh_ap
+                        pause_mesh_ap(iface)
+                        hotspot = None
+                    try:
+                        dfs.switch_dfs(iface, freq, MOVE_BEACONS)
+                    finally:
+                        # Also when a peer began this move a moment earlier.
+                        if hotspot:
+                            move_mesh_hotspot(iface, self.run_dir, freq,
+                                              beacons=MOVE_BEACONS - 1, quiet=False)
                 else:
                     announce(iface, freq)
             except (OSError, subprocess.SubprocessError, ValueError) as error:

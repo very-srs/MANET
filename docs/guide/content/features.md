@@ -81,8 +81,8 @@ setup steps and what to expect.
   checked it for radar, and the group has agreed a backup channel.
   A new group always starts on an ordinary channel.
 - If radar appears, the radio that hears it stops transmitting at once, the
-  mesh moves to the backup channel, and it stays off radar channels for
-  30 minutes.
+  mesh and its hotspots move to the backup channel, and the mesh stays off
+  radar channels for 30 minutes.
 - HaLow offers the channels and widths of your region. New US radios start on
   channel 10 at 907 MHz, 2 MHz wide. New EU radios start on channel 1 at
   863.5 MHz, 1 MHz wide.

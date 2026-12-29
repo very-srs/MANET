@@ -71,6 +71,16 @@ def active_ap(run=None):
     return text(run / ACTIVE_AP)
 
 
+def radar_backup(run, freq):
+    """Return the MHz the mesh agreed to use after radar on this channel."""
+    contract = read_json(run / 'manet-dfs-contract.json')
+    for key in ('pending', 'operating'):
+        plan = contract.get(key)
+        if plan and plan['channels'].get('5') == freq:
+            return plan.get('dfs', {}).get('fallback', {}).get('5')
+    return None
+
+
 def read_json(path):
     """Read object state, treating a missing or empty file as empty."""
     raw = text(path)
@@ -102,6 +112,7 @@ class Transition:
         self.network = Path(os.environ.get('MANET_AP_NETWORK_DIR', str(self.run / 'systemd/network')))
         self.selection = {}
         self.csa_channels = set()
+        self.radar_channels = set()
 
     def command(self, args, timeout=10):
         """Run a checked command with a seconds timeout and return stdout."""
@@ -196,6 +207,7 @@ class Transition:
             if 'disabled' not in m[2] and 'no IR' not in m[2]}
         self.csa_channels = {f for f, line in flags.items()
                              if 'radar detection' not in line}
+        self.radar_channels = flags.keys() - self.csa_channels
         if freq not in flags:
             raise ValueError('Mesh channel unavailable for the hotspot')
         if freq in self.csa_channels:
