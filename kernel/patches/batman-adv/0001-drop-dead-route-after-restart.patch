@@ -1,0 +1,34 @@
+batman-adv: drop a dead route when its originator has restarted
+
+A node that restarts continues with a new random OGM sequence number. When
+that number is lower than the old one, the route chosen before the restart
+looked newer than every new OGM and was kept until the neighbor was purged
+after 200 seconds, if its last throughput was higher than that of the paths
+the node can now be reached over. The node could send, but not receive.
+
+diff --git a/net/batman-adv/bat_v_ogm.c b/net/batman-adv/bat_v_ogm.c
+index 70846c9..e6cd047 100644
+--- a/net/batman-adv/bat_v_ogm.c
++++ b/net/batman-adv/bat_v_ogm.c
+@@ -751,6 +751,11 @@ static bool batadv_v_ogm_route_update(struct batadv_priv *bat_priv,
+ 	/* don't consider neighbours with worse throughput.
+ 	 * also switch route if this seqno is BATADV_V_MAX_ORIGDIFF newer than
+ 	 * the last received seqno from our best next hop.
++	 *
++	 * A seqno that is much older gets here only after the originator has
++	 * restarted with a new random seqno. The seqno of our best next hop is
++	 * then from before the restart and must not keep a dead route. A seqno
++	 * that is a little older comes from OGMs received at the same time.
+ 	 */
+ 	if (router) {
+ 		router_ifinfo = batadv_neigh_ifinfo_get(router, if_outgoing);
+@@ -766,7 +771,8 @@ static bool batadv_v_ogm_route_update(struct batadv_priv *bat_priv,
+ 		router_throughput = router_ifinfo->bat_v.throughput;
+ 		neigh_throughput = neigh_ifinfo->bat_v.throughput;
+ 
+-		if (neigh_seq_diff < BATADV_OGM_MAX_ORIGDIFF &&
++		if (neigh_seq_diff > -BATADV_OGM_MAX_ORIGDIFF &&
++		    neigh_seq_diff < BATADV_OGM_MAX_ORIGDIFF &&
+ 		    router_throughput >= neigh_throughput)
+ 			goto out;
+ 	}
