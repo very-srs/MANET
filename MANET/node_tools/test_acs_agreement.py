@@ -222,20 +222,33 @@ class RuntimeTests(AcsHarness):
         self.assertIn('iw dev wlan1 switch freq 5220 HT20 beacons 10',
                       (self.root / 'commands').read_text())
 
-    def busy_move(self, answers):
-        """Move 5 GHz while iw answers EBUSY; return the commands run."""
+    def busy_move(self, answers, delay=0):
+        """Move 5 GHz while iw answers EBUSY; return the commands run.
+
+        An accepted move lands after delay more reads of the channel.
+        """
         self.configure(None, 5805)
         calls, live, real = [], [5805], runtime.command
+        pending = []
 
         def command(args, timeout=5, input=None):
             args = [str(arg) for arg in args]
             calls.append(' '.join(args))
             if args[-1:] == ['info']:
+                if pending:
+                    pending[0][0] -= 1
+                    if pending[0][0] < 0:
+                        live[0] = pending.pop()[1]
                 return re.sub(r'\(\d+ MHz\)', f'({live[0]} MHz)',
                               real(args, timeout, input))
             if args[3:4] == ['switch']:
                 landed, error = answers.pop(0) if answers else (None, None)
-                live[0] = landed or live[0]
+                if landed and delay:
+                    pending[:] = [[delay, landed]]
+                else:
+                    live[0] = landed or live[0]
+                if isinstance(error, bytes):
+                    raise subprocess.TimeoutExpired(args, 2, stderr=error)
                 if error:
                     raise subprocess.CalledProcessError(240, args, stderr=error)
                 return ''
@@ -259,6 +272,16 @@ class RuntimeTests(AcsHarness):
         calls = self.busy_move([(None, error), (None, error), (5220, None)])
         self.assertEqual(sum(' switch ' in c for c in calls), 3)
         self.assertFalse([c for c in calls if c.startswith(('pause', 'wpa_cli', 'systemctl'))])
+
+    def test_late_accepted_switch_gets_its_whole_countdown(self):
+        error = 'command failed: Device or resource busy (-16)'
+        calls = self.busy_move([(None, error)] * 19 + [(5220, None)], delay=15)
+        self.assertEqual(sum(' switch ' in c for c in calls), 20)
+        self.assertFalse([c for c in calls if c.startswith(('pause', 'wpa_cli', 'systemctl'))])
+
+    def test_switch_that_times_out_still_rejoins(self):
+        calls = self.busy_move([(5220, b'late')])
+        self.assertIn('wpa_cli -i wlan1 reconfigure', calls)
 
     def test_refused_switch_still_rejoins(self):
         """Other errors stop the hotspot and rejoin on the new channel."""

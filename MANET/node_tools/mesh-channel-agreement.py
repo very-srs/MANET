@@ -1550,7 +1550,8 @@ class Runtime:
                 if freq in protocol.DFS_CHANNELS:
                     # A peer CSA may already be pending. Verify it below.
                     continue
-                if '(-16)' in (getattr(error, 'stderr', None) or ''):
+                # A timeout carries bytes here and takes the usual way out.
+                if '(-16)' in str(getattr(error, 'stderr', None) or ''):
                     # EBUSY: usually a peer that began this move a moment
                     # earlier. Following it keeps the mesh and hotspot up.
                     busy.add(iface)
@@ -1569,29 +1570,31 @@ class Runtime:
                 return bool(re.search(r'channel.*\(' + str(freq) + r' MHz\)', command(['iw', 'dev', iface, 'info'], timeout=2)))
             # Allow 20 reads with 0.5 s sleeps, then restart and repeat once.
             # Command time adds to the 10 s sleep budget of each attempt set.
-            for attempt in range(20):
-                if landed():
-                    break
+            reads = 20
+            while reads and not landed():
+                reads -= 1
                 if iface in busy:
                     # A scan or a move elsewhere was in the way: ask again.
                     try:
                         announce(iface, freq)
+                        # The countdown starts now, and so does the wait.
                         busy.discard(iface)
+                        reads = 20
                     except (OSError, subprocess.SubprocessError):
                         pass
                 time.sleep(.5)
-            else:
+            if not reads and not landed():
                 if freq in protocol.DFS_CHANNELS:
                     command(['ip', 'link', 'set', 'dev', iface, 'down'], timeout=2)
                     raise ValueError('DFS CSA failed to land')
                 from manet_ap_mesh import pause_mesh_ap
                 pause_mesh_ap(iface)
                 command(['systemctl', 'restart', f'wpa_supplicant@{iface}.service'], timeout=15)
-                for attempt in range(20):
-                    if landed():
-                        break
+                reads = 20
+                while reads and not landed():
+                    reads -= 1
                     time.sleep(.5)
-                else:
+                if not reads and not landed():
                     raise ValueError(f'{iface} did not reach {freq}')
         if channels.get('5') in protocol.DFS_CHANNELS:
             expected = plan['dfs']['holds'][self.own]
