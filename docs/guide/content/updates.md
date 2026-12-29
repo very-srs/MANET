@@ -36,8 +36,9 @@ clock for this check. The tools version shown can change before the kernel
 check finishes. A radio that already runs the release's kernel updates its
 tools without the extra restart.
 
-If the check fails, the radio returns to its previous kernel by itself and never
-tries that kernel again. If the new kernel cannot start at all, the firmware
+If the check fails, the radio returns to its previous kernel by itself and does
+not try that kernel again on its own. A weak power supply is a common reason.
+Fix it, run `sudo node-update.sh --cancel-kernel-trial`, and update again. If the new kernel cannot start at all, the firmware
 falls back to the old one on the next restart. A sealed radio may need one power
 cycle for that, so keep access to its power supply.
 

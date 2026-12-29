@@ -541,6 +541,31 @@ class KernelUpdateTests(unittest.TestCase):
         self.assertFalse((self.boot / 'tryboot.txt').exists())
         self.assert_old()
 
+    def test_a_cancelled_trial_can_be_repeated_with_the_same_payload(self):
+        self.updater.update()
+        module = self.root / 'usr/lib/modules/6.18-new/kernel/test.ko'
+        good = module.read_bytes()
+        # The radio crashed and came back on its old kernel.
+        (self.root / 'proc/sys/kernel/random/boot_id').write_text('after-fallback')
+        with self.assertRaisesRegex(Exception, 'did not confirm'):
+            self.updater.update()
+        self.updater.update(cancel_kernel=True)
+        self.assertFalse(self.updater.pending.exists())
+        module.write_bytes(b'half written')
+        record = self.updater.state / 'last-kernel-trial.json'
+        saved = record.read_text()
+        # Files of any other origin still stop the trial.
+        for foreign in (None, '[]', saved.replace('"cancelled"', '"attempted"')):
+            with self.subTest(foreign=foreign):
+                record.unlink(missing_ok=True) if foreign is None else record.write_text(foreign)
+                with self.assertRaisesRegex(kernel.KernelError, 'already exists'):
+                    self.updater.update()
+                self.assertEqual(module.read_bytes(), b'half written')
+        record.write_text(saved)
+        self.updater.update()
+        self.assertEqual(self.updater.kernel().read()['phase'], 'attempted')
+        self.assertEqual(module.read_bytes(), good)
+
     def test_unsupported_boot_settings_are_not_silently_removed(self):
         trial = self.updater.kernel()
         for directive in ('include usercfg.txt', 'auto_initramfs=2',

@@ -386,6 +386,19 @@ class KernelTrial:
                     return False
         return True
 
+    def cancelled(self, directory):
+        """Whether an administrator cancelled a trial of exactly this payload.
+
+        Its files are then this updater's own. Staging replaces every one of
+        them, as after an interruption, so the same release can be tried again.
+        """
+        try:
+            last = json.loads((self.u.state / 'last-kernel-trial.json').read_text())
+        except (FileNotFoundError, ValueError):
+            return False
+        return (isinstance(last, dict) and last.get('phase') == 'cancelled'
+                and last.get('manifest_sha256') == sha256(directory / MANIFEST))
+
     def preflight(self, directory):
         manifest = json.loads((directory / MANIFEST).read_text())
         if self.u.board() != 'cm4':
@@ -401,7 +414,7 @@ class KernelTrial:
             raise KernelError('Running kernel ' + manifest['release'] + ' is not this matched set; '
                               'a kernel update must have a new unique uname -r')
         modules = self.u.destination('usr/lib/modules/' + manifest['release'])
-        if modules.exists() or modules.is_symlink():
+        if modules.is_symlink() or modules.exists() and not self.cancelled(directory):
             raise KernelError('Candidate module directory already exists')
         if (self.boot / 'autoboot.txt').exists() or (self.boot / 'tryboot.txt').exists():
             raise KernelError('Existing autoboot/tryboot selector requires explicit commissioning')
@@ -613,7 +626,7 @@ class KernelTrial:
             slot = sha256(directory / MANIFEST)[:24]
             slot_path = self.u.destination('boot/firmware/manet/' + slot)
             firmware = self.u.destination('var/lib/manet-kernel/' + slot)
-            if slot_path.exists() or firmware.exists():
+            if (slot_path.exists() or firmware.exists()) and not self.cancelled(directory):
                 raise KernelError('Candidate slot already exists outside this transaction')
             info = dict(phase='staging', slot=slot, release=manifest['release'],
                         manifest_sha256=sha256(directory / MANIFEST),

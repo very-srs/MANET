@@ -2287,7 +2287,8 @@ bench override. Health gets up to 60 seconds within the 240-second boot
 confirmation deadline. A failed trial is retained for diagnosis and is never retried
 automatically. After returning to the original kernel, use
 `sudo node-update.sh --cancel-kernel-trial` to cancel an uncommitted trial.
-Candidate files are retained. Trials use the firmware kernel watchdog,
+Candidate files are retained, and the next update tries the same release
+again. Trials use the firmware kernel watchdog,
 `watchdog.open_timeout=120`, PID 1's runtime watchdog, and an independent
 300-second confirmation guard. The reset/fallback mechanism has been benched
 on CM4. The generic field health policy has confirmed real kernel updates on CM4.

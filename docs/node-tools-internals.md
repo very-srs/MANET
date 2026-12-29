@@ -357,7 +357,9 @@ trial keeps old runtime/version files, the recovery archive, and `kernel.json`.
 After booting the original kernel, `node-update.sh --cancel-kernel-trial`
 removes the pending transaction and recognized trial selector, preserving a
 `last-kernel-trial.json` diagnostic and all candidate files. Retained candidates
-are not automatically garbage-collected. A new trial must use a new unique
+are not automatically garbage-collected. A cancelled trial can be repeated
+with exactly the same payload: the diagnostic names its manifest digest, and
+staging writes every file again. Any other payload must use a new unique
 release and slot. Qualification must include interrupted selector writes and
 confirmation, not only a successful trial.
 
