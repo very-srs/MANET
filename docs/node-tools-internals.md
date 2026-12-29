@@ -143,8 +143,7 @@ The 0.589 block runs `manet-migrate-0589.py`. Older releases recorded a mesh
 radio in `/var/lib/ap_interface` when no other radio could carry the hotspot,
 and kept it out of `mesh_if`. That file now names only a radio outside the mesh,
 so the recorded radio would never return. The helper clears the role, rewrites
-the radio's networkd file and the dependencies of `batman-enslave.service`,
-enables its supplicant, and rejoins the mesh on the agreed channel. With an
+the radio's networkd file, enables its supplicant, and rejoins the mesh on the agreed channel. With an
 active Wi-Fi uplink on that radio, the uplink returns it when it ends. The same
 helper renames `operator_name` to `device_name`.
 

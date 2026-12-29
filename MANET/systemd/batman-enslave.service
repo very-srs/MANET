@@ -1,7 +1,9 @@
 [Unit]
 Description=BATMAN Advanced Interface Manager
 After=network-online.target sys-subsystem-net-devices-wlan0.device sys-subsystem-net-devices-wlan1.device sys-subsystem-net-devices-wlan2.device wpa_supplicant@wlan0.service wpa_supplicant@wlan1.service wpa_supplicant-s1g-wlan2.service
-Wants=network-online.target wpa_supplicant@wlan0.service wpa_supplicant@wlan1.service wpa_supplicant-s1g-wlan2.service
+# Setup enables the supplicant of each radio that this node has, and the start
+# script starts them too. Wanting one here waits 90 s for a missing radio.
+Wants=network-online.target
 
 [Service]
 Type=oneshot

@@ -15,23 +15,17 @@ spec = importlib.util.spec_from_file_location(
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
 
-ENSLAVE = ('[Unit]\nAfter=network-online.target sys-subsystem-net-devices-wlan0.device  '
-           'wpa_supplicant@wlan0.service \nWants=network-online.target wpa_supplicant@wlan0.service \n\n'
-           '[Service]\nType=oneshot\n')
-
 
 class MigrationTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
-        for name in ('var/lib', 'run', 'etc/systemd/network', 'etc/systemd/system',
+        for name in ('var/lib', 'run', 'etc/systemd/network',
                      'sys/class/net/wlan0', 'sys/class/net/wlan1'):
             (self.root / name).mkdir(parents=True)
         for iface, mac in (('wlan0', '02:00:00:00:00:00'), ('wlan1', '02:00:00:00:00:01')):
             (self.root / 'sys/class/net' / iface / 'address').write_text(mac + '\n')
-        self.unit = self.root / 'etc/systemd/system/batman-enslave.service'
-        self.unit.write_text(ENSLAVE)
         self.migration = helper.Migration(self.root)
         self.migration.run = MagicMock(return_value='')
         self.uplink = MagicMock()
@@ -65,27 +59,21 @@ class MigrationTests(unittest.TestCase):
         network = (self.root / 'etc/systemd/network/30-wlan1.network').read_text()
         self.assertIn('MACAddress=02:00:00:00:00:01\n', network)
         self.assertNotIn('Unmanaged', network)
-        unit = self.unit.read_text()
-        self.assertIn('sys-subsystem-net-devices-wlan1.device', unit)
-        self.assertEqual(unit.count('wpa_supplicant@wlan1.service'), 2)
-        self.assertEqual(unit.count('wpa_supplicant@wlan0.service'), 2)
         self.assertIn(('systemctl', 'enable', 'wpa_supplicant@wlan1.service'), self.commands())
 
     def test_a_second_run_changes_nothing(self):
         self.write(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', no_mesh_if='', halow_if='')
         self.migration.roles_to_mesh()
-        before = self.unit.read_text()
         (self.root / 'run/manet-eud-ap').mkdir()
         (self.root / 'run/manet-eud-ap/interface').write_text('manetap\n')
         self.migration.run.reset_mock()
         self.migration.roles_to_mesh()
-        self.assertEqual((self.unit.read_text(), self.rejoined(), self.commands()), (before, ['wlan1'], []))
+        self.assertEqual((self.rejoined(), self.commands()), (['wlan1'], []))
 
     def test_dedicated_hotspot_radio_keeps_its_role(self):
         self.write(ap_interface='wlan3', ap_mesh_band='', mesh_if='wlan0\nwlan1', no_mesh_if='wlan3', halow_if='')
         self.migration.roles_to_mesh()
         self.assertEqual((self.read('ap_interface'), self.rejoined()), ('wlan3', []))
-        self.assertEqual(self.unit.read_text(), ENSLAVE)
         # A hotspot started by the old release has not told ATAK about itself.
         self.assertIn(('systemctl', 'try-restart', 'hostapd.service'), self.commands())
 

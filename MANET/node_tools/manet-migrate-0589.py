@@ -51,21 +51,12 @@ class Migration:
             if IFACE.fullmatch(name) and name not in others]
         return dedicated, taken
 
-    def boot_files(self, iface):
-        """Let networkd, the supplicant and batman-adv start this mesh radio."""
+    def network_file(self, iface):
+        """Let networkd manage this mesh radio."""
         mac = (self.root / 'sys/class/net' / iface / 'address').read_text().strip()
         atomic_write(self.root / f'etc/systemd/network/30-{iface}.network',
                      f'[Match]\nMACAddress={mac}\n\n[Network]\n\n[Link]\n'
                      'RequiredForOnline=no\nMTUBytes=1532\n', mode=0o644)
-        unit = self.root / 'etc/systemd/system/batman-enslave.service'
-        lines = []
-        for line in unit.read_text().splitlines():
-            key, _, value = line.partition('=')
-            wanted = {'After': (f'sys-subsystem-net-devices-{iface}.device',
-                                f'wpa_supplicant@{iface}.service'),
-                      'Wants': (f'wpa_supplicant@{iface}.service',)}.get(key, ())
-            lines.append(' '.join([line.rstrip(), *(name for name in wanted if name not in value.split())]))
-        atomic_write(unit, '\n'.join(lines) + '\n', mode=0o644)
 
     def roles_to_mesh(self):
         """Return a mesh radio that the hotspot had to itself."""
@@ -84,7 +75,7 @@ class Migration:
         self.run('systemctl', 'disable', '--now', 'hostapd.service')
         with locked(uplink.radio.channel_lock):
             for iface in taken:
-                self.boot_files(iface)
+                self.network_file(iface)
             self.run('systemctl', 'daemon-reload')
             for iface in taken:
                 self.run('systemctl', 'enable', f'wpa_supplicant@{iface}.service')

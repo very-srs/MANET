@@ -1154,37 +1154,6 @@ net.ipv6.conf.br0.accept_ra = 1
 net.ipv4.conf.br0.proxy_arp = 1
 EOF
 
-# Build dependency strings to make batman-enslave service file
-AFTER_DEVICES=""
-WANTS_SERVICES=""
-INT_CT=0
-for WLAN in $(cat /var/lib/mesh_if); do
-    AFTER_DEVICES+="sys-subsystem-net-devices-$WLAN.device "
-    WANTS_SERVICES+="wpa_supplicant@$WLAN.service "
-    ((INT_CT++))
-done
-for WLAN in $(cat /var/lib/halow_if | head -n 1); do
-    AFTER_DEVICES+="sys-subsystem-net-devices-$WLAN.device "
-    WANTS_SERVICES+="wpa_supplicant-s1g-$WLAN.service "
-    ((INT_CT++))
-done
-
-cat <<- EOF > /etc/systemd/system/batman-enslave.service
-[Unit]
-Description=BATMAN Advanced Interface Manager
-After=network-online.target ${AFTER_DEVICES} ${WANTS_SERVICES}
-Wants=network-online.target ${WANTS_SERVICES}
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/bin/batman-if-setup.sh start
-ExecStop=/usr/local/bin/batman-if-setup.sh stop
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
 systemctl daemon-reload
 systemctl enable batman-enslave.service
 systemctl enable batman-enslave-watch.service
