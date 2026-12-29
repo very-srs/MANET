@@ -1,0 +1,28 @@
+[Unit]
+Description=Erase the MANET radio root disk (%I)
+# Do not let a target shutdown transaction stop a sanitize in progress.
+DefaultDependencies=no
+After=local-fs.target
+RefuseManualStop=yes
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/bin/python3 -B /usr/local/bin/manet-radio-wipe.py %I
+# Resolve dynamic symbols at startup and avoid lazy message-catalog loads.
+Environment=LD_BIND_NOW=1 LC_ALL=C
+Restart=no
+KillSignal=SIGTERM
+SendSIGKILL=no
+TimeoutStopSec=infinity
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-1000
+UMask=0077
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_SYS_BOOT CAP_IPC_LOCK CAP_NET_ADMIN
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/%I rw
+DeviceAllow=/dev/rfkill w
+StandardOutput=null
+StandardError=journal

@@ -1,0 +1,71 @@
+--- a/opentakserver/app.py
++++ b/opentakserver/app.py
+@@ -464,16 +464,18 @@
+         # Download the icon sets if they aren't already in the DB
+         icons = db.session.query(Icon).count()
+         if icons == 0:
+-            logger.info("Downloading icons...")
++            # An image can carry the icon sets, so a server without internet has them.
++            icon_file = os.getenv("OTS_ICONSETS")
++            logger.info("Loading icons..." if icon_file else "Downloading icons...")
+             try:
+-                r = requests.get(
+-                    "https://github.com/brian7704/OpenTAKServer-Installer/raw/master/iconsets.sqlite",
+-                    stream=True,
+-                )
+-                with open(
+-                    os.path.join(app.config.get("OTS_DATA_FOLDER"), "icons.sqlite"), "wb"
+-                ) as f:
+-                    f.write(r.content)
++                if not icon_file:
++                    icon_file = os.path.join(app.config.get("OTS_DATA_FOLDER"), "icons.sqlite")
++                    r = requests.get(
++                        "https://github.com/brian7704/OpenTAKServer-Installer/raw/master/iconsets.sqlite",
++                        stream=True,
++                    )
++                    with open(icon_file, "wb") as f:
++                        f.write(r.content)
+ 
+                 def dict_factory(cursor, row):
+                     d = {}
+@@ -481,9 +483,7 @@
+                         d[col[0]] = row[idx]
+                     return d
+ 
+-                con = sqlite3.connect(
+-                    os.path.join(app.config.get("OTS_DATA_FOLDER"), "icons.sqlite")
+-                )
++                con = sqlite3.connect(icon_file)
+                 con.row_factory = dict_factory
+                 cur = con.cursor()
+                 rows = cur.execute("SELECT * FROM icons")
+@@ -543,13 +543,27 @@
+             .join(fsqla_v3.FsModels.roles_users)
+             .where(Role.name == "administrator")
+         ).scalar()
++        # A deployment can supply the administrator's password in a file. The
++        # account then follows that file each time the server starts.
++        password_file = os.getenv("OTS_ADMIN_PASSWORD_FILE")
++        password = "password"
++        if password_file:
++            with open(password_file) as source:
++                password = source.read().rstrip("\n")
+         if not admin_user:
+-            logger.info("Creating administrator account. The password is 'password'")
++            logger.info("Creating administrator account")
+             app.security.datastore.create_user(
+                 username="administrator",
+-                password=hash_password("password"),
++                password=hash_password(password),
+                 roles=["administrator"],
+             )
++        elif password_file:
++            from flask_security import verify_password
++
++            administrator = app.security.datastore.find_user(username="administrator")
++            if administrator and not verify_password(password, administrator.password):
++                logger.info("Updating the administrator password")
++                administrator.password = hash_password(password)
+         db.session.commit()
+ 
+     if app.config.get("OTS_ENABLE_MESHTASTIC"):

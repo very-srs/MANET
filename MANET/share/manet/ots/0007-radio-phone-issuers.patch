@@ -1,0 +1,15 @@
+Let the CoT listener learn newly published radio issuers from an OpenSSL CA
+directory while keeping the mesh root as its CA file.
+
+--- a/opentakserver/eud_handler/EudServerSSL.py
++++ b/opentakserver/eud_handler/EudServerSSL.py
+@@ -35,6 +35,9 @@
+         ssl_context.load_verify_locations(
+             cafile=os.path.join(self.app_context.config.get("OTS_CA_FOLDER"), "ca.pem")
+         )
++        capath = os.getenv("OTS_MESH_CLIENT_CAPATH")
++        if capath:
++            ssl_context.load_verify_locations(capath=capath)
+         self.socket = ssl_context.wrap_socket(
+             self.socket, server_side=True, do_handshake_on_connect=False
+         )

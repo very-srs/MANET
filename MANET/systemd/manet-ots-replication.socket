@@ -1,0 +1,20 @@
+[Unit]
+Description=MANET OTS replication to copies on other radios
+# Listen only after the OTS stack is up. Default socket ordering before
+# sockets.target would form a cycle with this service at boot.
+DefaultDependencies=no
+Requires=manet-ots.service
+After=manet-ots.service
+PartOf=manet-ots.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Socket]
+ListenStream=0.0.0.0:8191
+BindToDevice=br0
+Accept=yes
+MaxConnections=16
+KeepAlive=yes
+KeepAliveTimeSec=30
+KeepAliveIntervalSec=10
+KeepAliveProbes=4

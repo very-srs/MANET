@@ -1,0 +1,33 @@
+[Unit]
+Description=MANET single-host OpenTAKServer
+Requires=docker.service
+PartOf=docker.service
+After=docker.service network-online.target
+Wants=network-online.target manet-ots-stream.socket manet-ots-marti.socket manet-ots-replication.socket
+ConditionPathExists=/var/lib/manet-ots/compose.env
+# A radio holding a copy of another host's service serves only after promotion.
+ConditionPathExists=!/var/lib/manet-ots/replica.json
+# A former host stays stopped after its copy was promoted.
+ConditionPathExists=!/var/lib/manet-ots/fenced.json
+ConditionPathExists=/usr/local/share/manet/ots/compose.yml
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=manet-ots
+RuntimeDirectoryMode=0700
+WorkingDirectory=/usr/local/share/manet/ots
+ExecStartPre=/usr/bin/python3 /usr/local/bin/manet_ots_replica.py service-identity
+ExecStartPre=/usr/bin/python3 /usr/local/bin/manet_ots_replica.py admin-password
+ExecStartPre=/usr/bin/python3 /usr/local/bin/manet_ots_replica.py phone-trust
+ExecStart=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /usr/local/share/manet/ots/compose.yml up --detach --wait --wait-timeout 600
+ExecStartPost=/usr/bin/python3 /usr/local/bin/manet_tak_vip.py claim
+ExecStopPost=-/usr/bin/python3 /usr/local/bin/manet_tak_vip.py release
+ExecStopPost=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /usr/local/share/manet/ots/compose.yml stop
+Restart=on-failure
+RestartSec=20
+TimeoutStartSec=640
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target docker.service

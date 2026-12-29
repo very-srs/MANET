@@ -1,0 +1,172 @@
+Sign tokens and authenticate outgoing federation with a configurable key.
+MANET points these settings at a credential owned by the OTS service, so tokens
+and a federation link keep working when the service moves to another radio.
+
+--- a/opentakserver/blueprints/marti_api/mission_marti_api.py
++++ b/opentakserver/blueprints/marti_api/mission_marti_api.py
+@@ -63,12 +63,7 @@
+ 
+     token = token.replace("Bearer ", "")
+ 
+-    with open(
+-        os.path.join(
+-            app.config.get("OTS_CA_FOLDER"), "certs", "opentakserver", "opentakserver.pub"
+-        ),
+-        "r",
+-    ) as key:
++    with open(app.config.get("OTS_SIGNING_PUBLIC_KEY"), "r") as key:
+         try:
+             return jwt.decode(token, key.read(), algorithms=["RS256"])
+         except BaseException as e:
+@@ -162,12 +157,7 @@
+         "MISSION_GUID": mission.guid,
+     }
+ 
+-    server_key = open(
+-        os.path.join(
+-            app.config.get("OTS_CA_FOLDER"), "certs", "opentakserver", "opentakserver.nopass.key"
+-        ),
+-        "r",
+-    )
++    server_key = open(app.config.get("OTS_SIGNING_KEY"), "r")
+ 
+     token = jwt.encode(payload, server_key.read(), algorithm="RS256")
+     server_key.close()
+--- a/opentakserver/blueprints/ots_api/federation_api.py
++++ b/opentakserver/blueprints/ots_api/federation_api.py
+@@ -89,12 +89,7 @@
+     if not form.validate():
+         return jsonify({"success": False, "errors": form.errors}), 400
+ 
+-    with open(
+-        os.path.join(
+-            app.config.get("OTS_CA_FOLDER"), "certs", "opentakserver", "opentakserver.nopass.key"
+-        ),
+-        "rb",
+-    ) as key:
++    with open(app.config.get("OTS_SIGNING_KEY"), "rb") as key:
+         expiration_date = form.expiration.data or 0
+ 
+         jwt_token = jwt.encode(
+--- a/opentakserver/blueprints/ots_api/token_api.py
++++ b/opentakserver/blueprints/ots_api/token_api.py
+@@ -56,12 +56,7 @@
+         if not user or not verify_password(password, user.password):
+             return jsonify({"success": False, "error": "Invalid username or password"}), 400
+ 
+-    with open(
+-        os.path.join(
+-            app.config.get("OTS_CA_FOLDER"), "certs", "opentakserver", "opentakserver.nopass.key"
+-        ),
+-        "rb",
+-    ) as key:
++    with open(app.config.get("OTS_SIGNING_KEY"), "rb") as key:
+         token = jwt.encode(
+             {
+                 "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365),
+--- a/opentakserver/defaultconfig.py
++++ b/opentakserver/defaultconfig.py
+@@ -88,6 +88,20 @@
+ 
+     # Federation
+     OTS_FEDERATION_CERTIFICATE = os.path.join(OTS_CA_FOLDER, "ca.pem")
++    # Key and certificate that sign tokens and authenticate outgoing federation.
++    # They default to the TLS server credential and can belong to the service instead.
++    OTS_SIGNING_KEY = os.getenv(
++        "OTS_SIGNING_KEY",
++        os.path.join(OTS_CA_FOLDER, "certs", "opentakserver", "opentakserver.nopass.key"),
++    )
++    OTS_SIGNING_PUBLIC_KEY = os.getenv(
++        "OTS_SIGNING_PUBLIC_KEY",
++        os.path.join(OTS_CA_FOLDER, "certs", "opentakserver", "opentakserver.pub"),
++    )
++    OTS_SIGNING_CERTIFICATE = os.getenv(
++        "OTS_SIGNING_CERTIFICATE",
++        os.path.join(OTS_CA_FOLDER, "certs", "opentakserver", "opentakserver.pem"),
++    )
+     OTS_FEDERATION_HEALTHCHECK = True
+     OTS_FEDERATION_HEALTHCHECK_INTERVAL = 5
+ 
+--- a/opentakserver/fed_client/fed_client.py
++++ b/opentakserver/fed_client/fed_client.py
+@@ -100,21 +100,11 @@
+                 "rb",
+             ).read(),
+             open(
+-                os.path.join(
+-                    self.context.app.config.get("OTS_CA_FOLDER"),
+-                    "certs",
+-                    "opentakserver",
+-                    "opentakserver.nopass.key",
+-                ),
++                self.context.app.config.get("OTS_SIGNING_KEY"),
+                 "rb",
+             ).read(),
+             open(
+-                os.path.join(
+-                    self.context.app.config.get("OTS_CA_FOLDER"),
+-                    "certs",
+-                    "opentakserver",
+-                    "opentakserver.pem",
+-                ),
++                self.context.app.config.get("OTS_SIGNING_CERTIFICATE"),
+                 "rb",
+             ).read(),
+         )
+--- a/opentakserver/fed_client/fed_daemon.py
++++ b/opentakserver/fed_client/fed_daemon.py
+@@ -124,21 +124,11 @@
+                     "rb",
+                 ).read(),
+                 open(
+-                    os.path.join(
+-                        self.app.config.get("OTS_CA_FOLDER"),
+-                        "certs",
+-                        "opentakserver",
+-                        "opentakserver.nopass.key",
+-                    ),
++                    self.app.config.get("OTS_SIGNING_KEY"),
+                     "rb",
+                 ).read(),
+                 open(
+-                    os.path.join(
+-                        self.app.config.get("OTS_CA_FOLDER"),
+-                        "certs",
+-                        "opentakserver",
+-                        "opentakserver.pem",
+-                    ),
++                    self.app.config.get("OTS_SIGNING_CERTIFICATE"),
+                     "rb",
+                 ).read(),
+             )
+--- a/opentakserver/models/Token.py
++++ b/opentakserver/models/Token.py
+@@ -83,26 +83,13 @@
+         if self.expiration:
+             token["exp"] = self.expiration
+ 
+-        with open(
+-            os.path.join(
+-                app.config.get("OTS_CA_FOLDER"),
+-                "certs",
+-                "opentakserver",
+-                "opentakserver.nopass.key",
+-            ),
+-            "rb",
+-        ) as key:
++        with open(app.config.get("OTS_SIGNING_KEY"), "rb") as key:
+             encoded_token = jwt.encode(token, key.read(), algorithm="RS256")
+             return encoded_token
+ 
+     @staticmethod
+     def verify_token(username, token: str) -> bool:
+-        with open(
+-            os.path.join(
+-                app.config.get("OTS_CA_FOLDER"), "certs", "opentakserver", "opentakserver.pub"
+-            ),
+-            "r",
+-        ) as key:
++        with open(app.config.get("OTS_SIGNING_PUBLIC_KEY"), "r") as key:
+             try:
+                 # Will raise InvalidTokenError on bad signature, expired, or before the nbf date
+                 decoded_token: dict = jwt.decode(

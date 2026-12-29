@@ -1,0 +1,9 @@
+[Unit]
+Description=MANET OTS marti socket relay
+PartOf=manet-ots.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=64 /run/manet-ots/marti.sock
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes

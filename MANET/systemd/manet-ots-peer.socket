@@ -1,0 +1,14 @@
+[Unit]
+Description=MANET OTS peer requests from other radios
+ConditionPathExists=/etc/manet/tak-pki/issuer.key
+
+[Socket]
+ListenStream=0.0.0.0:8190
+BindToDevice=br0
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=2
+
+[Install]
+# BindToDevice already binds this socket to br0. Listen again when br0 returns.
+WantedBy=sockets.target sys-subsystem-net-devices-br0.device

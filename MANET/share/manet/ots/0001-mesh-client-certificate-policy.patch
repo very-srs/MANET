@@ -1,0 +1,197 @@
+Authorize ATAK clients by the certificates MANET radios issue.
+TLS has already verified the chain to the mesh root. A MANET EUD certificate
+becomes an ordinary OTS user on first contact. MANET only.
+
+--- a/opentakserver/blueprints/marti_api/__init__.py
++++ b/opentakserver/blueprints/marti_api/__init__.py
+@@ -1,4 +1,9 @@
+-from flask import Blueprint
++from urllib.parse import unquote
++
++from cryptography import x509
++from flask import Blueprint, current_app, g, request
++
++from opentakserver.mesh_client_policy import authorize_mesh_client, mesh_clients_enabled
+ 
+ from opentakserver.blueprints.marti_api.certificate_enrollment_api import (
+     certificate_authority_api_blueprint,
+@@ -27,3 +32,18 @@
+ marti_blueprint.register_blueprint(mission_marti_api)
+ marti_blueprint.register_blueprint(contacts_api)
+ marti_blueprint.register_blueprint(video_marti_api)
++
++
++@marti_blueprint.before_request
++def require_mesh_certificate():
++    if not mesh_clients_enabled():
++        return None
++    encoded = request.headers.get(current_app.config["OTS_SSL_CERT_HEADER"], "")
++    try:
++        leaf = x509.load_pem_x509_certificate(unquote(encoded).encode())
++    except ValueError:
++        return "", 403
++    if not authorize_mesh_client(current_app, leaf):
++        return "", 403
++    g.mesh_client_certificate = leaf
++    return None
+--- a/opentakserver/blueprints/marti_api/marti_api.py
++++ b/opentakserver/blueprints/marti_api/marti_api.py
+@@ -6,7 +6,7 @@
+ from cryptography.hazmat.primitives.asymmetric import padding
+ from flask import Blueprint
+ from flask import current_app as app
+-from flask import jsonify, request, send_from_directory
++from flask import g, jsonify, request, send_from_directory
+ from flask_babel import gettext
+ from cryptography import x509
+ from cryptography.x509 import UnsupportedGeneralNameType
+@@ -17,6 +17,7 @@
+ from opentakserver import __version__ as version
+ from opentakserver.extensions import db, logger
+ from opentakserver.functions import datetime_from_iso8601_string, iso8601_string_from_datetime
++from opentakserver.mesh_client_policy import mesh_clients_enabled
+ from opentakserver.models.EUD import EUD
+ from opentakserver.models.Point import Point
+ 
+@@ -26,6 +27,9 @@
+ # Verifies the client cert forwarded by nginx in the X-Ssl-Cert header
+ # Returns the parsed cert if valid, otherwise returns None
+ def verify_client_cert() -> x509.Certificate | None:
++    if mesh_clients_enabled():
++        return g.get("mesh_client_certificate")
++
+     cert_header = app.config.get("OTS_SSL_CERT_HEADER")
+     if cert_header not in request.headers:
+         return None
+--- a/opentakserver/eud_handler/EudHandlerSSL.py
++++ b/opentakserver/eud_handler/EudHandlerSSL.py
+@@ -1,6 +1,9 @@
+ import traceback
+ 
++from cryptography import x509
++
+ from opentakserver.eud_handler.EudHandler import EudHandler
++from opentakserver.mesh_client_policy import authorize_mesh_client, mesh_clients_enabled
+ 
+ 
+ class EudHandlerSSL(EudHandler):
+@@ -18,6 +21,18 @@
+             self.request.settimeout(10)
+             self.request.do_handshake()
+             self.request.settimeout(None)
++            if mesh_clients_enabled():
++                leaf = x509.load_der_x509_certificate(self.request.getpeercert(binary_form=True))
++                with self.app.app_context():
++                    user = authorize_mesh_client(self.app, leaf)
++                    if user is None:
++                        self.logger.warning("Mesh client certificate authorization denied")
++                        self.close_connection()
++                        return
++                    self.common_name = user.username
++                    self.user = user
++                    self.is_authenticated = True
++                return
+             for c in self.request.getpeercert()["subject"]:
+                 if c[0][0] == "commonName":
+                     self.common_name = c[0][1]
+--- a/opentakserver/mesh_client_policy.py
++++ b/opentakserver/mesh_client_policy.py
+@@ -0,0 +1,98 @@
++"""MANET mesh client authorization.
++
++Each MANET radio issues ATAK client certificates from its own intermediate,
++which the mesh root signs. The TLS layer verifies that chain to the mesh root
++before this code runs: OTS's streaming listener with its CA file, and nginx
++for Marti. Certificates the radios issue for EUDs carry the MANET EUD
++organizational unit. Their common name becomes an ordinary OTS user on first
++contact. An administrator cuts a device off by deactivating that user. A
++certificate never signs in as a user with the administrator role.
++"""
++from functools import lru_cache
++import os
++from pathlib import Path
++import re
++
++from cryptography import x509
++from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
++from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
++from sqlalchemy.exc import IntegrityError
++
++from opentakserver.extensions import db
++
++EUD_UNIT = "MANET EUD"
++RADIO = re.compile(r"MANET Radio [0-9a-f]{32}")
++USERNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
++
++
++def mesh_clients_enabled():
++    return os.getenv("OTS_MESH_CLIENTS") == "1"
++
++
++def mesh_client_name(leaf):
++    """Return the user name of a radio-issued EUD certificate, or None."""
++    try:
++        names = leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
++        units = [unit.value for unit in leaf.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)]
++        usage = leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
++        basic = leaf.extensions.get_extension_for_class(x509.BasicConstraints).value
++    except (ValueError, x509.ExtensionNotFound):
++        return None
++    if (len(names) != 1 or units != [EUD_UNIT] or basic.ca
++            or ExtendedKeyUsageOID.CLIENT_AUTH not in usage):
++        return None
++    name = names[0].value
++    return name if isinstance(name, str) and USERNAME.fullmatch(name) else None
++
++
++@lru_cache(maxsize=2)
++def radio_issuers(bundle, generation):
++    """Index the radio issuers in the host's current nginx bundle."""
++    return {issuer.subject: issuer for issuer in x509.load_pem_x509_certificates(bundle.read_bytes())
++            if any(RADIO.fullmatch(name.value) for name in
++                   issuer.subject.get_attributes_for_oid(NameOID.COMMON_NAME))}
++
++
++def current_radio_issuer(leaf):
++    """Require the actual signing issuer even when the TLS client sends its chain."""
++    directory = os.getenv("OTS_MESH_CLIENT_CAPATH")
++    if not directory:
++        return False
++    bundle = Path(directory).parent / "clients.pem"
++    try:
++        info = bundle.stat()
++        issuer = radio_issuers(bundle, (info.st_ino, info.st_mtime_ns, info.st_ctime_ns)).get(leaf.issuer)
++        if issuer is None:
++            return False
++        leaf.verify_directly_issued_by(issuer)
++    except (OSError, ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm):
++        return False
++    return True
++
++
++def authorize_mesh_client(app, leaf):
++    """Return the active OTS user for a radio-issued EUD certificate, creating it once."""
++    username = mesh_client_name(leaf)
++    if username is None:
++        app.logger.warning("Mesh client certificate is not a MANET EUD certificate")
++        return None
++    if not current_radio_issuer(leaf):
++        app.logger.warning("Mesh client certificate issuer is absent or revoked")
++        return None
++    datastore = app.security.datastore
++    user = datastore.find_user(username=username)
++    if user is None:
++        try:
++            user = datastore.create_user(username=username, password=None, roles=["user"])
++            db.session.commit()
++            app.logger.info("Created OTS user %s for a MANET EUD certificate", username)
++        except IntegrityError:
++            # Another connection with the same name created it first.
++            db.session.rollback()
++            user = datastore.find_user(username=username)
++    if user is None or not user.active or user.username != username:
++        return None
++    if user.has_role("administrator"):
++        app.logger.warning("Refused a MANET EUD certificate for administrator %s", username)
++        return None
++    return user

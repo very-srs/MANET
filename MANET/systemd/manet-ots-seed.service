@@ -1,0 +1,14 @@
+[Unit]
+Description=MANET OTS initial copy from its OTS host
+Requires=docker.service
+After=docker.service network-online.target
+ConditionPathExists=/var/lib/manet-ots/replica.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/manet_ots_replica.py seed
+TimeoutStartSec=infinity
+
+[Install]
+# Enabled only while a seed runs, so a seed cut by a power loss resumes.
+WantedBy=multi-user.target

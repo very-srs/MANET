@@ -1,0 +1,26 @@
+[Unit]
+Description=MANET OTS copy link to its OTS host
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/manet-ots/replica.json
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/manet_ots_relay.py copy
+Restart=always
+RestartSec=10
+# The standby's bind mount keeps this directory, so it survives restarts.
+RuntimeDirectory=manet-ots-upstream
+RuntimeDirectoryMode=0711
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=CAP_CHOWN
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=64M
+TasksMax=8

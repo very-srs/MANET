@@ -1,0 +1,28 @@
+[Unit]
+Description=MANET OTS peer request
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/manet_ots_replica.py serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# Admin envelopes keep sender salt and receive limits.
+StateDirectory=manet-admin
+StateDirectoryMode=0700
+# Copy state is only present on radios with OTS installed.
+ReadWritePaths=/run -/var/lib/manet-ots
+# Reads pg_control in the PostgreSQL volume owned by the container user.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=128M
+TasksMax=16

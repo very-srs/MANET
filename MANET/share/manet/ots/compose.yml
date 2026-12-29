@@ -1,0 +1,147 @@
+name: manet-ots
+x-ots: &ots
+  image: manet-ots:1.8.4-p4
+  network_mode: service:net
+  pull_policy: never
+  environment:
+    OTS_DATA_FOLDER: /state
+    OTS_CA_FOLDER: /identity
+    # ATAK clients use certificates their radio issued. See patch 0001.
+    OTS_MESH_CLIENTS: "1"
+    OTS_MESH_CLIENT_CAPATH: /state/phone-trust/issuers
+    OTS_LISTENER_ADDRESS: 127.0.0.1
+    OTS_STREAMING_INTERFACE: 127.0.0.1
+    OTS_ENABLE_TCP_STREAMING_PORT: "false"
+    OTS_MEDIAMTX_ENABLE: "false"
+    OTS_RABBITMQ_SERVER_ADDRESS: 127.0.0.1
+    # The OTS administrator account uses the mesh admin password.
+    OTS_ADMIN_PASSWORD_FILE: /run/manet/admin-password
+    OTS_ICONSETS: /opt/ots/share/iconsets.sqlite
+    # Tokens and outgoing federation use the service's own identity, which
+    # moves with the service. TLS to ATAK keeps this radio's server certificate.
+    OTS_SIGNING_KEY: /state/service-identity/service.key
+    OTS_SIGNING_PUBLIC_KEY: /state/service-identity/service.pub
+    OTS_SIGNING_CERTIFICATE: /state/service-identity/service.pem
+    SQLALCHEMY_DATABASE_URI: postgresql+psycopg://ots:${OTS_DB_PASSWORD:?required}@127.0.0.1/ots
+  volumes:
+    - ${OTS_STATE:?required}/app:/state
+    - ${OTS_STATE:?required}/app/phone-trust:/state/phone-trust:ro
+    - ${OTS_STATE:?required}/identity:/identity:ro
+    - type: bind
+      source: ${OTS_RUNTIME:?required}/admin-password
+      target: /run/manet/admin-password
+      read_only: true
+      bind: {create_host_path: false}
+services:
+  # Every service shares this container's network. Its listeners bind to
+  # loopback. The bridge network gives outbound access, for example to an
+  # external federation peer through a mesh gateway.
+  net:
+    image: manet-ots:1.8.4-p4
+    pull_policy: never
+    command: ["sleep", "infinity"]
+  relay:
+    image: manet-ots:1.8.4-p4
+    network_mode: service:net
+    pull_policy: never
+    command: ["python", "/usr/local/share/relay.py"]
+    restart: on-failure
+    volumes:
+      - ./relay.py:/usr/local/share/relay.py:ro
+      - ${OTS_RUNTIME:?required}:/run/relay
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/relay/stream.sock && test -S /run/relay/marti.sock && test -S /run/relay/postgres.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  db:
+    image: manet-ots-postgis:18-3.6
+    network_mode: service:net
+    pull_policy: never
+    # A stalled copy may hold at most 1 GiB of WAL for its slot.
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "max_slot_wal_keep_size=1024MB"]
+    environment:
+      POSTGRES_USER: ots
+      POSTGRES_DB: ots
+      POSTGRES_PASSWORD: ${OTS_DB_PASSWORD:?required}
+    volumes:
+      - postgres:/var/lib/postgresql
+      # A copy's standby reaches its OTS host through this local relay.
+      - /run/manet-ots-upstream:/run/upstream
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ots", "-d", "ots"]
+      start_period: 45s
+      interval: 4s
+      timeout: 3s
+      retries: 45
+  rabbitmq:
+    image: manet-ots-rabbitmq:4
+    network_mode: service:net
+    pull_policy: never
+    entrypoint: ["/bin/sh", "/usr/local/share/rabbitmq-entrypoint.sh"]
+    command: ["rabbitmq-server"]
+    environment:
+      RABBITMQ_NODENAME: rabbit@localhost
+      # Keep Erlang's port mapper on loopback with the broker.
+      ERL_EPMD_ADDRESS: 127.0.0.1
+    tmpfs:
+      - /var/lib/rabbitmq:mode=0700
+    volumes:
+      - ./rabbitmq-offline-entrypoint.sh:/usr/local/share/rabbitmq-entrypoint.sh:ro
+      - ./rabbitmq.conf:/etc/rabbitmq/conf.d/40-manet.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -lnt | grep -q '127.0.0.1:5672 '"]
+      interval: 4s
+      timeout: 3s
+      retries: 45
+  ots:
+    <<: *ots
+    command: ["opentakserver"]
+    depends_on:
+      db: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/8081
+          printf 'GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+          grep -qm1 -E '^HTTP/1\.[01] 200 ' <&3
+      start_period: 60s
+      interval: 5s
+      timeout: 3s
+      retries: 60
+  stream:
+    <<: *ots
+    command: ["eud_handler", "--ssl"]
+    depends_on:
+      ots: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "bash", "-ec", ": >/dev/tcp/127.0.0.1/8089"]
+      interval: 15s
+      timeout: 3s
+      retries: 20
+  parser:
+    <<: *ots
+    command: ["cot_parser"]
+    depends_on:
+      ots: {condition: service_healthy}
+  proxy:
+    image: manet-ots-proxy:1.8.4-p3
+    network_mode: service:net
+    pull_policy: never
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${OTS_STATE:?required}/identity:/identity:ro
+      - ${OTS_STATE:?required}/app/phone-trust:/state/phone-trust:ro
+    depends_on:
+      ots: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -lnt | grep -q '127.0.0.1:8443 '"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  postgres:

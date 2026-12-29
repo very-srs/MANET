@@ -1,0 +1,19 @@
+[Unit]
+Description=MANET OTS copy database following its OTS host
+Requires=docker.service manet-ots-upstream.service
+After=docker.service manet-ots-upstream.service
+Conflicts=manet-ots.service
+ConditionPathExists=/var/lib/manet-ots/replica.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/usr/local/share/manet/ots
+ExecStart=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /usr/local/share/manet/ots/compose.yml up --detach --wait --wait-timeout 300 db
+ExecStartPost=/usr/bin/python3 /usr/local/bin/manet_ots_replica.py copy-started
+ExecStop=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /usr/local/share/manet/ots/compose.yml stop db
+TimeoutStartSec=330
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
