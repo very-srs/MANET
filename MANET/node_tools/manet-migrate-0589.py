@@ -16,7 +16,6 @@ import subprocess
 import sys
 
 from manet_config_io import atomic_write
-import manet_static_channels as static_channels
 
 IFACE = re.compile(r'wlan\d+')
 SHARED = 'manetap'
@@ -77,6 +76,7 @@ class Migration:
         nothing else writes them after a power cut. They hold the start
         channel, as after setup. Joining the mesh writes the current one.
         """
+        import manet_static_channels as static_channels
         config = radio.settings()
         acs = config.get('acs', '').lower() in ('y', 'yes', 'true', '1')
         plan = static_channels.DEFAULTS if acs else static_channels.load(radio.static_plan)
