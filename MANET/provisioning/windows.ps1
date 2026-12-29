@@ -2357,14 +2357,18 @@ function Expand-ProvisioningTokens {
     $install = Get-ReleaseInstallAsset
     # Empty unless this flash is offline. The template then ignores the card.
     $offlineToken = if ($Script:OFFLINE) { $install.OfflineSha256 } else { '' }
+    # The radio cannot use the release's download in place of another bundle.
+    $download = $Script:OTS_BUNDLE_HASH -eq $install.OtsSumsSha256
+    $otsUrl = if ($download) { $install.OtsUrl } else { '' }
+    $otsSha256 = if ($download) { $install.OtsSha256 } else { '' }
 
     return ($Content `
         -replace '__RELEASE_VERSION__',         $install.Version `
         -replace '__INSTALL_URL__',             $install.Url `
         -replace '__INSTALL_SHA256__',          $install.Sha256 `
         -replace '__OFFLINE_SHA256__',          $offlineToken `
-        -replace '__OTS_URL__',                 $install.OtsUrl `
-        -replace '__OTS_SHA256__',              $install.OtsSha256 `
+        -replace '__OTS_URL__',                 $otsUrl `
+        -replace '__OTS_SHA256__',              $otsSha256 `
         -replace '__HARDWARE_MODEL__',          $Script:HARDWARE_MODEL `
         -replace '__EUD_CONNECTION__',          $Script:EUD_CONNECTION `
         -replace '__LAN_AP_SSID__',             $Script:LAN_AP_SSID `
@@ -2394,11 +2398,11 @@ function Build-ProvisioningScript {
     if (-not (Test-Path $TemplatePath)) {
         throw "Template file '$TemplatePath' not found."
     }
+    if ($Script:MESH_PROFILE) { Select-OtsBundle }
     $content = [System.IO.File]::ReadAllText($TemplatePath)
     $content = Expand-ProvisioningTokens -Content $content
     $content = $content.Replace("`r`n", "`n")
     if ($Script:MESH_PROFILE) {
-        Select-OtsBundle
         $content = Add-MeshPkiBlock -Content $content -Directory $Script:MESH_PROFILE `
             -Password $Script:MESH_CA_PASSWORD -Fragment (Join-Path $ScriptDir 'mesh-pki-install.sh') `
             -OtsHost $Script:OTS_HOST -BundleHash $Script:OTS_BUNDLE_HASH
@@ -2593,17 +2597,22 @@ $PI_OS_ROOT_START_BYTES = 520MB
 
 function Get-OtsBundleDir {
     if ($env:MANET_OTS_BUNDLE) { return $env:MANET_OTS_BUNDLE }
-    if ($env:MANET_KIT_DIR) {
-        $dir = Join-Path $env:MANET_KIT_DIR 'ots-bundle'
-        if (Test-Path -LiteralPath $dir -PathType Container) { return $dir }
-    }
     return $Script:OtsBundleFetched
 }
 
 # Download the release's bundle and unpack it, unless it is already there.
 function Get-ReleaseOtsBundle {
     param($Install)
-    if ($env:MANET_KIT_DIR) { throw 'The offline kit has no OpenTAKServer bundle. Make the kit again.' }
+    if ($env:MANET_KIT_DIR) {
+        # A kit folder used for several releases can hold an older bundle.
+        $dir = Join-Path $env:MANET_KIT_DIR 'ots-bundle'
+        $sums = Join-Path $dir 'SHA256SUMS'
+        if (-not (Test-Path -LiteralPath $sums) -or (Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash -ne $Install.OtsSumsSha256) {
+            throw "The offline kit does not hold the OpenTAKServer bundle of release $($Install.Version). Make the kit again."
+        }
+        $Script:OtsBundleFetched = $dir
+        return
+    }
     $dir = Join-Path $OFFLINE_FILE_DIR 'ots-bundle'
     $sums = Join-Path $dir 'SHA256SUMS'
     $Script:OtsBundleFetched = $dir

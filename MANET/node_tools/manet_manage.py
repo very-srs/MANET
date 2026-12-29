@@ -4630,7 +4630,7 @@ async function refreshOtsStatus() {
       : hosts.length ? 'OTS host: ' + hosts[0] : 'No active OTS host announced') + role;
     if (!info.installed) {
       showOtsMigration(false);
-      renderOtsHostStatus(hostLabel + (info.configured ? '. Local installation pending.' : '.'));
+      renderOtsHostStatus(hostLabel + (info.configured ? '. OpenTAKServer is not installed here yet. Connect this radio to the internet and run: sudo /usr/local/share/manet/ots/install.sh' : '.'));
       start.disabled = stop.disabled = true;
       return;
     }

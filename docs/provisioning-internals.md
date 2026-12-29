@@ -335,8 +335,10 @@ runs `install.sh`. A `MANET_OTS` partition or USB drive comes first. Without
 one, the installer downloads the release file, going on where it stopped
 when the connection drops, for up to five attempts. It checks the archive
 before unpacking it, then checks every file inside against the digest from the
-certificates. If the download fails, setup finishes without OTS, and running
-`install.sh` again later repeats the download.
+certificates. As for the other first-boot downloads, certificate dates do not
+count then, because the clock can still be wrong. The checksum decides. If the
+download fails, setup finishes without OTS. Node Config then shows the command
+to run once the radio has internet, and that run repeats the download.
 
 ### OpenTAKServer on the card
 
@@ -346,9 +348,12 @@ about 300 MB free until first boot grows it. Windows also cannot write ext4.
 An offline flash from a mesh profile with OpenTAKServer therefore gives the
 bundle its own partition. A connected computer downloads the bundle once and
 keeps it unpacked in `packages/ots-bundle`. An offline kit has it in
-`ots-bundle`. To use a bundle you built yourself, set `MANET_OTS_BUNDLE` to the
+`ots-bundle`, and the flasher accepts it only if it is the one of the kit's
+release. To use a bundle you built yourself, set `MANET_OTS_BUNDLE` to the
 full path of its folder before you launch the flasher with `--offline`. The
-Windows launcher passes that path through its UAC relaunch.
+Windows launcher passes that path through its UAC relaunch. A radio with such
+a bundle gets no download address, because the release's bundle has another
+digest.
 
 On the flashing computer, `check_ots_bundle` (Linux) or `Assert-OtsBundle`
 (Windows) checks the folder's `SHA256SUMS` once per

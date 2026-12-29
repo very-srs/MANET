@@ -213,7 +213,9 @@ try {
         exit 0
     }
     if ($env:MANET_OTS_BUNDLE_B64) {
-        $env:MANET_OTS_BUNDLE = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:MANET_OTS_BUNDLE_B64))
+        $text = $env:MANET_OTS_BUNDLE_B64
+        $text += '=' * ((4 - $text.Length % 4) % 4)
+        $env:MANET_OTS_BUNDLE = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text))
     }
     $launcherDir = Split-Path -Parent $env:MANET_LAUNCHER
     $kit = $null
@@ -229,8 +231,9 @@ try {
         if ($env:MANET_LOCAL_SCRIPTS -eq '1') { $arguments += '--local-scripts' }
         if ($env:MANET_OFFLINE -eq '1') { $arguments += '--offline' }
         if ($env:MANET_OTS_BUNDLE) {
-            # Encode the path so spaces and cmd metacharacters survive UAC relaunch.
-            $bundle = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:MANET_OTS_BUNDLE))
+            # Encode the path so spaces and cmd metacharacters survive UAC
+            # relaunch. cmd also splits arguments at the padding's "=".
+            $bundle = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:MANET_OTS_BUNDLE)).TrimEnd('=')
             $arguments += @('--ots-bundle-b64', $bundle)
         }
         $process = Start-Process -FilePath $env:MANET_LAUNCHER -ArgumentList $arguments -Verb RunAs -Wait -PassThru

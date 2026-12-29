@@ -475,8 +475,22 @@ class FlasherTests(CardTestCase):
             self.assertIn(f'HASH={self.digest} DIR={folder}', result.stdout)
             self.assertEqual(self.logged().count('fetched'), fetched)
             self.assertEqual(sorted(p.name for p in (self.work / 'packages').iterdir()), ['ots-bundle'])
-        result = self.run_shell(script.replace('\nOFFLINE=1', '\nKIT_DIR=/kit\nOFFLINE=1'))
-        self.assertIn('Make the kit again', result.stderr)
+        kit_dir = self.work / 'kit'
+        kit_dir.mkdir()
+        (kit_dir / 'ots-bundle').symlink_to(self.bundle)
+        kit = script.replace('\nOFFLINE=1', f'\nKIT_DIR={kit_dir}\nOFFLINE=1')
+        result = self.run_shell(kit)
+        self.assertIn(f'HASH={self.digest} DIR={kit_dir}/ots-bundle', result.stdout, result.stderr)
+        # A kit made for one release and used again for another.
+        for sums in ('b' * 64, ''):
+            result = self.run_shell(kit.replace(f'OTS_SUMS_SHA256={self.digest}', f'OTS_SUMS_SHA256={sums}'))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('Make the kit again' if sums else 'does not include OpenTAKServer', result.stderr)
+
+    def test_only_the_release_bundle_can_be_downloaded_instead(self):
+        script = self.source + '\nOTS_URL=url\nOTS_SUMS_SHA256=a\nOTS_BUNDLE_HASH=HASH\necho "[$(ots_download "$OTS_URL")]"'
+        for digest, expected in (('a', '[url]'), ('b', '[]'), ('', '[]')):
+            self.assertIn(expected, self.run_shell(script.replace('HASH=HASH', 'HASH=' + digest)).stdout)
 
     def test_order_in_a_flash(self):
         flash = between(FLASHER, 'flash_rpi() {', '\nask_mesh_ots() {')
@@ -545,14 +559,14 @@ function Remove-Partition { param($DiskNumber, $PartitionNumber, $Confirm, $Erro
         path = self.work / 'test.ps1'
         path.write_text(self.PRELUDE + body)
         environment = dict(self.env, TEST_ENGINE=str(PROVISIONING / 'windows.ps1'), TEST_CARD=str(card),
-                           TEST_CARD_DIR=str(self.work / 'card'), MANET_KIT_DIR=str(self.work), MANET_OTS_BUNDLE='')
+                           TEST_CARD_DIR=str(self.work / 'card'), MANET_KIT_DIR=str(self.work), MANET_OTS_BUNDLE=str(self.bundle))
         environment.update(env)
         result = subprocess.run([PWSH, '-NoProfile', '-File', str(path)], text=True, capture_output=True,
                                 stdin=subprocess.DEVNULL, timeout=120, env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
-    def test_the_kit_bundle_is_checked_and_names_the_digest(self):
+    def test_the_bundle_is_checked_and_names_the_digest(self):
         out = self.run_pwsh('Assert-OtsBundle; Write-Output $Script:OTS_BUNDLE_HASH')
         self.assertEqual(out, self.digest)
         (self.bundle / 'images.tar.gz').write_bytes(b'damaged')
@@ -658,11 +672,11 @@ $Script:OFFLINE = $env:TEST_OFFLINE -eq '1'
 $Script:OTS_HOST = 'tak.mesh.local'
 try { Select-OtsBundle; "$Script:OTS_BUNDLE_HASH $(Get-OtsBundleDir)" } catch { $_.Exception.Message }
 '''
-        release = dict(TEST_OTS_URL='https://x', TEST_SUMS=self.digest, TEST_ARCHIVE=str(self.work / 'release.tar'))
+        release = dict(TEST_OTS_URL='https://x', TEST_SUMS=self.digest, TEST_ARCHIVE=str(self.work / 'release.tar'), MANET_OTS_BUNDLE='')
         folder = self.work / 'card/packages/ots-bundle'
         out = self.run_pwsh(script, TEST_OFFLINE='0', MANET_KIT_DIR='', **release)
         self.assertEqual((out, self.logged()), (self.digest, []))
-        out = self.run_pwsh(script, TEST_OFFLINE='0', MANET_KIT_DIR='')
+        out = self.run_pwsh(script, TEST_OFFLINE='0', MANET_KIT_DIR='', MANET_OTS_BUNDLE='')
         self.assertIn('Release 9.9 does not include OpenTAKServer', out)
         for _ in range(2):
             out = self.run_pwsh(script, TEST_OFFLINE='1', MANET_KIT_DIR='', **release)
@@ -672,8 +686,8 @@ try { Select-OtsBundle; "$Script:OTS_BUNDLE_HASH $(Get-OtsBundleDir)" } catch { 
         # A kit carries its own, and never downloads.
         out = self.run_pwsh(script, TEST_OFFLINE='1', **release)
         self.assertEqual(out, f'{self.digest} {self.bundle}')
-        out = self.run_pwsh(script, TEST_OFFLINE='1', MANET_KIT_DIR='/none', **release)
-        self.assertIn('Make the kit again', out)
+        for wrong in (dict(release, MANET_KIT_DIR='/none'), dict(release, TEST_SUMS='b' * 64)):
+            self.assertIn('Make the kit again', self.run_pwsh(script, TEST_OFFLINE='1', **wrong))
 
     def test_launcher_passes_the_bundle_path_as_an_encoded_uac_argument(self):
         launcher = (PROVISIONING / 'Flash a Radio.cmd').read_text()
@@ -685,14 +699,17 @@ function Start-Process { param($FilePath, $ArgumentList, $Verb, [switch]$Wait, [
 }
 $admin = $false
 ''' + relaunch
-        path = r'C:\kits & radios (ü)!%name%\ots-bundle'
-        self.run_pwsh(script, MANET_OTS_BUNDLE=path, MANET_ELEVATED='0', MANET_OFFLINE='1')
-        self.assertEqual(self.logged()[-2], '--ots-bundle-b64')
-        encoded = self.logged()[-1]
-        self.assertEqual(base64.b64decode(encoded).decode(), path)
         self.assertIn('set "MANET_OTS_BUNDLE_B64=%~2"', launcher)
         decode = between(launcher, '    if ($env:MANET_OTS_BUNDLE_B64) {', '\n    }\n')
-        self.assertEqual(self.run_pwsh(decode + '$env:MANET_OTS_BUNDLE', MANET_OTS_BUNDLE_B64=encoded), path)
+        # Paths whose encoding ends in no, one and two padding characters.
+        for path in (r'C:\kits & radios (ü)!%name%\ots-bundle', r'C:\kits', r'C:\kits1', r'C:\kits12'):
+            with self.subTest(path=path):
+                self.run_pwsh(script, MANET_OTS_BUNDLE=path, MANET_ELEVATED='0', MANET_OFFLINE='1')
+                self.assertEqual(self.logged()[-2], '--ots-bundle-b64')
+                encoded = self.logged()[-1]
+                # cmd.exe splits unquoted arguments at these characters.
+                self.assertNotRegex(encoded, r'[=,;\s]')
+                self.assertEqual(self.run_pwsh(decode + '$env:MANET_OTS_BUNDLE', MANET_OTS_BUNDLE_B64=encoded), path)
 
     def test_both_front_ends_add_it_after_the_offline_files(self):
         engine = (PROVISIONING / 'windows.ps1').read_text()

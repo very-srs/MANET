@@ -1162,7 +1162,7 @@ if [ -s /etc/manet/tak-pki/ots-host ]; then
         echo 'OpenTAKServer installation pending. This MANET install archive lacks the OTS installer.'
     elif [ -z "$(blkid -L MANET_OTS)" ] && [ -f /var/lib/manet-ots/compose.env ]; then
         echo 'OpenTAKServer is already installed.'
-    elif /usr/local/share/manet/ots/install.sh; then
+    elif MANET_FIRST_BOOT=1 /usr/local/share/manet/ots/install.sh; then
         remove_ots_partition || echo 'WARNING: could not remove the MANET_OTS partition from this card.'
     else
         echo 'OpenTAKServer installation pending. Connect the radio to the internet and run: sudo /usr/local/share/manet/ots/install.sh'

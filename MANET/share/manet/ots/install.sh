@@ -64,11 +64,17 @@ download_bundle() {
         echo "The bundle download in $source_file is not valid." >&2
         return 1
     fi
+    # The archive and its unpacked copy, and the 3 GiB asked for below.
+    if [ "$(df -Pm "$folder" | awk 'END {print $4}')" -lt 3700 ]; then
+        echo 'OpenTAKServer needs about 3.7 GiB free for its download and installation.' >&2
+        return 1
+    fi
     echo 'Downloading OpenTAKServer (about 500 MB)...'
-    # Each attempt goes on where the last one stopped.
+    # Each attempt goes on where the last one stopped. The clock can be wrong
+    # at first boot, so certificate dates do not count there. The checksum does.
     for attempt in 1 2 3 4 5; do
         if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-                --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-time 7200 \
+                ${MANET_FIRST_BOOT:+--insecure} --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-time 7200 \
                 --continue-at - --output "$folder/bundle.tar" "$url"; then
             break
         fi

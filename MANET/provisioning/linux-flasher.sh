@@ -229,9 +229,6 @@ copy_files_to_card() {
 # MANET_OTS_BUNDLE names, from ots-bundle in the offline kit, or downloads the
 # release's once and keeps it unpacked in packages/.
 OTS_BUNDLE_DIR="${MANET_OTS_BUNDLE:-}"
-if [ -z "$OTS_BUNDLE_DIR" ] && [ -n "$KIT_DIR" ] && [ -d "$KIT_DIR/ots-bundle" ]; then
-    OTS_BUNDLE_DIR="$KIT_DIR/ots-bundle"
-fi
 OTS_BUNDLE_CHECKED=""
 # Root keeps at least 8 GiB in front of the partition: the system, MANET, and
 # the 3 GiB the OTS installer asks for.
@@ -282,8 +279,14 @@ check_ots_bundle() {
 fetch_ots_bundle() {
     local dir="$PWD/$OFFLINE_FILE_DIR/ots-bundle"
     if [ -n "$KIT_DIR" ]; then
-        echo "ERROR: The offline kit has no OpenTAKServer bundle. Make the kit again." >&2
-        return 1
+        # A kit folder used for several releases can hold an older bundle.
+        if ! printf '%s  %s\n' "$OTS_SUMS_SHA256" "$KIT_DIR/ots-bundle/SHA256SUMS" |
+                sha256sum -c --status - 2>/dev/null; then
+            echo "ERROR: The offline kit does not hold the OpenTAKServer bundle of release $RELEASE_VERSION. Make the kit again." >&2
+            return 1
+        fi
+        OTS_BUNDLE_DIR="$KIT_DIR/ots-bundle"
+        return 0
     fi
     if ! printf '%s  %s\n' "$OTS_SUMS_SHA256" "$dir/SHA256SUMS" | sha256sum -c --status - 2>/dev/null ||
        ! (cd "$dir" && sha256sum -c --strict --status SHA256SUMS); then
@@ -314,6 +317,12 @@ prepare_ots_bundle() {
         return
     fi
     OTS_BUNDLE_HASH="$OTS_SUMS_SHA256"
+}
+
+# Print a value of the release's download, unless this radio gets another
+# bundle. The radio could not use the download in its place.
+ots_download() {
+    [ "$OTS_BUNDLE_HASH" != "$OTS_SUMS_SHA256" ] || printf '%s' "$1"
 }
 
 ots_bundle_files() {
@@ -2029,7 +2038,7 @@ EOF
         prepare_ots_bundle
         cp "$ROCK3A_TEMPLATE" "$TEMP_PROVISION_SCRIPT"
         sed -i "s|__RELEASE_VERSION__|${RELEASE_VERSION}|g; s|__INSTALL_URL__|${INSTALL_URL}|g; s|__INSTALL_SHA256__|${INSTALL_SHA256}|g" "$TEMP_PROVISION_SCRIPT"
-        sed -i "s|__OTS_URL__|${OTS_URL}|g; s|__OTS_SHA256__|${OTS_SHA256}|g" "$TEMP_PROVISION_SCRIPT"
+        sed -i "s|__OTS_URL__|$(ots_download "$OTS_URL")|g; s|__OTS_SHA256__|$(ots_download "$OTS_SHA256")|g" "$TEMP_PROVISION_SCRIPT"
         # Rock 3A has no offline bundle.
         sed -i "s|__OFFLINE_SHA256__||g" "$TEMP_PROVISION_SCRIPT"
 
@@ -2525,13 +2534,16 @@ flash_rpi() {
         validate_ssh_username || return 1
         local target="$1"
 
-        prepare_release
+        prepare_release || return 1
+        # An offline card carries the OTS bundle, and the radio's certificates
+        # name the digest of the bundle it carries.
+        prepare_ots_bundle || return 1
         echo "Generating firstrun script from template..."
         sed -e "s|__RELEASE_VERSION__|${RELEASE_VERSION}|g" \
             -e "s|__INSTALL_URL__|${INSTALL_URL}|g" \
             -e "s|__INSTALL_SHA256__|${INSTALL_SHA256}|g" \
-            -e "s|__OTS_URL__|${OTS_URL}|g" \
-            -e "s|__OTS_SHA256__|${OTS_SHA256}|g" \
+            -e "s|__OTS_URL__|$(ots_download "$OTS_URL")|g" \
+            -e "s|__OTS_SHA256__|$(ots_download "$OTS_SHA256")|g" \
             -e "s|__OFFLINE_SHA256__|${OFFLINE_TOKEN}|g" \
             -e "s|__HARDWARE_MODEL__|${HARDWARE_MODEL}|g" \
             -e "s|__EUD_CONNECTION__|${EUD_CONNECTION}|g" \
@@ -2553,9 +2565,6 @@ flash_rpi() {
             -e "s|__AUTO_UPDATE__|${AUTO_UPDATE}|g" \
             "$TEMPLATE_FILE" | tr -d '\r' > "$TEMP_SCRIPT_FILE"
 
-        # An offline card carries the OTS bundle, and the radio's certificates
-        # name the digest of the bundle it carries.
-        prepare_ots_bundle || return 1
         if [ "$OFFLINE" = 1 ] && [ -n "$OTS_HOST" ]; then
                 check_ots_card_size "$target" || return 1
         fi
