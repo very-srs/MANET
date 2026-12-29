@@ -1,0 +1,53 @@
+Keep sending blocked while another interface announces a quiet switch
+
+The queues are shared. A hotspot that stopped during a switch after radar
+let the mesh beside it send data again on the radar channel.
+
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1208,6 +1208,9 @@
+ 
+ 	u16 restart_active_links;
+ 
++	/* this interface announced a channel switch that forbids sending */
++	bool csa_blocked_queues;
++
+ #ifdef CONFIG_MAC80211_DEBUGFS
+ 	struct {
+ 		struct dentry *subdir_stations;
+diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -2530,6 +2530,7 @@
+ 	if (ieee80211_hw_check(&local->hw, HANDLES_QUIET_CSA))
+ 		return;
+ 
++	sdata->csa_blocked_queues = true;
+ 	ieee80211_stop_vif_queues_norefcount(local, sdata,
+ 					     IEEE80211_QUEUE_STOP_REASON_CSA);
+ }
+@@ -2537,6 +2538,23 @@
+ void ieee80211_vif_unblock_queues_csa(struct ieee80211_sub_if_data *sdata)
+ {
+ 	struct ieee80211_local *local = sdata->local;
++	struct ieee80211_sub_if_data *other;
++
++	lockdep_assert_wiphy(local->hw.wiphy);
++
++	if (!sdata->csa_blocked_queues)
++		return;
++	sdata->csa_blocked_queues = false;
++
++	/* Interfaces share queues. One that leaves or stops must not let data
++	 * out while another still announces a switch that forbids sending.
++	 */
++	list_for_each_entry(other, &local->interfaces, list) {
++		if (other->csa_blocked_queues &&
++		    ieee80211_get_vif_queues(local, other) &
++		    ieee80211_get_vif_queues(local, sdata))
++			return;
++	}
+ 
+ 	ieee80211_wake_vif_queues_norefcount(local, sdata,
+ 					     IEEE80211_QUEUE_STOP_REASON_CSA);

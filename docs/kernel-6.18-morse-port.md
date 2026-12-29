@@ -446,7 +446,7 @@ same capped and uncapped. No throughput gain appeared at these distances.
 ### 4.9 MT7916 long range mesh modes
 
 Patches 0019 to 0053 in `kernel/patches/manet-mt7916/mt76/series`, with
-mac80211 patches 0002 to 0009, give weak mesh links more reach. They need the
+mac80211 patches 0002 to 0010, give weak mesh links more reach. They need the
 MANET WM, and every radio of a mesh needs the same band width.
 
 - **10 MHz on 2.4 GHz** (0030, 0046, 0048, 0052). The firmware tunes to 10 MHz
@@ -473,6 +473,8 @@ MANET WM, and every radio of a mesh needs the same band width.
   when radar is the reason for a move.
 - **Hotspot beside the mesh** (0051). A `manetap` access point and the mesh
   share the 5 GHz band on one channel. 0053 locks the station table window.
+  mac80211 0010 keeps both quiet until the last one that announced a move
+  without data has made it.
 - 0047 keeps a peer that is gone from holding up the band with repeated block
   ack requests.
 

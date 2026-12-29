@@ -7,3 +7,4 @@
 0007-forbid-scans-off-a-radar-channel.patch
 0008-mesh-group-frames-to-each-peer.patch
 0009-give-the-radar-reason-to-mesh-neighbors.patch
+0010-keep-a-quiet-switch-of-another-interface.patch
