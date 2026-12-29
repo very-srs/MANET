@@ -4706,6 +4706,9 @@ kernels; failed writes return an error. Tests redirect `MANET_SYS_CPU` and
 `manet-mesh-supplicant.py`. It executes `/usr/sbin/wpa_supplicant_manet` or
 logs a WARNING and falls back to Debian's `/usr/sbin/wpa_supplicant` when the
 MANET binary is absent. The AP guard and interface preparation still apply.
+`30-manet-lobby.conf` orders the supplicants after `mesh-boot-lobby.service`,
+which puts the start channel into the config files at boot. The service cannot
+order itself before them, because `Before=` takes no template for all radios.
 All standard mesh start paths share this template: radio setup,
 `manet_supplicant.py`, channel changes from `manet_radio.py`, BATMAN setup,
 ACS, lobby/tourguide changes, node-manager, and Ethernet AP transitions.

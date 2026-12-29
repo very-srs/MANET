@@ -135,6 +135,9 @@ class MeshSupplicantTests(unittest.TestCase):
                       'manet-mesh-supplicant.py %I\n', dropin)
         self.assertIn('ExecCondition=/usr/local/bin/manet-ap-guard.sh %i',
                       (directory / '10-manet-ap-guard.conf').read_text())
+        # A template name in Before= means one odd instance, not every radio.
+        self.assertIn('[Unit]\nAfter=mesh-boot-lobby.service\n',
+                      (directory / '30-manet-lobby.conf').read_text())
         self.assertIn('ExecStart=/usr/sbin/wpa_supplicant -c ',
                       (TOOLS.parent / 'systemd/manet-wifi-client@.service').read_text())
 

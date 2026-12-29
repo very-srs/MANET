@@ -1131,7 +1131,7 @@ systemctl enable ssh-recovery.service
 cat <<- EOF > /etc/systemd/system/mesh-boot-lobby.service
 [Unit]
 Description=Set mesh interfaces to Lobby channels
-Before=wpa_supplicant@.service mesh-channel-agreement.service node-manager.service
+Before=mesh-channel-agreement.service node-manager.service
 
 [Service]
 Type=oneshot
