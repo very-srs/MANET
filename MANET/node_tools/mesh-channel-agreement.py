@@ -1698,6 +1698,12 @@ class Runtime:
         channels = dict(local['current'], **targets)
         # Searchers sit on rendezvous channels. Anything else is a data channel.
         searching &= all(f in self.rendezvous_allowed.get(b, []) for b, f in channels.items())
+        if not searching:
+            # A band on its start channel stays there. It is no data channel,
+            # and must not keep this node from joining on the other bands.
+            channels = {b: f for b, f in channels.items() if f in local['allowed'].get(b, [])}
+            if not channels:
+                return False
         print('ACS joining connected peers ' + json.dumps(targets), flush=True)
         self.state['settle_until'] = boot_time() + 30
         self.save()

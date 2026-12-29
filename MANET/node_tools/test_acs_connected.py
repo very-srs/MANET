@@ -111,6 +111,16 @@ else:
         self.assert_frequency(2412)
         self.assertEqual(self.mode(), 'search')
 
+    def test_band_on_its_start_channel_does_not_block_joining_on_the_other(self):
+        self.searching(freq5=5180)
+        peers = {m: {'status': dict(status(b, ready=False, current={'2.4': 2412, '5': 5220}),
+                                    allowed={'2.4': [2437, 2462], '5': [5200, 5220]})}
+                 for m, b in ((PEER, 'b'), (THIRD, 'c'))}
+        self.tick(self.now, peers)
+        self.assertIn('frequency=5220', (self.wpa / 'wpa_supplicant-wlan1.conf').read_text())
+        self.assert_frequency(2412)
+        self.assertEqual(self.mode(), 'data')
+
     def test_joining_never_enters_a_dfs_channel(self):
         self.searching(freq5=5180)
         peers = {m: {'status': dict(status(b, ready=False, current={'2.4': 2412, '5': 5260}),
