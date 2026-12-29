@@ -340,15 +340,18 @@ def move_mesh_hotspot(iface, run, freq, *, beacons=RADAR_BEACONS, quiet=True):
 
 def check_hotspot_moved(iface, run, freq):
     """A hotspot that announced a move must not stay on a radar channel."""
+    from manet_ap_mesh import Transition
+    from manet_wifi_uplink import AP_VIF
     try:
-        info = command(['iw', 'dev', 'manetap', 'info'], timeout=2)
+        info = command(['iw', 'dev', AP_VIF, 'info'], timeout=2)
         match = re.search(r'channel.*\((\d+) MHz\)', info)
-        if not match or int(match[1]) == freq:
+        # A stopped interface has a type and no channel.
+        if int(match[1]) == freq if match else re.search(r'^\s*type ', info, re.M):
             return
-    except subprocess.CalledProcessError:
-        return  # The interface is gone.
     except (OSError, subprocess.SubprocessError):
-        pass  # Unknown readback cannot justify transmission.
+        if not (Transition().sysnet / AP_VIF).exists():
+            return
+    # Anything unknown cannot justify transmission.
     fence_mesh_hotspot(iface, run)
 
 
@@ -1537,13 +1540,12 @@ class Runtime:
                         from manet_ap_mesh import pause_mesh_ap
                         pause_mesh_ap(iface)
                         hotspot = None
-                    try:
-                        dfs.switch_dfs(iface, freq, MOVE_BEACONS)
-                    finally:
-                        # Also when a peer began this move a moment earlier.
-                        if hotspot:
-                            move_mesh_hotspot(iface, self.run_dir, freq,
-                                              beacons=MOVE_BEACONS - 1, quiet=False)
+                    dfs.switch_dfs(iface, freq, MOVE_BEACONS)
+                    # Only beside a mesh that moves. When a peer began this
+                    # move earlier, the uplink follower heard it start.
+                    if hotspot:
+                        move_mesh_hotspot(iface, self.run_dir, freq,
+                                          beacons=MOVE_BEACONS - 1, quiet=False)
                 else:
                     announce(iface, freq)
             except (OSError, subprocess.SubprocessError, ValueError) as error:
@@ -1615,6 +1617,11 @@ class Runtime:
                 command(['ip', 'link', 'set', 'dev', interfaces['5'][0], 'down'], timeout=2)
                 raise ValueError('DFS CSA lacks the agreed main detector token')
             self.store_dfs_contract(plan, interfaces['5'][0], operating=True)
+            hotspot = mesh_hotspot(interfaces['5'][0], self.run_dir)
+            if hotspot and not hotspot.set_backup(channels['5'], timeout=1):
+                # A fresh start reads the backup from the contract.
+                from manet_ap_mesh import pause_mesh_ap
+                pause_mesh_ap(interfaces['5'][0])
         elif '5' in channels and '5' in interfaces:
             self.retire_dfs_contract(interfaces['5'][0])
         # Discovery anchors are not the mesh's data channel: never park them.

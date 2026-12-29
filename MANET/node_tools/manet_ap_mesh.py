@@ -72,9 +72,13 @@ def active_ap(run=None):
 
 
 def radar_backup(run, freq):
-    """Return the MHz the mesh agreed to use after radar on this channel."""
+    """Return the MHz the mesh agreed to use after radar on this channel.
+
+    On the channel in use the operating contract counts. A pending one can
+    carry another backup, which no radio uses before it takes effect.
+    """
     contract = read_json(run / 'manet-dfs-contract.json')
-    for key in ('pending', 'operating'):
+    for key in ('operating', 'pending'):
         plan = contract.get(key)
         if plan and plan['channels'].get('5') == freq:
             return plan.get('dfs', {}).get('fallback', {}).get('5')

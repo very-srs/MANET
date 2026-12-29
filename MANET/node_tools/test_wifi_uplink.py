@@ -53,6 +53,7 @@ class ClientModel(SimTransition):
         self.ap_state = ''
         self.ap_follow = False
         self.csa_works = True
+        self.sets_backup = True
         self.scan_fails = False
         self.unavailable = False
         self.dfs_available = False
@@ -154,6 +155,8 @@ class ClientModel(SimTransition):
                 return (f'state={self.ap_state}\nfreq={self.ap_freq or ""}\n'
                         f'dfs_follow_station={int(self.ap_follow)}\n'
                         + 'csa_dfs_available=1\n' * self.moves_to_radar)
+            if 'chanlist' in args:
+                return 'OK\n' if self.sets_backup else ''
             if 'chan_switch' in args:
                 freq = int(args[args.index('chan_switch') + 2])
                 if self.csa_works:
@@ -276,7 +279,7 @@ class MeshHotspotTests(UplinkHarness):
             events.mesh_events(notify(110, 7))
             self.assertEqual(self.model.ap_freq, 5200)
             self.assertIn('mesh-landed', events.mesh_events(notify(88, 7)))
-        self.assertTrue(any(c.endswith('chan_switch 4 5200 center_freq1=5200 bandwidth=20 ht vht he')
+        self.assertTrue(any(c.endswith('chan_switch 4 5200 center_freq1=5200 bandwidth=20 ht vht he cleared')
                             for c in self.radio.calls))
 
     def test_ap_announces_as_long_as_the_mesh_without_finishing_last(self):
@@ -362,6 +365,8 @@ class MeshHotspotTests(UplinkHarness):
         self.assertTrue(calls[0].endswith('set chanlist 40'))
         self.assertIn('chan_switch 9 5260', calls[1])
         self.assertNotIn('blocktx', calls[1])
+        # hostapd must refuse when the clearance is gone, not check by itself.
+        self.assertTrue(calls[1].endswith(' cleared'))
         # Away from it: data stops at once and both requests are accepted.
         self.radio.calls.clear()
         self.uplink.mesh_switching = False
@@ -372,6 +377,23 @@ class MeshHotspotTests(UplinkHarness):
             self.assertIn('chan_switch 2 5200', call)
             self.assertTrue(call.endswith('blocktx'))
         self.assertEqual(self.model.ap_state, 'ENABLED')
+
+    def test_running_hotspot_gets_the_backup_in_use(self):
+        contract = {'operating': {'channels': {'5': 5260}, 'dfs': {'fallback': {'5': 5200}}},
+                    'pending': {'channels': {'5': 5260}, 'dfs': {'fallback': {'5': 5220}}}}
+        path = self.model.run / 'manet-dfs-contract.json'
+        self.uplink.store(path, contract)
+        self.assertEqual(wifi.radar_backup(self.model.run, 5260), 5200)
+        contract['operating'] = contract.pop('pending')
+        self.uplink.store(path, contract)
+        self.assertTrue(self.uplink.set_backup(5260))
+        self.assertTrue(self.radio.calls[-1].endswith('set chanlist 44'))
+        # Without the right backup the hotspot does not enter the channel.
+        self.model.sets_backup = False
+        self.radio.calls.clear()
+        self.assertFalse(self.uplink.announce_move('wlan1', 5260, 9))
+        self.assertFalse([c for c in self.radio.calls if 'chan_switch' in c])
+        self.assertTrue(self.uplink.set_backup(5200))
 
     def test_radar_report_leaves_time_for_the_announced_move(self):
         from manet_dfs import attr

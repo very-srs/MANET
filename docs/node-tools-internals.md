@@ -2770,11 +2770,20 @@ event service (`manet_wifi_uplink.py watch`) owns its hostapd:
   agreed backup channel, the mesh for three beacons. The radar guardian, the
   event service and hostapd's own radar handling can each act first.
   All three name the same channel: `chanlist` in the hostapd configuration
-  holds the backup from `/run/manet-dfs-contract.json`, and hostapd answers a
+  holds the backup from `/run/manet-dfs-contract.json`. The agreement also
+  sets it in the running hostapd each time a plan takes effect, because the
+  backup can change while the channel stays. Hostapd answers a
   repeated request for a move in progress or already done with OK, without
-  announcing it again. If hostapd refuses, or
-  `manetap` is still on the old channel after 1.5 seconds, the guardian
-  stops the hotspot.
+  announcing it again. It refuses if the move in progress still allows data
+  and the new request does not. If hostapd refuses, or `manetap` is not known
+  to have left the old channel after 1.5 seconds, the guardian stops the
+  hotspot.
+- The agreement takes the hotspot to a radar channel only after the mesh has
+  accepted its own move. When a peer began the move, the event service hears
+  it start and tells hostapd.
+- The two interfaces share the hardware queues. A kernel patch (mac80211 0010)
+  keeps them stopped until the last interface that announced a move without
+  data has finished or stopped.
 - The mesh and `manetap` share one channel context. The kernel completes the
   switch only when both have reserved the new channel. If one is missing, it
   stops the interface that is ready.

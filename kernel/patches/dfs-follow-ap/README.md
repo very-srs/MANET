@@ -102,7 +102,9 @@ answers `CHAN_SWITCH` to a radar channel with its own channel selection and
 CAC. The patch treats a 20 MHz radar channel as an ordinary announced move
 when the driver reports it as cleared, and the kernel checks the clearance
 again. A repeated request for a move that is announced or already done
-returns OK. STATUS reports `csa_dfs_available=1`, which the controller
+returns OK, except when it forbids data and the announced one does not. A
+request with the word `cleared` fails if the channel is not cleared, and never
+starts a CAC. STATUS reports `csa_dfs_available=1`, which the controller
 requires before it asks for such a move.
 
 Releases carry both patches in a native rebuild of the Debian 13 `hostapd`

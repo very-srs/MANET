@@ -1,5 +1,6 @@
 """Radar fallback must allow the beacon countdown without tearing down SAE."""
 import json
+import os
 import socket
 from pathlib import Path
 import subprocess
@@ -100,6 +101,26 @@ class RadarFallbackTests(unittest.TestCase):
             self.lands_at = 1e9  # It is still on the radar channel.
             check(*args)
             self.assertIn(fence, self.calls)
+        nets = Path(self.temp.name) / 'net'
+        (nets / 'manetap').mkdir(parents=True)
+        failed = subprocess.CalledProcessError(1, 'iw')
+        for answer, present, fenced in (('Interface manetap\n\ttype AP\n', True, False),
+                                        ('', True, True), (failed, True, True), (failed, False, False)):
+            if not present:
+                (nets / 'manetap').rmdir()
+
+            def command(args, **kwargs):
+                self.calls.append(args)
+                if args[-1] == 'info' and isinstance(answer, Exception):
+                    raise answer
+                return answer
+            self.calls.clear()
+            with self.subTest(answer=answer, present=present), \
+                    patch.dict(os.environ, MANET_SYS_NET=str(nets)), \
+                    patch.object(Transition, 'mesh_parent', return_value='mesh5'), \
+                    patch.object(runtime, 'command', side_effect=command):
+                check(*args)
+                self.assertEqual(fence in self.calls, fenced)
 
     def test_three_second_csa_keeps_mesh_bss_and_sae(self):
         self.pending()

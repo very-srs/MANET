@@ -237,6 +237,18 @@ class DfsCsaTests(unittest.TestCase):
                 self.assertNotIn(['pause', 'mesh5'], calls)
                 hotspot.return_value.announce_move.assert_called_once_with(
                     'mesh5', 5260, 9, quiet=False, timeout=.2)
+                # hostapd must know the backup of the plan now in use.
+                hotspot.return_value.set_backup.assert_called_with(5260, timeout=1)
+                calls.clear()
+                hotspot.return_value.set_backup.return_value = False
+                runner.apply({'5':5260})
+                self.assertIn(['pause', 'mesh5'], calls)
+                hotspot.return_value.set_backup.return_value = True
+                # A mesh that does not move takes no hotspot along.
+                hotspot.return_value.announce_move.reset_mock()
+                with patch.object(runtime.dfs, 'switch_dfs', side_effect=OSError(22, 'refused')):
+                    runner.apply({'5':5260})
+                hotspot.return_value.announce_move.assert_not_called()
             self.assertFalse(any('reconfigure' in c or 'restart' in c for c in calls))
             self.assertIn('frequency=5260',config.read_text())
             hold.write_text(json.dumps(dict(main_active=False)))

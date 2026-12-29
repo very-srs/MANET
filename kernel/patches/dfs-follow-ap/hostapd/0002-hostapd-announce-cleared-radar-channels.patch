@@ -4,7 +4,8 @@ An AP beside the mesh moves with it. Announce a move to a radar channel
 that another receiver has already cleared, as for any other channel. The
 kernel checks the clearance again. Accept a repeated request for the move
 that is already announced or done, so that callers need not know who was
-first.
+first, unless it now has to forbid sending. A request marked "cleared"
+fails when the clearance is gone and never starts a CAC.
 Status reports csa_dfs_available=1.
 
 diff --git a/hostapd/ctrl_iface.c b/hostapd/ctrl_iface.c
@@ -53,23 +54,32 @@ diff --git a/hostapd/ctrl_iface.c b/hostapd/ctrl_iface.c
  static int hostapd_ctrl_iface_chan_switch(struct hostapd_iface *iface,
  					  char *pos)
  {
-@@ -2806,6 +2835,20 @@
+@@ -2806,6 +2835,29 @@
  		dfs_range += hostapd_is_dfs_overlap(
  			iface, bandwidth, settings.freq_params.center_freq2);
  
-+	/* This move is already announced, for example after radar, or done. */
-+	if (iface->bss[0]->csa_in_progress ?
-+	    iface->bss[0]->cs_freq_params.freq == settings.freq_params.freq :
++	/* This move is already announced, for example after radar. It cannot
++	 * be made to forbid sending any more, so that request fails.
++	 */
++	if (iface->bss[0]->csa_in_progress &&
++	    iface->bss[0]->cs_freq_params.freq == settings.freq_params.freq)
++		return settings.block_tx && !iface->bss[0]->cs_block_tx ? -1 : 0;
++
++	/* This move is done. */
++	if (!iface->bss[0]->csa_in_progress &&
 +	    iface->freq == settings.freq_params.freq &&
 +	    bandwidth == CHAN_WIDTH_20 && !iface->conf->secondary_channel)
 +		return 0;
 +
 +	/* A radar channel that another receiver has cleared needs no CAC here.
-+	 * The kernel refuses the switch if the clearance is gone.
++	 * The kernel refuses the switch if the clearance is gone. A request
++	 * marked "cleared" never falls back to a CAC of its own.
 +	 */
 +	if (dfs_range && bandwidth == CHAN_WIDTH_20 &&
 +	    hostapd_ctrl_chan_cleared(iface, settings.freq_params.freq))
 +		dfs_range = 0;
++	else if (dfs_range && os_strstr(pos, " cleared"))
++		return -1;
 +
  	if (dfs_range) {
  		ret = ieee80211_freq_to_chan(settings.freq_params.freq, &chan);

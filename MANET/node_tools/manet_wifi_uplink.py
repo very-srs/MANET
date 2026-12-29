@@ -1410,6 +1410,18 @@ class WifiUplink:
         """Only the MANET hostapd announces moves to cleared radar channels."""
         return self.ap_status(timeout=timeout).get('csa_dfs_available') == '1'
 
+    def set_backup(self, freq, timeout=.2):
+        """Give the running hotspot the mesh's backup for this radar channel.
+
+        hostapd moves there by itself when it hears of radar first.
+        """
+        backup = radar_backup(self.run, freq)
+        if not backup:
+            return True
+        return self.invoke(['hostapd_cli', '-s', str(self.run), '-i', AP_VIF, 'set', 'chanlist',
+                            str(frequency_channel(backup))],
+                           timeout=timeout, optional=True).strip() == 'OK'
+
     def announce_move(self, iface, freq, beacons, *, quiet=False, timeout=.05):
         """Tell phones which channel the mesh moves to. Return False if refused.
 
@@ -1417,15 +1429,13 @@ class WifiUplink:
         accepts a repeated request, so the watcher, the agreement and the
         radar guardian may all ask for the same move.
         """
-        control = ['hostapd_cli', '-s', str(self.run), '-i', AP_VIF]
-        backup = radar_backup(self.run, freq)
-        if backup:
-            self.invoke([*control, 'set', 'chanlist', str(frequency_channel(backup))],
-                        timeout=timeout, optional=True)
+        if not self.set_backup(freq, timeout):
+            return False
+        # "cleared" keeps hostapd from starting a radar check of its own.
         reply = self.invoke([
-            *control, 'chan_switch', str(beacons), str(freq), f'center_freq1={freq}',
+            'hostapd_cli', '-s', str(self.run), '-i', AP_VIF, 'chan_switch', str(beacons), str(freq), f'center_freq1={freq}',
             'bandwidth=20', 'ht', 'vht', *(['he'] if self.mesh_he(iface) else []),
-            *(['blocktx'] if quiet else [])], timeout=timeout, optional=True)
+            'cleared', *(['blocktx'] if quiet else [])], timeout=timeout, optional=True)
         return reply.strip() == 'OK'
 
     def mesh_switch(self, iface, freq, count, *, quiet=False):
