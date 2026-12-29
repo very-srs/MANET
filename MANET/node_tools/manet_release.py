@@ -20,6 +20,10 @@ PACKAGES = tuple(f"{board}-{kind}.tar.gz" for board in BOARDS for kind in ("tool
 # first boot otherwise downloads. Built against the image in "os_image".
 OFFLINE_BOARDS = ("cm4",)
 OFFLINE_BUNDLES = tuple(f"{board}-offline.tar" for board in OFFLINE_BOARDS)
+# OpenTAKServer for every board. The manifest's "ots_bundle" record repeats the
+# digest of the SHA256SUMS inside, which the radio's flash-time certificates
+# name and its installer checks.
+OTS_BUNDLE = "manet-ots-arm64.tar"
 
 
 class ReleaseError(ValueError):
@@ -100,6 +104,12 @@ def validate_manifest(value, tag=None):
                 or not re.fullmatch(r"[a-f0-9]{64}", image.get("sha256", ""))
                 or type(image.get("size")) is not int or image["size"] <= 0):
             raise ReleaseError("Invalid Raspberry Pi OS image record")
+    # Releases from before OpenTAKServer was published with them have neither.
+    ots = value.get("ots_bundle")
+    if ots is not None or OTS_BUNDLE in assets:
+        if (OTS_BUNDLE not in assets or not isinstance(ots, dict)
+                or not re.fullmatch(r"[a-f0-9]{64}", ots.get("sums_sha256", ""))):
+            raise ReleaseError("Invalid OpenTAKServer bundle record")
     return value
 
 

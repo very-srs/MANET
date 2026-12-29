@@ -2113,7 +2113,7 @@ LAN_AP_KEY="$($Script:LAN_AP_KEY)"
 MAX_EUDS_PER_NODE="$($Script:MAX_EUDS_PER_NODE)"
 INSTALL_MEDIAMTX="$($Script:INSTALL_MEDIAMTX)"
 INSTALL_MUMBLE="$($Script:INSTALL_MUMBLE)"
-OTS_BUNDLE_HASH="$($Script:OTS_BUNDLE_HASH)"
+INSTALL_OTS="$(if ($Script:OTS_HOST) { 'y' } else { 'n' })"
 VOICE_ENABLED="$($Script:VOICE_ENABLED)"
 REGULATORY_DOMAIN="$($Script:REGULATORY_DOMAIN)"
 HALOW_REGULATORY_DOMAIN="$($Script:HALOW_REGULATORY_DOMAIN)"
@@ -2252,7 +2252,9 @@ function Load-Config {
                 "MAX_EUDS_PER_NODE"       { $Script:MAX_EUDS_PER_NODE        = [int]$Matches[2] }
                 "INSTALL_MEDIAMTX"        { $Script:INSTALL_MEDIAMTX         = $Matches[2] }
                 "INSTALL_MUMBLE"          { $Script:INSTALL_MUMBLE            = $Matches[2] }
-                "OTS_BUNDLE_HASH"         { $Script:OTS_BUNDLE_HASH           = $Matches[2] }
+                "INSTALL_OTS"             { if ($Matches[2] -eq 'y') { $Script:OTS_HOST = 'tak.mesh.local' } }
+                # Profiles saved before 0.589 have a bundle digest instead.
+                "OTS_BUNDLE_HASH"         { if ($Matches[2]) { $Script:OTS_HOST = 'tak.mesh.local' } }
                 # Absent from configs saved before voice existed; the defaults
                 # at the top of the script stand in that case.
                 "VOICE_ENABLED"           { $Script:VOICE_ENABLED             = $Matches[2] }
@@ -2283,7 +2285,6 @@ function Load-Config {
     }
     Write-Host "  Install MediaMTX: $($Script:INSTALL_MEDIAMTX)"
     Write-Host "  Install Mumble: $($Script:INSTALL_MUMBLE)"
-    if ($Script:OTS_BUNDLE_HASH) { $Script:OTS_HOST = 'tak.mesh.local' }
     if ($Script:OTS_HOST) { Write-Host "  OpenTAKServer mesh endpoint: $($Script:OTS_HOST)" }
     Write-Host "  Mesh PTT voice: $($Script:VOICE_ENABLED)"
     Write-Host "  Regulatory Domain: $($Script:REGULATORY_DOMAIN)"
@@ -2329,6 +2330,10 @@ function Get-ReleaseInstallAsset {
     $offlineName = "$board-offline.tar"
     $offline = $release.assets.$offlineName
     if ($offline -and $offline.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid offline bundle checksum.' }
+    $ots = $release.assets.$OTS_BUNDLE
+    if ($ots -and ($ots.sha256 -notmatch '^[0-9a-f]{64}$' -or $release.ots_bundle.sums_sha256 -notmatch '^[0-9a-f]{64}$')) {
+        throw 'Invalid OpenTAKServer bundle checksum.'
+    }
     $download = "https://github.com/very-srs/MANET/releases/download/$($release.tag)"
     return [pscustomobject]@{
         Version       = $release.version
@@ -2338,6 +2343,9 @@ function Get-ReleaseInstallAsset {
         OfflineName   = $(if ($offline) { $offlineName } else { '' })
         OfflineUrl    = $(if ($offline) { "$download/$offlineName" } else { '' })
         OfflineSha256 = $(if ($offline) { $offline.sha256 } else { '' })
+        OtsUrl        = $(if ($ots) { "$download/$OTS_BUNDLE" } else { '' })
+        OtsSha256     = $(if ($ots) { $ots.sha256 } else { '' })
+        OtsSumsSha256 = $(if ($ots) { $release.ots_bundle.sums_sha256 } else { '' })
     }
 }
 
@@ -2355,6 +2363,8 @@ function Expand-ProvisioningTokens {
         -replace '__INSTALL_URL__',             $install.Url `
         -replace '__INSTALL_SHA256__',          $install.Sha256 `
         -replace '__OFFLINE_SHA256__',          $offlineToken `
+        -replace '__OTS_URL__',                 $install.OtsUrl `
+        -replace '__OTS_SHA256__',              $install.OtsSha256 `
         -replace '__HARDWARE_MODEL__',          $Script:HARDWARE_MODEL `
         -replace '__EUD_CONNECTION__',          $Script:EUD_CONNECTION `
         -replace '__LAN_AP_SSID__',             $Script:LAN_AP_SSID `
@@ -2388,6 +2398,7 @@ function Build-ProvisioningScript {
     $content = Expand-ProvisioningTokens -Content $content
     $content = $content.Replace("`r`n", "`n")
     if ($Script:MESH_PROFILE) {
+        Select-OtsBundle
         $content = Add-MeshPkiBlock -Content $content -Directory $Script:MESH_PROFILE `
             -Password $Script:MESH_CA_PASSWORD -Fragment (Join-Path $ScriptDir 'mesh-pki-install.sh') `
             -OtsHost $Script:OTS_HOST -BundleHash $Script:OTS_BUNDLE_HASH
@@ -2397,21 +2408,9 @@ function Build-ProvisioningScript {
 
 function Read-MeshOtsOptions {
     $Script:OTS_HOST = ''
-    $Script:OTS_BUNDLE_HASH = ''
     if ((Read-Host 'Run OpenTAKServer on this mesh? (y/N)') -notmatch '^y$') { return }
     $Script:OTS_HOST = 'tak.mesh.local'
-    # An offline flash carries the bundle, so its digest comes from there.
-    if ($Script:OFFLINE -and (Get-OtsBundleDir)) {
-        Assert-OtsBundle
-        Write-Host 'OTS will be installed on every radio flashed with this profile, from the bundle each card carries. Choose the host later in the web admin page.'
-        return
-    }
-    Write-Host 'OTS will be installed on every radio flashed with this profile. Use the MANET_OTS USB drive at each first boot and choose the host later in the web admin page.'
-    while ($true) {
-        $Script:OTS_BUNDLE_HASH = Read-Host 'SHA-256 of the OTS bundle SHA256SUMS file'
-        try { Test-MeshOtsOptions $Script:OTS_HOST $Script:OTS_BUNDLE_HASH; return }
-        catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
-    }
+    Write-Host 'Every radio gets OpenTAKServer, switched off. Start it on one radio later, in its web admin page.'
 }
 
 # Find or download one release file and check its digest. A run from an
@@ -2466,7 +2465,7 @@ function Get-OfflineFiles {
         [pscustomobject]@{ Path = (Get-ReleaseFile $install.OfflineName $install.OfflineUrl $install.OfflineSha256); Sha256 = $install.OfflineSha256 })
     # Before the first-boot script is built: the radio's certificates name the
     # digest of the OTS bundle the card carries.
-    if ($Script:OTS_HOST) { Assert-OtsBundle }
+    Select-OtsBundle
     return $Script:OFFLINE_FILES
 }
 
@@ -2574,13 +2573,17 @@ function Copy-FilesToCard {
 }
 
 # --- OpenTAKServer on an offline card ---------------------------------------
-# The OTS bundle (about 500 MB) does not fit in the boot partition, and
+# The release carries the OTS bundle (about 500 MB). An ordinary flash has the
+# radio download it at first boot. It does not fit in the boot partition, and
 # Windows cannot write the root filesystem, so an offline flash puts the
 # bundle in a FAT32 partition labelled MANET_OTS at the end of the card. First
 # boot grows root up to it, installs OTS from it, then deletes it and grows
 # root to the end of the card. See "card root growth" in firstrun.sh.template.
-# The bundle is the folder build-bundle.sh made: the one MANET_OTS_BUNDLE
-# names, otherwise ots-bundle in the offline kit.
+# An offline flash takes the bundle from the folder MANET_OTS_BUNDLE names,
+# from ots-bundle in the offline kit, or downloads the release's once and keeps
+# it unpacked in the packages folder.
+$OTS_BUNDLE = 'manet-ots-arm64.tar'
+$Script:OtsBundleFetched = ''
 $Script:OtsBundleChecked = ''
 # Root keeps at least 8 GiB in front of the partition: the system, MANET, and
 # the 3 GiB the OTS installer asks for.
@@ -2594,7 +2597,45 @@ function Get-OtsBundleDir {
         $dir = Join-Path $env:MANET_KIT_DIR 'ots-bundle'
         if (Test-Path -LiteralPath $dir -PathType Container) { return $dir }
     }
-    return ''
+    return $Script:OtsBundleFetched
+}
+
+# Download the release's bundle and unpack it, unless it is already there.
+function Get-ReleaseOtsBundle {
+    param($Install)
+    if ($env:MANET_KIT_DIR) { throw 'The offline kit has no OpenTAKServer bundle. Make the kit again.' }
+    $dir = Join-Path $OFFLINE_FILE_DIR 'ots-bundle'
+    $sums = Join-Path $dir 'SHA256SUMS'
+    $Script:OtsBundleFetched = $dir
+    if ((Test-Path -LiteralPath $sums) -and (Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash -eq $Install.OtsSumsSha256) {
+        try { Assert-OtsBundle; return } catch { Write-Host $_.Exception.Message }
+    }
+    $archive = Get-ReleaseFile $OTS_BUNDLE $Install.OtsUrl $Install.OtsSha256
+    Write-Host 'Unpacking the OpenTAKServer bundle...'
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    $null = New-Item -ItemType Directory -Path $dir -Force
+    & tar -x -f $archive -C $dir
+    if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the OpenTAKServer bundle.' }
+    Remove-Item -LiteralPath $archive -Force
+}
+
+# Set OTS_BUNDLE_HASH, which the radio's certificates name, for the bundle this
+# radio gets. An offline flash also gathers and checks that bundle.
+function Select-OtsBundle {
+    $Script:OTS_BUNDLE_HASH = ''
+    if (-not $Script:OTS_HOST) { return }
+    if (-not ($Script:OFFLINE -and (Get-OtsBundleDir))) {
+        $install = Get-ReleaseInstallAsset
+        if (-not $install.OtsUrl) {
+            throw "Release $($install.Version) does not include OpenTAKServer. Use a newer release, or answer no to it."
+        }
+        if (-not $Script:OFFLINE) {
+            $Script:OTS_BUNDLE_HASH = $install.OtsSumsSha256
+            return
+        }
+        Get-ReleaseOtsBundle $install
+    }
+    Assert-OtsBundle
 }
 
 # The files SHA256SUMS lists, with their digests.

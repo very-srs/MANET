@@ -180,11 +180,12 @@ from the first-boot script.
 ### OpenTAKServer for the mesh
 
 Enable OpenTAKServer in the mesh profile to install it on every radio flashed
-with those settings. Enter the OTS payload digest once. Radios use the shared
-name `tak.mesh.local`. Use the separate `MANET_OTS` USB drive at each radio's
-first boot. This works with the offline flash kit. After provisioning, open
-**Node Config** in the chosen radio's web admin page and start OpenTAKServer
-there. [Prepare the payload and start the host](../share/manet/ots/README.md)
+with those settings. Each radio downloads it at first boot, about 500 MB. With
+[offline setup](#offline-setup) the flasher puts it on the card instead, which
+needs a card or eMMC of 16 GB or more. Radios use the shared name
+`tak.mesh.local`. After provisioning, open **Node Config** in the chosen
+radio's web admin page and start OpenTAKServer there.
+[Start the host and move the service](../share/manet/ots/README.md)
 
 ### Stable and development installs
 
@@ -267,9 +268,10 @@ First fill a USB stick on any computer that has internet, Linux or Windows:
 ```
 
 The kit folder holds both launchers, the setup scripts, the Raspberry Pi OS
-image, the install package, and the offline bundle for one release. Its
+image, the install package, the offline bundle, and OpenTAKServer for one
+release. Its
 `tools` folder holds Raspberry Pi Imager for Linux and Windows, and rpiboot
-for Windows. That comes to about 860 MB in all. Add `--development` to make a kit from the newest published
+for Windows. That comes to about 1.4 GB in all. Add `--development` to make a kit from the newest published
 build. Running `--make-kit` again on the same folder checks what is already
 there and downloads only what is missing or damaged.
 

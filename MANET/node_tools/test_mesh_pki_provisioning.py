@@ -127,12 +127,11 @@ select_mesh_profile
 printf 'selected=%s\n' "$MESH_PROFILE"
 printf 'ssid=%s\n' "$MESH_SSID"
 printf 'ots=%s\n' "$OTS_HOST"
-printf 'digest=%s\n' "$OTS_BUNDLE_HASH"
 """)
         profiles = self.work / "local profiles"
         env = dict(os.environ, SCRIPT_DIR=str(PROVISIONING), MESH_PROFILE_DIR=str(profiles),
                    CONFIG_DIR=str(self.work / "legacy"))
-        new_answers = b"1\nField Mesh\ny\n" + b"a" * 64 + b"\n" + PASSWORD * 2
+        new_answers = b"1\nField Mesh\ny\n" + PASSWORD * 2
         created = run("bash", harness, data=new_answers, env=env)
         folder = profiles / "Field Mesh"
         root = (folder / "root.pem").read_bytes()
@@ -141,7 +140,13 @@ printf 'digest=%s\n' "$OTS_BUNDLE_HASH"
         self.assertIn(f"selected={folder}".encode(), reopened.stdout)
         self.assertIn(b"ssid=field-net", reopened.stdout)
         self.assertIn(b"ots=tak.mesh.local", reopened.stdout)
-        self.assertIn(b"digest=" + b"a" * 64, reopened.stdout)
+        # Profiles saved before 0.589 name a bundle digest.
+        settings = folder / "config.conf"
+        saved = settings.read_text()
+        for old, host in (('OTS_BUNDLE_HASH="' + "a" * 64 + '"', b"ots=tak.mesh.local\n"),
+                          ('OTS_BUNDLE_HASH=""', b"ots=\n"), ('INSTALL_OTS="n"', b"ots=\n")):
+            settings.write_text(saved.replace('INSTALL_OTS="y"', old))
+            self.assertIn(host, run("bash", harness, data=b"2\n1\n" + PASSWORD, env=env).stdout)
         self.assertEqual(root, (folder / "root.pem").read_bytes())
         self.assertNotIn(PASSWORD.strip(), created.stdout + reopened.stdout)
 

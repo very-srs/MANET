@@ -1149,18 +1149,23 @@ set -x
 # re-runs this selector before every start, so later acs changes follow.
 /usr/local/bin/node-manager-select.sh
 
-# The optional OTS payload comes from a MANET_OTS partition the flasher put on
-# this card, or a MANET_OTS USB drive. The partition is deleted only after a
-# successful install, so without it an installed OTS is complete.
+# The optional OTS bundle comes from a MANET_OTS partition the flasher put on
+# this card, or a MANET_OTS USB drive, and is downloaded without either. The
+# partition is deleted only after a successful install, so without it an
+# installed OTS is complete.
 if [ -s /etc/manet/tak-pki/ots-host ]; then
+    if [ -n '__OTS_URL__' ]; then
+        install -d -m 0700 /var/lib/manet-ots
+        echo '__OTS_URL__ __OTS_SHA256__' > /var/lib/manet-ots/bundle-source
+    fi
     if [ ! -x /usr/local/share/manet/ots/install.sh ]; then
         echo 'OpenTAKServer installation pending. This MANET install archive lacks the OTS installer.'
     elif [ -z "$(blkid -L MANET_OTS)" ] && [ -f /var/lib/manet-ots/compose.env ]; then
         echo 'OpenTAKServer is already installed.'
-    elif /usr/local/share/manet/ots/install.sh --usb; then
+    elif /usr/local/share/manet/ots/install.sh; then
         remove_ots_partition || echo 'WARNING: could not remove the MANET_OTS partition from this card.'
     else
-        echo 'OpenTAKServer installation pending. Check the MANET_OTS drive and rerun /usr/local/share/manet/ots/install.sh --usb.'
+        echo 'OpenTAKServer installation pending. Connect the radio to the internet and run: sudo /usr/local/share/manet/ots/install.sh'
     fi
 fi
 

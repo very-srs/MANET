@@ -172,7 +172,7 @@ $Script:OTS_HOST = ''
 $Script:OTS_BUNDLE_HASH = ''
 Load-Config (Join-Path $CONFIG_DIR 'custom.conf')
 if ($Script:RADIO_USER -cne 'field_ops-2') { throw 'Username was not restored' }
-if ($Script:OTS_HOST -cne 'tak.mesh.local' -or $Script:OTS_BUNDLE_HASH -cne ('a' * 64)) { throw 'Mesh OTS settings were not restored' }
+if ($Script:OTS_HOST -cne 'tak.mesh.local' -or $Script:OTS_BUNDLE_HASH) { throw 'Mesh OTS settings were not restored' }
 function Get-ReleaseInstallAsset {
     return [pscustomobject]@{ Version = 'test'; Url = 'https://example.test/install'; Sha256 = 'a' * 64 }
 }

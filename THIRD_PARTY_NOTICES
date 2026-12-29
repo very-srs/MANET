@@ -21,6 +21,9 @@ The MANET repository holds the patch series, configuration fragments, and
 build recipes. Each release is tagged in that repository, and the upstream
 locations and exact versions are listed below.
 
+The OpenTAKServer bundle, manet-ots-arm64.tar, is listed under OPENTAKSERVER
+BUNDLE. Its source code is published as an archive beside the MANET releases.
+
 ===============================================================================
 COMPONENTS
 ===============================================================================
@@ -671,6 +674,55 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+===============================================================================
+OPENTAKSERVER BUNDLE
+===============================================================================
+
+manet-ots-arm64.tar holds four container images and a set of Debian packages.
+It is a separate release file. Radios use it only when their mesh runs
+OpenTAKServer. The programs in it stay under their own licenses. License
+texts are in the images, mainly in /usr/share/common-licenses and
+/usr/share/doc of the manet-ots image.
+
+Complete source code for the programs under the GPL, LGPL, AGPL and MPL, with
+the MANET patches and build files, is at
+https://github.com/very-srs/MANET/releases/tag/sources-ots-1.8.4-p4
+
+OpenTAKServer 1.8.4 and its web interface 1.8.2
+  https://github.com/brian7704/OpenTAKServer and
+  https://github.com/brian7704/OpenTAKServer-UI, with the MANET patches in
+  MANET/share/manet/ots/. The icon sets come from
+  https://github.com/brian7704/OpenTAKServer-Installer.
+  License: GPL-3.0.
+  Copyright Brian and the OpenTAKServer contributors.
+
+Python 3.13.18 and Python packages
+  Python is under the PSF License. Most packages are under the MIT, BSD or
+  Apache licenses. meshtastic is GPL-3.0. psycopg, ldap3 and simplekml are
+  LGPL-3.0. bidict, certifi and tqdm are
+  MPL-2.0. shapely includes GEOS 3.14.1, LGPL-2.1. Each package's license is in
+  its .dist-info folder under /opt/ots/.
+
+PostgreSQL 18.6 and PostGIS 3.6.4
+  PostgreSQL is under the PostgreSQL License, PostGIS under GPL-2.0-or-later.
+  The image also holds GEOS (LGPL-2.1), SFCGAL (LGPL-2.0-or-later),
+  libspatialite and librttopo, and gosu 1.19 (Apache-2.0).
+
+RabbitMQ 4.4.1
+  License: MPL-2.0. It runs on Erlang/OTP, Apache-2.0.
+  Copyright (c) 2007-2026 Broadcom and its subsidiaries.
+
+nginx 1.31.10
+  License: BSD-2-Clause.
+  Copyright (C) 2002-2021 Igor Sysoev, (C) 2011-2026 Nginx, Inc.
+
+Debian 13 and Alpine Linux packages
+  The base systems of the images, and Docker, containerd, runc, Docker Compose
+  and their dependencies as Debian packages. Docker, containerd, runc and
+  Docker Compose are under Apache-2.0. The rest includes GPL and LGPL programs
+  such as glibc, bash, coreutils and BusyBox. SOURCES.txt in the source
+  archive lists every source package.
 
 ===============================================================================
 LICENSE TEXTS

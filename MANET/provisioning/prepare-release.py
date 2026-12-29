@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Print the pinned install version, URL and digest for a flasher, then the
-offline bundle's URL and digest (empty lines when the release has none)."""
+offline bundle's URL and digest, then the OpenTAKServer bundle's URL, digest
+and the digest of its SHA256SUMS (empty lines for what the release lacks)."""
 import json
 from pathlib import Path
 import sys
 
 # The release bundle carries this module alongside the provisioning scripts.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "node_tools"))
-from manet_release import BOARDS, asset_url, validate_manifest
+from manet_release import BOARDS, OTS_BUNDLE, asset_url, validate_manifest
 
 
 def main():
@@ -26,6 +27,10 @@ def main():
     else:
         print()
         print()
+    if OTS_BUNDLE in manifest["assets"]:
+        print(asset_url(manifest, OTS_BUNDLE))
+        print(manifest["assets"][OTS_BUNDLE]["sha256"])
+        print(manifest["ots_bundle"]["sums_sha256"])
 
 
 if __name__ == "__main__":

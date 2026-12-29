@@ -56,8 +56,8 @@ the intermediate certificate and the intermediate key. Each radio uses that
 intermediate to sign its phones' ATAK client certificates.
 
 With OpenTAKServer enabled, each radio also receives its own root-signed
-server certificate and key for `tak.mesh.local` and the SHA-256 digest for
-the OTS payload. The first-boot
+server certificate and key for `tak.mesh.local` and the SHA-256 digest of
+the OTS bundle it will install. The first-boot
 script stages those files with root-only access at `/etc/manet/tak-pki` and
 installs them before first-boot network work. If interrupted after installation but
 before clearing the script, a retry accepts only identical credentials.
@@ -187,8 +187,9 @@ Raspberry Pi download. Older releases have neither and still validate.
 
 `--make-kit DIR` (both launchers) selects the stable or development manifest and
 fills `DIR` with `manet-flasher.zip`, both launchers, `cm4-install.tar.gz`,
-`cm4-offline.tar`, the image named by `os_image`, the manifest, and a `tools`
-folder. Every file
+`cm4-offline.tar`, the image named by `os_image`, the manifest, a `tools`
+folder, and `ots-bundle`, which is the release's `manet-ots-arm64.tar`
+unpacked. Every file
 is checked against its size and digest, a download goes to `.partial` first,
 and a verified file already present is kept, so a second run resumes. The
 marker `MANET-OFFLINE-KIT.txt` is removed at the start and written last, so a
@@ -317,23 +318,41 @@ interrupted packages. The readiness,
 package, yq, MediaMTX, and cleanup blocks are identical in both templates. The
 offline apt block exists only in `firstrun.sh.template`.
 
+### Where OpenTAKServer comes from
+
+Each release carries the OTS bundle as `manet-ots-arm64.tar`, one file for
+every board. The manifest lists it like any other asset, and its `ots_bundle`
+record repeats the digest of the `SHA256SUMS` inside. A mesh profile only
+records `INSTALL_OTS="y"`. The flasher takes the digest from the release it
+is flashing, puts it in the radio's certificates as `ots-bundle.sha256`, and
+fills in `__OTS_URL__` and `__OTS_SHA256__` in the first-boot template. A
+release without a bundle stops the flash before anything is written.
+
+First boot saves the URL and digest in `/var/lib/manet-ots/bundle-source` and
+runs `install.sh`. A `MANET_OTS` partition or USB drive comes first. Without
+one, the installer downloads the release file, going on where it stopped
+when the connection drops, for up to five attempts. It checks the archive
+before unpacking it, then checks every file inside against the digest from the
+certificates. If the download fails, setup finishes without OTS, and running
+`install.sh` again later repeats the download.
+
 ### OpenTAKServer on the card
 
 The OTS bundle is about 500 MB. The boot partition has about 437 MB free,
 less the install package and offline bundle, and the root partition has
 about 300 MB free until first boot grows it. Windows also cannot write ext4.
 An offline flash from a mesh profile with OpenTAKServer therefore gives the
-bundle its own partition. Put the bundle in `ots-bundle` in your offline kit,
-or set `MANET_OTS_BUNDLE` to the full path of its folder before you launch
-the flasher. The Windows launcher passes that path through its UAC relaunch.
+bundle its own partition. A connected computer downloads the bundle once and
+keeps it unpacked in `packages/ots-bundle`. An offline kit has it in
+`ots-bundle`. To use a bundle you built yourself, set `MANET_OTS_BUNDLE` to the
+full path of its folder before you launch the flasher with `--offline`. The
+Windows launcher passes that path through its UAC relaunch.
 
 On the flashing computer, `check_ots_bundle` (Linux) or `Assert-OtsBundle`
-(Windows, from `Get-OfflineFiles`) checks the folder's `SHA256SUMS` once per
+(Windows) checks the folder's `SHA256SUMS` once per
 run. The manifest must list `VERSION`, `images.tar.gz` and `debs/Packages`,
 and `VERSION` must specify `arm64`. The radio's certificates use the
-manifest's digest as `OTS_BUNDLE_HASH`. When you start from a kit or with
-`--offline`, the flasher can fill in that digest when you enable OpenTAKServer
-for a new mesh profile. Both flashers check the card size before writing the
+manifest's digest as `OTS_BUNDLE_HASH`. Both flashers check the card size before writing the
 image. The card must hold 520 MiB for the pinned image's boot area, at least
 8 GiB for root, and space for the OTS bundle and FAT32 overhead.
 
@@ -363,7 +382,7 @@ after it, up to the next partition or the end of the device, with
 `resize2fs`, which also finishes a growth a power cut interrupted. Gaps under
 1 MiB are left alone. Root normally fills the card already, and then only
 `resize2fs` runs and finds nothing to do. The OTS step installs from the
-partition through `install.sh --usb`, which finds it by label. When several
+partition through `install.sh`, which finds it by label. When several
 devices carry the `MANET_OTS` label, the partition on the radio's own card
 wins over a USB drive. Without one on the card, exactly one USB drive may carry
 the label, and two or more stop the install with an error. After a

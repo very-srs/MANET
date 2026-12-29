@@ -235,7 +235,24 @@ function powershell.exe {
             self.manifest['os_image'] = {'url': image_url, 'size': image.stat().st_size,
                                          'sha256': hashlib.sha256(image.read_bytes()).hexdigest()}
         self.mapping[image_url] = str(image)
+        if offline:
+            self.ots_release(source)
         return files, image
+
+    def ots_release(self, source):
+        """The OpenTAKServer bundle as a release carries it."""
+        name = 'manet-ots-arm64.tar'
+        contents = {'VERSION': b'1.8.4-p4:arm64\n', 'debs/a%3a1.deb': b'package'}
+        sums = ''.join(f'{hashlib.sha256(data).hexdigest()}  {file}\n' for file, data in contents.items()).encode()
+        with tarfile.open(source / name, 'w') as archive:
+            for file, data in {'SHA256SUMS': sums, **contents}.items():
+                member = tarfile.TarInfo(file)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        self.manifest['assets'][name] = {'size': (source / name).stat().st_size,
+                                         'sha256': hashlib.sha256((source / name).read_bytes()).hexdigest()}
+        self.manifest['ots_bundle'] = {'sums_sha256': hashlib.sha256(sums).hexdigest()}
+        self.mapping[DOWNLOADS + f'/v0.551/{name}'] = str(source / name)
 
     def kit_tools(self, source):
         """Pins for two programs, as flasher-tools.json lists them."""
@@ -272,6 +289,8 @@ function powershell.exe {
         self.assertIn('release 0.551', (kit / 'MANET-OFFLINE-KIT.txt').read_text())
         self.assertIn('1.9 or later', (kit / 'MANET-OFFLINE-KIT.txt').read_text())
         self.assertFalse(list(kit.glob('**/*.partial')))
+        self.assertFalse((kit / 'manet-ots-arm64.tar').exists())
+        self.assertEqual((kit / 'ots-bundle/debs/a%3a1.deb').read_bytes(), b'package')
         # A second run checks what is there and downloads only the manifest.
         self.events.write_text('')
         result = self.run_linux('--make-kit', str(kit))
@@ -521,7 +540,7 @@ function powershell.exe {
         self.command('sudo', '#!/bin/bash\nprintf "%s\\n" "$*" >> "$TEST_EVENTS"\n')
         stubs = ''.join(f'{name}() {{ :; }}\n' for name in
                         ('validate_ssh_username', 'prepare_release', 'append_additional_scripts',
-                         'prepare_flash_target'))
+                         'prepare_flash_target', 'prepare_ots_bundle'))
         stubs += ('copy_files_to_card() { echo "COPY $*" >> "$TEST_EVENTS"; '
                   '[ -z "$TEST_COPY_FAIL" ]; }\n')
         script = 'set -e\n' + self.linux_functions('flash_rpi') + stubs + 'flash_rpi /dev/sdz\n'
@@ -576,7 +595,8 @@ foreach ($name in @(''' + ', '.join(f"'{name}'" for name in names) + r''')) {
     @unittest.skipUnless(PWSH, 'PowerShell is required for Windows engine execution tests')
     def test_windows_offline_files_are_verified_cached_and_taken_from_a_kit(self):
         files, _ = self.kit_release()
-        script = self.windows_functions('Get-ReleaseInstallAsset', 'Get-ReleaseFile', 'Get-OfflineFiles') + r'''
+        script = self.windows_functions('Get-ReleaseInstallAsset', 'Get-ReleaseFile', 'Get-OfflineFiles',
+                                        'Select-OtsBundle') + r'''
 function Invoke-WebRequest {
     param([switch]$UseBasicParsing, $Uri, $OutFile)
     Add-Content -LiteralPath $env:TEST_EVENTS -Value $Uri
@@ -755,6 +775,8 @@ function powershell.exe {
             self.assertEqual((kit / 'tools' / name).read_bytes(), name.encode() * 8)
         self.assertIn('release 0.551', (kit / 'MANET-OFFLINE-KIT.txt').read_text())
         self.assertIn('1.9 or later', (kit / 'MANET-OFFLINE-KIT.txt').read_text())
+        self.assertFalse((kit / 'manet-ots-arm64.tar').exists())
+        self.assertEqual((kit / 'ots-bundle/debs/a%3a1.deb').read_bytes(), b'package')
         self.events.write_text('')
         result = launch(self.cmd, MANET_MAKE_KIT=str(kit))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

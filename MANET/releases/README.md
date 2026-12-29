@@ -31,6 +31,17 @@ It writes `cm4-offline.tar` and its sidecar to `MANET/install_packages/`. See
 [offline setup](../../docs/provisioning-internals.md#offline-setup) for what it
 contains and how flashers and first boot use it.
 
+Pack the OpenTAKServer bundle, which flashers and first boot take from the
+release. Build it again only when `MANET/share/manet/ots/` has changed:
+
+```bash
+MANET/share/manet/ots/build-bundle.sh /path/to/ots-bundle
+MANET/packaging/pack-ots-bundle.sh /path/to/ots-bundle
+```
+
+A new bundle needs its source code published before the release that carries
+it. See [source code for the OpenTAKServer bundle](#source-code-for-the-opentakserver-bundle).
+
 Write release notes to a text file, then run:
 
 ```bash
@@ -44,7 +55,10 @@ both embedded version files. It checks that the offline bundle carries the
 committed version, was built for the Raspberry Pi OS image the committed
 flashers write, and holds the yq and MediaMTX the templates pin. That image's
 URL, size, and digest go into the manifest as `os_image`, which offline kits
-use. It checks `MANET/provisioning/flasher-tools.json`, the Raspberry Pi
+use. It checks that `manet-ots-arm64.tar` holds exactly the files its
+`SHA256SUMS` lists and the version the committed installer accepts, and records
+that list's digest in the manifest as `ots_bundle`. It checks
+`MANET/provisioning/flasher-tools.json`, the Raspberry Pi
 Imager and rpiboot files an offline kit carries, which must name exactly those
 programs as pinned GitHub release files. It packages the committed provisioning
 scripts and that file in `manet-flasher.zip`, adds standalone Linux and
@@ -64,6 +78,21 @@ permission. It is used only by the publisher; nodes download without credentials
 `prepare` accepts the same `--output` and `--packages` options and performs the
 local checks without contacting GitHub. `--packages` defaults to
 `MANET/install_packages/`. Source changes must be committed first.
+
+## Source code for the OpenTAKServer bundle
+
+The bundle's container images hold programs under the GPL, LGPL and MPL. Their
+source code goes on a separate release named after the bundle version, such as
+`sources-ots-1.8.4-p4`. Cleanup never removes it.
+
+```bash
+MANET/packaging/collect-ots-sources.py /path/to/ots-bundle /path/to/downloads \
+  /path/to/manet-ots-1.8.4-p4-sources.tar
+```
+
+The script reads the package lists out of the bundle, downloads the matching
+sources, and checks them against their published checksums. Publish the archive
+as a full release that is not marked Latest.
 
 ## Mark a tested build stable
 

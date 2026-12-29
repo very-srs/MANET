@@ -140,6 +140,31 @@ function Get-KitTools($bundle, $version) {
     return @($pins.files)
 }
 
+# Put the release's OpenTAKServer bundle in the kit, unpacked as the flasher
+# copies it to cards. Older releases have none.
+function Save-OtsBundle($kit, $manifest) {
+    if (-not $manifest.ots_bundle) { return }
+    $name = 'manet-ots-arm64.tar'
+    $asset = $manifest.assets.$name
+    if (-not $asset -or $manifest.ots_bundle.sums_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid OpenTAKServer bundle in the release manifest.' }
+    $folder = Join-Path $kit 'ots-bundle'
+    $sums = Join-Path $folder 'SHA256SUMS'
+    if ((Test-Path -LiteralPath $sums) -and (Get-FileHash -Algorithm SHA256 -LiteralPath $sums).Hash -eq $manifest.ots_bundle.sums_sha256) {
+        $damaged = @([IO.File]::ReadAllLines($sums) | Where-Object {
+            $file = Join-Path $folder $_.Substring(66)
+            -not (Test-Path -LiteralPath $file) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $_.Substring(0, 64)
+        })
+        if ($damaged.Count -eq 0) { Write-Host '  ots-bundle: already in the kit'; return }
+    }
+    Save-KitFile $kit $name "$base/download/$($manifest.tag)/$name" $asset.size $asset.sha256
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    $archive = Join-Path $kit $name
+    & tar -x -f $archive -C $folder
+    if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the OpenTAKServer bundle.' }
+    Remove-Item -LiteralPath $archive -Force
+}
+
 # Fill a folder, such as a USB stick, with the launchers, setup scripts, image
 # and packages for one release, so a computer without internet can flash CM4
 # radios from it. Writing a folder needs no administrator access.
@@ -160,6 +185,7 @@ function New-OfflineKit($kit) {
         Save-KitFile $kit $name "$base/download/$($manifest.tag)/$name" $asset.size $asset.sha256
     }
     Save-KitFile $kit $offline.ImageName $offline.Image.url $offline.Image.size $offline.Image.sha256
+    Save-OtsBundle $kit $manifest
     $tools = Join-Path $kit 'tools'
     New-Item -ItemType Directory -Path $tools -Force | Out-Null
     foreach ($item in (Get-KitTools (Join-Path $kit 'manet-flasher.zip') $manifest.version)) {

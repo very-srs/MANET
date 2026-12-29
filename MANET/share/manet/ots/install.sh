@@ -1,17 +1,25 @@
 #!/bin/bash
-# Install the exact optional OTS bundle selected when this radio was flashed.
+# Install the exact optional OTS bundle selected when this radio was flashed:
+#   install.sh           from the MANET_OTS partition or drive if there is one,
+#                        otherwise from the release download the flasher named
+#   install.sh --usb     from the MANET_OTS partition or drive only
+#   install.sh FOLDER    from an unpacked bundle
 set -euo pipefail
 umask 077
 assets=$(dirname "$(readlink -f "$0")")
 pki=/etc/manet/tak-pki
 state=/var/lib/manet-ots
-bundle=${1:---usb}
+bundle=${1:-}
+# Written at first boot: the release bundle's URL and SHA-256.
+source_file=$state/bundle-source
+download=
 mount_path=
 scratch=
 ca_bundle=
 cleanup() {
     if [ -n "$ca_bundle" ]; then rm -f -- "$ca_bundle"; fi
     if [ -n "$scratch" ]; then rm -rf -- "$scratch"; fi
+    if [ -n "$download" ]; then rm -rf -- "$download"; fi
     if [ -n "$mount_path" ]; then
         if mountpoint -q "$mount_path"; then umount "$mount_path"; fi
         rmdir "$mount_path"
@@ -46,6 +54,39 @@ find_media() {
     fi
 }
 # END media lookup
+# BEGIN bundle download
+# Download the release's bundle and unpack it. The archive is checked before it
+# is unpacked, and the files inside again below like any other bundle.
+download_bundle() {
+    local url=$1 digest=$2 folder=$3 attempt
+    if [[ $url != https://github.com/very-srs/MANET/releases/download/v*/manet-ots-arm64.tar ||
+          ! $digest =~ ^[a-f0-9]{64}$ ]]; then
+        echo "The bundle download in $source_file is not valid." >&2
+        return 1
+    fi
+    echo 'Downloading OpenTAKServer (about 500 MB)...'
+    # Each attempt goes on where the last one stopped.
+    for attempt in 1 2 3 4 5; do
+        if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-time 7200 \
+                --continue-at - --output "$folder/bundle.tar" "$url"; then
+            break
+        fi
+        if [ "$attempt" = 5 ]; then
+            echo 'Could not download OpenTAKServer.' >&2
+            return 1
+        fi
+        sleep 10
+    done
+    if ! printf '%s  %s\n' "$digest" "$folder/bundle.tar" | sha256sum -c --status -; then
+        echo 'The OpenTAKServer download does not match the release checksum.' >&2
+        return 1
+    fi
+    mkdir "$folder/bundle"
+    tar -x --no-same-owner --no-same-permissions -C "$folder/bundle" -f "$folder/bundle.tar"
+    rm -f -- "$folder/bundle.tar"
+}
+# END bundle download
 [[ $EUID = 0 ]]
 install -d -m 0700 "$state"
 exec 9>"$state/install.lock"
@@ -53,6 +94,18 @@ flock -w 10 9
 expected=$(cat "$pki/ots-bundle.sha256")
 host=$(cat "$pki/ots-host")
 [[ $expected =~ ^[a-f0-9]{64}$ && $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+if [ -z "$bundle" ]; then
+    udevadm settle --timeout=10 || true
+    if [ -z "$(blkid -c /dev/null -t LABEL=MANET_OTS -o device)" ] && [ -s "$source_file" ]; then
+        rm -rf -- "$state"/download.*
+        read -r url digest < "$source_file"
+        download=$(mktemp -d "$state/download.XXXXXXXX")
+        download_bundle "$url" "$digest" "$download"
+        bundle=$download/bundle
+    else
+        bundle=--usb
+    fi
+fi
 if [ "$bundle" = --usb ]; then
     udevadm settle --timeout=10 || true
     device=$(find_media)
@@ -66,7 +119,7 @@ if [[ $bundle =~ [[:space:]] ]]; then
     exit 1
 fi
 if ! printf '%s  %s\n' "$expected" "$bundle/SHA256SUMS" | sha256sum -c --status -; then
-    echo 'The OTS media does not match the bundle digest entered while flashing.' >&2
+    echo 'The OTS bundle does not match the one this radio was flashed for.' >&2
     exit 1
 fi
 (

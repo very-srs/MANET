@@ -85,6 +85,9 @@ prepare_release() {
     INSTALL_SHA256="${release_values[2]}"
     OFFLINE_URL="${release_values[3]:-}"
     OFFLINE_SHA256="${release_values[4]:-}"
+    OTS_URL="${release_values[5]:-}"
+    OTS_SHA256="${release_values[6]:-}"
+    OTS_SUMS_SHA256="${release_values[7]:-}"
 }
 
 # --- Offline setup ---------------------------------------------------------
@@ -217,12 +220,14 @@ copy_files_to_card() {
 }
 
 # --- OpenTAKServer on an offline card --------------------------------------
-# The OTS bundle (about 500 MB) does not fit in the boot partition, so an
-# offline flash puts it in a FAT32 partition labelled MANET_OTS at the end of
-# the card. First boot grows root up to it, installs OTS from it, then deletes
-# it and grows root to the end of the card. See "card root growth" in
-# firstrun.sh.template. The bundle is the folder build-bundle.sh made: the
-# one MANET_OTS_BUNDLE names, otherwise ots-bundle in the offline kit.
+# The release carries the OTS bundle (about 500 MB). An ordinary flash has the
+# radio download it at first boot. It does not fit in the boot partition, so
+# an offline flash puts it in a FAT32 partition labelled MANET_OTS at the end
+# of the card. First boot grows root up to it, installs OTS from it, then
+# deletes it and grows root to the end of the card. See "card root growth" in
+# firstrun.sh.template. An offline flash takes the bundle from the folder
+# MANET_OTS_BUNDLE names, from ots-bundle in the offline kit, or downloads the
+# release's once and keeps it unpacked in packages/.
 OTS_BUNDLE_DIR="${MANET_OTS_BUNDLE:-}"
 if [ -z "$OTS_BUNDLE_DIR" ] && [ -n "$KIT_DIR" ] && [ -d "$KIT_DIR/ots-bundle" ]; then
     OTS_BUNDLE_DIR="$KIT_DIR/ots-bundle"
@@ -271,6 +276,44 @@ check_ots_bundle() {
     fi
     OTS_BUNDLE_CHECKED=$(sha256sum "$dir/SHA256SUMS" | cut -d' ' -f1)
     OTS_BUNDLE_HASH="$OTS_BUNDLE_CHECKED"
+}
+
+# Download the release's bundle and unpack it, unless it is already there.
+fetch_ots_bundle() {
+    local dir="$PWD/$OFFLINE_FILE_DIR/ots-bundle"
+    if [ -n "$KIT_DIR" ]; then
+        echo "ERROR: The offline kit has no OpenTAKServer bundle. Make the kit again." >&2
+        return 1
+    fi
+    if ! printf '%s  %s\n' "$OTS_SUMS_SHA256" "$dir/SHA256SUMS" | sha256sum -c --status - 2>/dev/null ||
+       ! (cd "$dir" && sha256sum -c --strict --status SHA256SUMS); then
+        fetch_release_file "$OTS_URL" "$OTS_SHA256" || return 1
+        echo "Unpacking the OpenTAKServer bundle..."
+        rm -rf -- "$dir" "$dir.partial"
+        mkdir "$dir.partial" && tar -x -C "$dir.partial" -f "$RELEASE_FILE" &&
+            mv -T "$dir.partial" "$dir" || return 1
+        rm -f -- "$RELEASE_FILE"
+    fi
+    OTS_BUNDLE_DIR="$dir"
+}
+
+# Set OTS_BUNDLE_HASH, which the radio's certificates name, for the bundle this
+# radio gets. An offline flash also gathers and checks that bundle.
+prepare_ots_bundle() {
+    [ -n "$OTS_HOST" ] || return 0
+    if [ "$OFFLINE" = 1 ] && [ -n "$OTS_BUNDLE_DIR" ]; then
+        check_ots_bundle
+        return
+    fi
+    if [ -z "$OTS_URL" ] || [ -z "$OTS_SUMS_SHA256" ]; then
+        echo "ERROR: Release $RELEASE_VERSION does not include OpenTAKServer. Use a newer release, or answer no to it." >&2
+        return 1
+    fi
+    if [ "$OFFLINE" = 1 ]; then
+        fetch_ots_bundle && check_ots_bundle
+        return
+    fi
+    OTS_BUNDLE_HASH="$OTS_SUMS_SHA256"
 }
 
 ots_bundle_files() {
@@ -1399,7 +1442,7 @@ LAN_AP_KEY="$LAN_AP_KEY"
 MAX_EUDS_PER_NODE="$MAX_EUDS_PER_NODE"
 INSTALL_MEDIAMTX="$INSTALL_MEDIAMTX"
 INSTALL_MUMBLE="$INSTALL_MUMBLE"
-OTS_BUNDLE_HASH="$OTS_BUNDLE_HASH"
+INSTALL_OTS="$([ -n "$OTS_HOST" ] && echo y || echo n)"
 VOICE_ENABLED="$VOICE_ENABLED"
 REGULATORY_DOMAIN="$REGULATORY_DOMAIN"
 HALOW_REGULATORY_DOMAIN="$HALOW_REGULATORY_DOMAIN"
@@ -1424,17 +1467,19 @@ load_config() {
         echo "Loading config from $CONFIG_FILE..."
         RADIO_USER=radio
         OTS_HOST=
-        OTS_BUNDLE_HASH=
+        INSTALL_OTS=
         # Load backed-up and legacy profiles as data, including literal passwords.
         while IFS= read -r line || [ -n "$line" ]; do
                 [[ "$line" =~ $entry ]] || continue
                 key=${BASH_REMATCH[1]}
                 case "$key" in
-                        EUD_CONNECTION|LAN_AP_SSID|LAN_AP_KEY|MAX_EUDS_PER_NODE|INSTALL_MEDIAMTX|INSTALL_MUMBLE|OTS_BUNDLE_HASH|VOICE_ENABLED|REGULATORY_DOMAIN|HALOW_REGULATORY_DOMAIN|MESH_SSID|MESH_SAE_KEY|LAN_CIDR_BLOCK|AUTO_CHANNEL|RADIO_USER|RADIO_PW|ADMIN_PW|AUTO_UPDATE)
+                        EUD_CONNECTION|LAN_AP_SSID|LAN_AP_KEY|MAX_EUDS_PER_NODE|INSTALL_MEDIAMTX|INSTALL_MUMBLE|INSTALL_OTS|OTS_BUNDLE_HASH|VOICE_ENABLED|REGULATORY_DOMAIN|HALOW_REGULATORY_DOMAIN|MESH_SSID|MESH_SAE_KEY|LAN_CIDR_BLOCK|AUTO_CHANNEL|RADIO_USER|RADIO_PW|ADMIN_PW|AUTO_UPDATE)
                                 printf -v "$key" '%s' "${BASH_REMATCH[2]}" ;;
                 esac
         done < "$CONFIG_FILE" || return 1
-        if [ -n "$OTS_BUNDLE_HASH" ]; then OTS_HOST=tak.mesh.local; fi
+        # Profiles saved before 0.589 have a bundle digest instead.
+        if [ "$INSTALL_OTS" = y ] || [ -n "$OTS_BUNDLE_HASH" ]; then OTS_HOST=tak.mesh.local; fi
+        OTS_BUNDLE_HASH=
         validate_ssh_username || exit 1
         HALOW_REGULATORY_DOMAIN=${HALOW_REGULATORY_DOMAIN:-$(halow_regulatory_domain_for_wifi_domain "$REGULATORY_DOMAIN")}
         # Config files saved before voice existed have neither key. Default them
@@ -1981,8 +2026,10 @@ EOF
         fi
 
         prepare_release
+        prepare_ots_bundle
         cp "$ROCK3A_TEMPLATE" "$TEMP_PROVISION_SCRIPT"
         sed -i "s|__RELEASE_VERSION__|${RELEASE_VERSION}|g; s|__INSTALL_URL__|${INSTALL_URL}|g; s|__INSTALL_SHA256__|${INSTALL_SHA256}|g" "$TEMP_PROVISION_SCRIPT"
+        sed -i "s|__OTS_URL__|${OTS_URL}|g; s|__OTS_SHA256__|${OTS_SHA256}|g" "$TEMP_PROVISION_SCRIPT"
         # Rock 3A has no offline bundle.
         sed -i "s|__OFFLINE_SHA256__||g" "$TEMP_PROVISION_SCRIPT"
 
@@ -2483,6 +2530,8 @@ flash_rpi() {
         sed -e "s|__RELEASE_VERSION__|${RELEASE_VERSION}|g" \
             -e "s|__INSTALL_URL__|${INSTALL_URL}|g" \
             -e "s|__INSTALL_SHA256__|${INSTALL_SHA256}|g" \
+            -e "s|__OTS_URL__|${OTS_URL}|g" \
+            -e "s|__OTS_SHA256__|${OTS_SHA256}|g" \
             -e "s|__OFFLINE_SHA256__|${OFFLINE_TOKEN}|g" \
             -e "s|__HARDWARE_MODEL__|${HARDWARE_MODEL}|g" \
             -e "s|__EUD_CONNECTION__|${EUD_CONNECTION}|g" \
@@ -2506,8 +2555,8 @@ flash_rpi() {
 
         # An offline card carries the OTS bundle, and the radio's certificates
         # name the digest of the bundle it carries.
+        prepare_ots_bundle || return 1
         if [ "$OFFLINE" = 1 ] && [ -n "$OTS_HOST" ]; then
-                check_ots_bundle || return 1
                 check_ots_card_size "$target" || return 1
         fi
 
@@ -2560,21 +2609,10 @@ flash_rpi() {
 ask_mesh_ots() {
         local answer
         OTS_HOST=
-        OTS_BUNDLE_HASH=
         read -rp 'Run OpenTAKServer on this mesh? (y/N): ' answer || return 1
         [[ "$answer" =~ ^[Yy]$ ]] || return 0
         OTS_HOST=tak.mesh.local
-        # An offline flash carries the bundle, so its digest comes from there.
-        if [ "$OFFLINE" = 1 ] && [ -n "$OTS_BUNDLE_DIR" ]; then
-                check_ots_bundle || return 1
-                echo 'OTS will be installed and dormant on every radio. Choose the host to run it later in its web admin page.'
-                return 0
-        fi
-        while true; do
-                read -rp 'SHA-256 of the OTS bundle SHA256SUMS file: ' OTS_BUNDLE_HASH || return 1
-                [[ "$OTS_BUNDLE_HASH" =~ ^[a-fA-F0-9]{64}$ ]] && break
-                echo 'Enter a 64-digit hexadecimal digest.'
-        done
+        echo 'Every radio gets OpenTAKServer, switched off. Start it on one radio later, in its web admin page.'
 }
 
 # Profiles stay on the flashing computer even when the release comes from USB.
@@ -2720,6 +2758,12 @@ if [ "$OFFLINE" = 1 ]; then
         echo "Offline setup: each card gets the install package and the offline bundle."
         prepare_release || exit 1
         prepare_offline_files || exit 1
+fi
+
+# --- 3c. OpenTAKServer: fail before any card is written ---
+if [ -n "$OTS_HOST" ]; then
+        prepare_release || exit 1
+        prepare_ots_bundle || exit 1
 fi
 
 # --- 4. Multi-SD flash ---

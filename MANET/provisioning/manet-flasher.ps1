@@ -1273,7 +1273,7 @@ function Build-ConfigPage {
     # --- services --------------------------------------------------------
     $Script:AdvancedPanel = New-Object System.Windows.Forms.Panel
     $Script:AdvancedPanel.Location = New-Object System.Drawing.Point((S 0), (S 488))
-    $Script:AdvancedPanel.Size = New-Object System.Drawing.Size((S 818), (S 302))
+    $Script:AdvancedPanel.Size = New-Object System.Drawing.Size((S 818), (S 270))
     $Script:AdvancedPanel.Visible = $false
     $p.Controls.Add($Script:AdvancedPanel)
     $g3 = New-GroupBox 'Services on the radio' 424 0 386 126
@@ -1328,28 +1328,11 @@ function Build-ConfigPage {
     $g5.Controls.Add((New-Text 'Private network range, /16 to /26; for example 10.30.2.0/24.' 12 104 372 40 $Script:UI.FontSmall $Script:UI.Muted))
     $Script:AdvancedPanel.Controls.Add($g5)
 
-    $ots = New-GroupBox 'OpenTAKServer mesh settings' 16 156 794 138
+    $ots = New-GroupBox 'OpenTAKServer mesh settings' 16 156 794 106
     $Script:ChkOts = New-Check 'Run OpenTAKServer on this mesh?' 12 22 760 $false
     $ots.Controls.Add($Script:ChkOts)
-    $ots.Controls.Add((New-Text 'Installs on every radio flashed with this profile. Choose the host later in the web admin page.' 12 48 760 18 $Script:UI.FontSmall $Script:UI.Muted))
+    $ots.Controls.Add((New-Text 'Every radio gets it, switched off. Start it on one radio later, in its web admin page.' 12 48 760 18 $Script:UI.FontSmall $Script:UI.Muted))
     $ots.Controls.Add((New-Text 'TAK clients connect to tak.mesh.local.' 12 76 740 20))
-    $ots.Controls.Add((New-Text 'SHA-256 of OTS SHA256SUMS' 12 108 224 20))
-    $Script:TxtOtsDigest = New-Input 242 104 498
-    $ots.Controls.Add($Script:TxtOtsDigest)
-    $Script:ChkOts.Add_CheckedChanged({
-        $Script:TxtOtsDigest.Enabled = $Script:ChkOts.Checked
-        # A run started offline can take the digest from the bundle it will
-        # carry. The whole bundle is checked before any card is written.
-        if ($env:MANET_OFFLINE -ne '1') { return }
-        $bundle = Get-OtsBundleDir
-        if ($Script:ChkOts.Checked -and -not $Script:TxtOtsDigest.Text.Trim() -and $bundle) {
-            $sums = Join-Path $bundle 'SHA256SUMS'
-            if (Test-Path -LiteralPath $sums) {
-                $Script:TxtOtsDigest.Text = (Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-        }
-    })
-    $Script:TxtOtsDigest.Enabled = $false
     $Script:AdvancedPanel.Controls.Add($ots)
 
     # --- SSH account -----------------------------------------------------
@@ -1392,7 +1375,7 @@ function Build-ConfigPage {
         CmbEud='EUD connection type'; TxtApSsid='EUD Wi-Fi name'; TxtApKey='EUD Wi-Fi password'; NumEuds='EUDs per radio'
         TxtRadioUser='SSH username'; TxtRadioPw='SSH password'; TxtAdminPw='Web interface admin password'
         TxtCidr='Network CIDR'; ChkMtx='MediaMTX video server'; ChkMumble='Mumble voice server'; ChkVoice='Mesh push-to-talk'; ChkUpdate='Automatic MANET updates'
-        ChkOts='Run OpenTAKServer on this mesh?'; TxtOtsDigest='SHA-256 of OTS SHA256SUMS'
+        ChkOts='Run OpenTAKServer on this mesh?'
     }
     $Script:ConfigErrors = New-Object System.Windows.Forms.ErrorProvider
     $Script:ConfigErrors.ContainerControl = $Script:Form
@@ -1616,7 +1599,6 @@ function Show-ConfigProblems {
             'mesh needs' { 'TxtMeshSsid'; break }
             'mesh password' { 'TxtMeshKey'; break }
             'country' { 'CmbDomain'; break }
-            'OTS requires' { 'TxtOtsDigest'; break }
             'range|prefix|address' { 'TxtCidr'; break }
             default { 'TxtRadioUser' }
         }
@@ -1776,14 +1758,7 @@ function Copy-PageToEngine {
 
     $Script:INSTALL_MEDIAMTX = if ($Script:ChkMtx.Checked)    { 'y' } else { 'n' }
     $Script:INSTALL_MUMBLE   = if ($Script:ChkMumble.Checked) { 'y' } else { 'n' }
-    $Script:OTS_HOST = ''
-    $Script:OTS_BUNDLE_HASH = ''
-    if ($Script:ChkOts.Checked) {
-        $Script:OTS_HOST = 'tak.mesh.local'
-        $Script:OTS_BUNDLE_HASH = $Script:TxtOtsDigest.Text.Trim()
-        try { Test-MeshOtsOptions $Script:OTS_HOST $Script:OTS_BUNDLE_HASH }
-        catch { [void]$problems.Add($_.Exception.Message) }
-    }
+    $Script:OTS_HOST = if ($Script:ChkOts.Checked) { 'tak.mesh.local' } else { '' }
     $Script:VOICE_ENABLED    = if ($Script:ChkVoice.Checked)  { 'y' } else { 'n' }
     $Script:AUTO_UPDATE      = if ($Script:ChkUpdate.Checked) { 'y' } else { 'n' }
     $Script:AUTO_CHANNEL     = if ($Script:ChkAcs.Checked -and $Script:EUD_CONNECTION -ne 'wireless') { 'y' } else { 'n' }
@@ -1850,8 +1825,7 @@ function Copy-EngineToPage {
     }
     $Script:ChkMtx.Checked    = ($Script:INSTALL_MEDIAMTX -eq 'y')
     $Script:ChkMumble.Checked = ($Script:INSTALL_MUMBLE   -eq 'y')
-    $Script:ChkOts.Checked = [bool]($Script:OTS_HOST -or $Script:OTS_BUNDLE_HASH)
-    $Script:TxtOtsDigest.Text = $Script:OTS_BUNDLE_HASH
+    $Script:ChkOts.Checked = [bool]$Script:OTS_HOST
     $Script:ChkVoice.Checked  = ($Script:VOICE_ENABLED    -eq 'y')
     $Script:ChkUpdate.Checked = ($Script:AUTO_UPDATE      -ne 'n')
     $Script:TxtMeshSsid.Text  = $Script:MESH_SSID
@@ -2887,8 +2861,7 @@ function Invoke-Next {
                 if (-not (Save-ConfigFromPage)) { return }
             } elseif (Test-ConfigUnsaved) {
                 $saved = ConvertFrom-Json -InputObject $Script:SavedConfigSnapshot
-                if ($saved.ChkOts -ne $Script:ChkOts.Checked -or
-                    ($Script:ChkOts.Checked -and ([string]$saved.TxtOtsDigest).Trim() -cne $Script:OTS_BUNDLE_HASH)) {
+                if ($saved.ChkOts -ne $Script:ChkOts.Checked) {
                     $saveOts = [System.Windows.Forms.MessageBox]::Show($Script:Form,
                         'Save the OpenTAKServer changes to this mesh profile before continuing?',
                         'OpenTAKServer mesh settings', 'YesNo', 'Question')

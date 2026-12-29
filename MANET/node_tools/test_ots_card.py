@@ -165,7 +165,7 @@ class OtsInstallStepTests(CardTestCase):
 
     def setUp(self):
         super().setUp()
-        start = '# The optional OTS payload comes from a MANET_OTS partition'
+        start = '# The optional OTS bundle comes from a MANET_OTS partition'
         step = between(TEMPLATE, start, '\nfi\n')
         self.pki = self.work / 'pki'
         self.pki.mkdir()
@@ -190,11 +190,17 @@ class OtsInstallStepTests(CardTestCase):
         return self.logged(), result.stdout
 
     def test_the_partition_goes_only_after_a_successful_install(self):
-        self.assertEqual(self.run_step('/dev/mmcblk0p3', installs=True)[0], ['install --usb', 'remove'])
+        self.assertEqual(self.run_step('/dev/mmcblk0p3', installs=True)[0], ['install ', 'remove'])
         self.events.write_text('')
         events, output = self.run_step('/dev/mmcblk0p3', installs=False)
-        self.assertEqual(events, ['install --usb'])
+        self.assertEqual(events, ['install '])
         self.assertIn('installation pending', output)
+
+    def test_the_installer_is_told_where_the_release_bundle_is(self):
+        self.run_step('', installs=True)
+        self.assertEqual((self.state / 'bundle-source').read_text(), '__OTS_URL__ __OTS_SHA256__\n')
+        rock = (PROVISIONING / 'rock3a-provision.sh.template').read_text()
+        self.assertIn("echo '__OTS_URL__ __OTS_SHA256__' > /var/lib/manet-ots/bundle-source", rock)
 
     def test_a_rerun_after_the_partition_went_keeps_the_install(self):
         events, output = self.run_step('', installs=False, installed=True)
@@ -210,7 +216,7 @@ class OtsInstallStepTests(CardTestCase):
                 text = (PROVISIONING / name).read_text()
                 enable = 'systemctl enable radio-setup-run-once.service'
                 self.assertEqual(text.count(enable), 1)
-                install = text.index('/usr/local/share/manet/ots/install.sh --usb;')
+                install = text.index('/usr/local/share/manet/ots/install.sh;')
                 scheduled = text.index(enable)
                 disable = text.index('systemctl disable mesh-provision')
                 self.assertLess(install, scheduled)
@@ -246,7 +252,7 @@ class OtsInstallStepTests(CardTestCase):
 
     def test_a_rerun_with_the_partition_still_there_installs_again(self):
         self.assertEqual(self.run_step('/dev/mmcblk0p3', installs=True, installed=True)[0],
-                         ['install --usb', 'remove'])
+                         ['install ', 'remove'])
 
 
 class OtsMediaLookupTests(CardTestCase):
@@ -303,6 +309,64 @@ class OtsTrustBundleTests(CardTestCase):
         self.assertEqual(bundle.read_text(), 'root.pem\n')
         self.assertEqual(stat.S_IMODE(bundle.stat().st_mode), 0o600)
         self.assertEqual(list(bundle.parent.glob('.ca.*')), [])
+
+
+class OtsDownloadTests(CardTestCase):
+    """install.sh without media: the release bundle the flasher named."""
+
+    URL = 'https://github.com/very-srs/MANET/releases/download/v9.9/manet-ots-arm64.tar'
+
+    def setUp(self):
+        super().setUp()
+        source = (PROVISIONING.parent / 'share/manet/ots/install.sh').read_text()
+        self.source = ('set -euo pipefail\nsource_file=recorded\nsleep() { :; }\n' +
+                       between(source, '# BEGIN bundle download', '# END bundle download'))
+        self.bundle = self.work / 'bundle'
+        self.make_bundle(self.bundle)
+        self.archive = self.work / 'release.tar'
+        subprocess.run(['tar', '-cf', str(self.archive), '-C', str(self.bundle), '.'], check=True)
+        self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.target = self.work / 'download'
+        self.target.mkdir()
+
+    def download(self, url, digest, cuts=0):
+        """curl loses the connection halfway the first few times."""
+        self.tool('curl', f'''
+args = sys.argv
+out = args[args.index('--output') + 1]
+data = open({str(self.archive)!r}, 'rb').read()
+have = os.path.getsize(out) if os.path.exists(out) else 0
+calls = sum(line.startswith('curl') for line in open(os.environ['TEST_EVENTS']))
+stop = calls <= {cuts}
+with open(out, 'ab') as stream:
+    stream.write(data[have:have + 700] if stop else data[have:])
+sys.exit(18 if stop else 0)
+''')
+        return self.run_shell(self.source + f"\ndownload_bundle '{url}' '{digest}' {self.target}")
+
+    def test_an_interrupted_download_goes_on_and_is_unpacked(self):
+        result = self.download(self.URL, self.digest, cuts=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.logged()), 4)
+        self.assertIn('--continue-at -', self.logged()[0])
+        self.assertEqual((self.target / 'bundle/SHA256SUMS').read_bytes(), (self.bundle / 'SHA256SUMS').read_bytes())
+        self.assertFalse((self.target / 'bundle.tar').exists())
+
+    def test_a_download_that_keeps_failing_or_differs_is_refused(self):
+        result = self.download(self.URL, self.digest, cuts=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Could not download OpenTAKServer', result.stderr)
+        result = self.download(self.URL, '0' * 64)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('does not match the release checksum', result.stderr)
+        self.assertFalse((self.target / 'bundle').exists())
+
+    def test_only_a_release_file_is_downloaded(self):
+        for url, digest in (('https://example.com/manet-ots-arm64.tar', self.digest), (self.URL, 'short')):
+            result = self.download(url, digest)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('is not valid', result.stderr)
+        self.assertEqual(self.logged(), [])
 
 
 class FlasherTests(CardTestCase):
@@ -372,19 +436,52 @@ class FlasherTests(CardTestCase):
                 expected = '<version>:arm64' if record == 'architecture' else record
                 self.assertIn(expected, result.stderr)
 
-    def test_an_offline_profile_takes_the_digest_from_the_bundle(self):
+    def test_answering_yes_is_all_a_profile_needs(self):
         ask = between(FLASHER, 'ask_mesh_ots() {', '\n}\n')
-        script = (self.source + '\n' + ask + f'\nOFFLINE=1\nOTS_BUNDLE_DIR={self.bundle}\n'
-                  'ask_mesh_ots <<< y && echo "HOST=$OTS_HOST HASH=$OTS_BUNDLE_HASH"')
-        result = self.run_shell(script)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f'HOST=tak.mesh.local HASH={self.digest}', result.stdout)
-        self.assertNotIn('SHA-256 of the OTS bundle', result.stdout + result.stderr)
+        script = self.source + '\n' + ask + '\nask_mesh_ots <<< ANSWER && echo "HOST=$OTS_HOST"'
+        for answer, host in (('y', 'tak.mesh.local'), ('n', '')):
+            result = self.run_shell(script.replace('ANSWER', answer))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'HOST={host}\n', result.stdout)
+
+    def test_the_digest_comes_from_the_release_or_the_bundle_on_the_card(self):
+        prepare = ('\nOTS_HOST=tak.mesh.local\nprepare_ots_bundle && echo "HASH=$OTS_BUNDLE_HASH"')
+        release = f'\nOTS_URL=https://x/manet-ots-arm64.tar\nOTS_SHA256=1\nOTS_SUMS_SHA256={"b" * 64}'
+        custom = f'\nOTS_BUNDLE_DIR={self.bundle}'
+        for settings, expected in (('\nOFFLINE=0' + release, 'b' * 64),
+                                   ('\nOFFLINE=0' + release + custom, 'b' * 64),
+                                   ('\nOFFLINE=1' + release + custom, self.digest)):
+            with self.subTest(settings=settings):
+                result = self.run_shell(self.source + settings + prepare)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'HASH={expected}', result.stdout)
+        result = self.run_shell(self.source + '\nOFFLINE=0\nRELEASE_VERSION=0.588' + prepare)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Release 0.588 does not include OpenTAKServer', result.stderr)
+
+    def test_an_offline_flash_downloads_the_release_bundle_once(self):
+        subprocess.run(['tar', '-cf', str(self.work / 'release.tar'), '-C', str(self.bundle), '.'], check=True)
+        fetch = ('\nfetch_release_file() { echo fetched >> "$TEST_EVENTS"; mkdir -p packages; '
+                 f'cp {self.work}/release.tar packages/manet-ots-arm64.tar; '
+                 'RELEASE_FILE="$PWD/packages/manet-ots-arm64.tar"; }\nOFFLINE_FILE_DIR=packages')
+        script = (f'cd {self.work}\n' + self.source + fetch + f'\nOFFLINE=1\nOTS_URL=x\nOTS_SUMS_SHA256={self.digest}'
+                  '\nOTS_HOST=tak.mesh.local\nprepare_ots_bundle && echo "HASH=$OTS_BUNDLE_HASH DIR=$OTS_BUNDLE_DIR"')
+        folder = self.work / 'packages/ots-bundle'
+        for damaged, fetched in ((False, 1), (False, 1), (True, 2)):
+            if damaged:
+                (folder / 'images.tar.gz').write_bytes(b'damaged')
+            result = self.run_shell(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'HASH={self.digest} DIR={folder}', result.stdout)
+            self.assertEqual(self.logged().count('fetched'), fetched)
+            self.assertEqual(sorted(p.name for p in (self.work / 'packages').iterdir()), ['ots-bundle'])
+        result = self.run_shell(script.replace('\nOFFLINE=1', '\nKIT_DIR=/kit\nOFFLINE=1'))
+        self.assertIn('Make the kit again', result.stderr)
 
     def test_order_in_a_flash(self):
         flash = between(FLASHER, 'flash_rpi() {', '\nask_mesh_ots() {')
         # The certificates name the digest of the bundle the card carries.
-        self.assertLess(flash.index('check_ots_bundle || return 1'), flash.index('mesh-pki.py" issue'))
+        self.assertLess(flash.index('prepare_ots_bundle || return 1'), flash.index('mesh-pki.py" issue'))
         self.assertLess(flash.index('check_ots_card_size "$target"'), flash.index('prepare_flash_target "$target"'))
         self.assertLess(flash.index('copy_files_to_card "$target"'), flash.index('add_ots_partition "$target"'))
         # Raspberry Pi OS keeps its own first-boot steps, including the new disk ID.
@@ -395,7 +492,7 @@ class FlasherTests(CardTestCase):
 class WindowsFlasherTests(CardTestCase):
     """The Windows flasher's side, with the Storage cmdlets stood in for."""
 
-    FUNCTIONS = ('Get-OtsBundleDir', 'Get-OtsBundleFiles', 'Assert-OtsBundle', 'Get-OtsPartitionSize',
+    FUNCTIONS = ('Get-OtsBundleDir', 'Get-ReleaseOtsBundle', 'Select-OtsBundle', 'Get-OtsBundleFiles', 'Assert-OtsBundle', 'Get-OtsPartitionSize',
                  'Assert-OtsCardSize', 'Add-OtsPartition', 'Invoke-RpiImagerFlash')
     PRELUDE = r"""
 $ErrorActionPreference = 'Stop'
@@ -407,6 +504,8 @@ foreach ($name in @(NAMES)) {
     Invoke-Expression $function.Extent.Text
 }
 $Script:OtsBundleChecked = ''
+$Script:OtsBundleFetched = ''
+$OTS_BUNDLE = 'manet-ots-arm64.tar'
 $OTS_ROOT_MIN_BYTES = 8GB
 $PI_OS_ROOT_START_BYTES = 520MB
 function Write-Host { }
@@ -542,16 +641,39 @@ $result = Invoke-RpiImagerFlash -DiskNumber 4 -ScriptPath 'firstrun.sh'
                 self.assertIn('True' if accepted else 'False The card is too small for OpenTAKServer', out)
                 self.assertEqual(self.logged(), ['imaged'] if accepted else [])
 
-    def test_gui_uses_the_bundle_digest_only_when_started_offline(self):
-        gui = (PROVISIONING / 'manet-flasher.ps1').read_text()
-        handler = gui.split('$Script:ChkOts.Add_CheckedChanged({', 1)[1].split('\n    })', 1)[0]
+    def test_the_digest_comes_from_the_release_or_the_bundle_on_the_card(self):
+        subprocess.run(['tar', '-cf', str(self.work / 'release.tar'), '-C', str(self.bundle), '.'], check=True)
         script = r'''
-$Script:ChkOts = [pscustomobject]@{ Checked = $true }
-$Script:TxtOtsDigest = [pscustomobject]@{ Text = ''; Enabled = $false }
-''' + '\n& {' + handler + '\n}\n$Script:TxtOtsDigest.Text'
-        for offline, expected in (('0', ''), ('1', self.digest)):
-            with self.subTest(offline=offline):
-                self.assertEqual(self.run_pwsh(script, MANET_OFFLINE=offline, MANET_OTS_BUNDLE=str(self.bundle)), expected)
+$OFFLINE_FILE_DIR = Join-Path $env:TEST_CARD_DIR 'packages'
+function Get-ReleaseInstallAsset {
+    [pscustomobject]@{ Version = '9.9'; OtsUrl = $env:TEST_OTS_URL; OtsSha256 = 'x'; OtsSumsSha256 = $env:TEST_SUMS }
+}
+function Get-ReleaseFile { param($Name, $Url, $Sha256)
+    Log "fetched $Name"
+    $null = New-Item -ItemType Directory -Force -Path $OFFLINE_FILE_DIR
+    Copy-Item -LiteralPath $env:TEST_ARCHIVE -Destination (Join-Path $OFFLINE_FILE_DIR $Name)
+    Join-Path $OFFLINE_FILE_DIR $Name
+}
+$Script:OFFLINE = $env:TEST_OFFLINE -eq '1'
+$Script:OTS_HOST = 'tak.mesh.local'
+try { Select-OtsBundle; "$Script:OTS_BUNDLE_HASH $(Get-OtsBundleDir)" } catch { $_.Exception.Message }
+'''
+        release = dict(TEST_OTS_URL='https://x', TEST_SUMS=self.digest, TEST_ARCHIVE=str(self.work / 'release.tar'))
+        folder = self.work / 'card/packages/ots-bundle'
+        out = self.run_pwsh(script, TEST_OFFLINE='0', MANET_KIT_DIR='', **release)
+        self.assertEqual((out, self.logged()), (self.digest, []))
+        out = self.run_pwsh(script, TEST_OFFLINE='0', MANET_KIT_DIR='')
+        self.assertIn('Release 9.9 does not include OpenTAKServer', out)
+        for _ in range(2):
+            out = self.run_pwsh(script, TEST_OFFLINE='1', MANET_KIT_DIR='', **release)
+            self.assertEqual(out, f'{self.digest} {folder}')
+            self.assertEqual(self.logged(), ['fetched manet-ots-arm64.tar'])
+        self.assertEqual([p.name for p in folder.parent.iterdir()], ['ots-bundle'])
+        # A kit carries its own, and never downloads.
+        out = self.run_pwsh(script, TEST_OFFLINE='1', **release)
+        self.assertEqual(out, f'{self.digest} {self.bundle}')
+        out = self.run_pwsh(script, TEST_OFFLINE='1', MANET_KIT_DIR='/none', **release)
+        self.assertIn('Make the kit again', out)
 
     def test_launcher_passes_the_bundle_path_as_an_encoded_uac_argument(self):
         launcher = (PROVISIONING / 'Flash a Radio.cmd').read_text()
@@ -579,7 +701,7 @@ $admin = $false
             self.assertIn('Copy-OfflineToCard -DiskNumber $Script:TARGET_DEVICE', text)
             self.assertNotIn('Copy-FilesToCard -DiskNumber $Script:TARGET_DEVICE', text)
         offline = between(engine, 'function Get-OfflineFiles {', '\n}\n')
-        self.assertIn('if ($Script:OTS_HOST) { Assert-OtsBundle }', offline)
+        self.assertIn('Select-OtsBundle', offline)
         start = between(gui, 'function Start-RpiFlash {', '\n}\n')
         self.assertLess(start.index('Assert-OtsCardSize'), start.index('Start-Process -FilePath'))
 

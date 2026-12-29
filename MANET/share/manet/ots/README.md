@@ -28,7 +28,12 @@ fuzz.
 Patches 4 to 6 are pending upstream. Drop each one when an OTS release
 includes it.
 
-## Build and carry the payload
+## Where radios get it
+
+Every MANET release carries this deployment as `manet-ots-arm64.tar`. Radios
+flashed for a mesh with OpenTAKServer download it at first boot, and an offline
+flash puts it on the card. The rest of this section is for building the bundle
+yourself.
 
 On a connected Linux Docker host with ARM64 support, run from the checkout:
 
@@ -45,17 +50,10 @@ The image versions and digests are in the builder and the Dockerfile. The
 installer checks the digest printed for `SHA256SUMS` before accepting its
 content checksums.
 
-Copy the output directory's contents to the root of a FAT32 or ext4 USB
-drive labelled `MANET_OTS`. These files are additional to the regular offline
-flash kit.
-Use an OTS-capable MANET install archive with the updated flashers.
-
-An offline flash can carry the bundle on each card instead. Put the output
-directory in the offline kit as `ots-bundle`, or on Linux set
-`MANET_OTS_BUNDLE` to it before starting the flasher. The flasher adds a FAT32
-partition labelled `MANET_OTS` at the end of each card and uses the bundle's
-digest in place of the one in the mesh profile. A mesh profile created during
-such a flash takes the digest from the bundle without asking for it.
+To flash radios with your own bundle, set `MANET_OTS_BUNDLE` to the output
+directory and start the flasher with `--offline`. The flasher adds a FAT32
+partition labelled `MANET_OTS` at the end of each card. A radio accepts only
+the bundle it was flashed for.
 First boot grows the root filesystem up to that partition, installs OTS from
 it, deletes it, and grows the root filesystem to the end of the card. Cards
 need 16 GB or more. See
@@ -64,16 +62,18 @@ need 16 GB or more. See
 ## Provision and start
 
 Answer **Run OpenTAKServer on this mesh?** when creating the mesh profile.
-Enter the 64-digit digest printed by the builder. Every radio
+Every radio
 flashed with that profile installs OTS. The flasher issues each radio its own
 server-authentication certificate and private key for `tak.mesh.local`.
 Radios from an earlier test provisioned with a different TAK hostname need
 new server credentials for `tak.mesh.local`.
 
-Connect the `MANET_OTS` drive before each radio's first boot. Connect only
+A radio flashed online downloads the bundle at first boot. To save the
+download, copy the unpacked release file to the root of a FAT32 or ext4 USB
+drive labelled `MANET_OTS` and connect it before first boot. Connect only
 one: with two or more, the install stops. A card flashed offline with the
 bundle on it uses its own copy, even with a drive connected. The installer
-mounts it read-only, verifies it, installs Docker from its local Debian
+verifies the bundle, installs Docker from its local Debian
 repository, and loads the images. Keep at least 3 GiB free on each radio for
 the initial deployment. First boot leaves the OTS service stopped.
 
@@ -98,10 +98,11 @@ started this way has its own database. Copies follow the host's database.
 Stop OpenTAKServer before changing the mesh IPv4 range, then start it again
 after the radios have taken their new addresses.
 
-If installation is pending, insert the drive and retry on that radio:
+If the download failed at first boot, connect the radio to the internet and
+retry on that radio:
 
 ```sh
-sudo /usr/local/share/manet/ots/install.sh --usb
+sudo /usr/local/share/manet/ots/install.sh
 ```
 
 To inspect the service and its logs:

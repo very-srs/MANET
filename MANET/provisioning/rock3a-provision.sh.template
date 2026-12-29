@@ -842,12 +842,18 @@ set -x
 # re-runs this selector before every start, so later acs changes follow.
 /usr/local/bin/node-manager-select.sh
 
-# The optional OTS payload uses its own verified USB source, even online.
+# The optional OTS bundle is downloaded, or comes from a MANET_OTS USB drive.
 if [ -s /etc/manet/tak-pki/ots-host ]; then
+    if [ -n '__OTS_URL__' ]; then
+        install -d -m 0700 /var/lib/manet-ots
+        echo '__OTS_URL__ __OTS_SHA256__' > /var/lib/manet-ots/bundle-source
+    fi
     if [ ! -x /usr/local/share/manet/ots/install.sh ]; then
         echo 'OpenTAKServer installation pending. This MANET install archive lacks the OTS installer.'
-    elif ! /usr/local/share/manet/ots/install.sh --usb; then
-        echo 'OpenTAKServer installation pending. Check the MANET_OTS drive and rerun /usr/local/share/manet/ots/install.sh --usb.'
+    elif [ -z "$(blkid -L MANET_OTS)" ] && [ -f /var/lib/manet-ots/compose.env ]; then
+        echo 'OpenTAKServer is already installed.'
+    elif ! /usr/local/share/manet/ots/install.sh; then
+        echo 'OpenTAKServer installation pending. Connect the radio to the internet and run: sudo /usr/local/share/manet/ots/install.sh'
     fi
 fi
 

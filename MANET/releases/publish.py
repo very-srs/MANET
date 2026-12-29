@@ -18,7 +18,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "MANET/node_tools"))
-from manet_release import (API, DOWNLOADS, OFFLINE_BUNDLES, PACKAGES, TAG_PATTERN, download,
+from manet_release import (API, DOWNLOADS, OFFLINE_BUNDLES, OTS_BUNDLE, PACKAGES, TAG_PATTERN, download,
                            validate_manifest)
 
 PROVISIONING = (
@@ -92,6 +92,41 @@ def check_offline_bundle(path, expected):
     return {key: image[key] for key in ("url", "sha256", "size")}
 
 
+def check_ots_bundle(path):
+    """Check the OpenTAKServer bundle: every file against the SHA256SUMS inside
+    it, nothing beside them, and the version the committed installer accepts.
+    Returns the bundle record for the manifest."""
+    expected_sum = f"{digest(path)}  {path.name}\n"
+    if path.with_name(path.name + ".sha256").read_text() != expected_sum:
+        raise ValueError(f"Checksum sidecar does not match {path.name}")
+    installer = git("show", "HEAD:MANET/share/manet/ots/install.sh").decode()
+    version = re.search(r'^test "\$\(cat "\$bundle/VERSION"\)" = "([^":]+):', installer, re.M)
+    with tarfile.open(path, "r:") as archive:
+        found = {}
+        for member in archive:
+            if member.isdir():
+                continue
+            if not member.isfile() or member.name in found:
+                raise ValueError(f"Unexpected entry in {path.name}: {member.name}")
+            value = hashlib.sha256()
+            stream = archive.extractfile(member)
+            kept = b""
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                value.update(chunk)
+                if member.name in ("SHA256SUMS", "VERSION"):
+                    kept += chunk
+            found[member.name] = value.hexdigest(), kept
+    if "SHA256SUMS" not in found or "VERSION" not in found:
+        raise ValueError(f"{path.name} has no SHA256SUMS or VERSION")
+    sums, listing = found.pop("SHA256SUMS")
+    listed = dict(reversed(line.split("  ", 1)) for line in listing.decode().splitlines())
+    if listed != {name: value for name, (value, _) in found.items()}:
+        raise ValueError(f"The files in {path.name} do not match its SHA256SUMS")
+    if not version or found["VERSION"][1].decode() != f"{version[1]}:arm64\n":
+        raise ValueError(f"{path.name} is not the version the installer accepts")
+    return {"sums_sha256": sums}
+
+
 def check_flasher_tools(text):
     """Check the programs an offline kit carries: Raspberry Pi Imager for each
     platform a flasher unpacks or installs it on, and rpiboot for Windows,
@@ -131,6 +166,8 @@ def build_assets(packages, output):
         paths.append(packages / name)
     if any(image != images[0] for image in images):
         raise ValueError("Offline bundles were built for different images")
+    ots = check_ots_bundle(packages / OTS_BUNDLE)
+    paths.append(packages / OTS_BUNDLE)
     check_flasher_tools(git("show", "HEAD:MANET/provisioning/flasher-tools.json"))
     bundle = output / "manet-flasher.zip"
     with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -157,7 +194,8 @@ def build_assets(packages, output):
         checksum = output / (path.name + ".sha256")
         checksum.write_text(f"{assets[path.name]['sha256']}  {path.name}\n")
         uploads[checksum.name] = checksum
-    record = {"schema": 1, "version": version, "tag": tag, "commit": commit, "assets": assets}
+    record = {"schema": 1, "version": version, "tag": tag, "commit": commit, "assets": assets,
+              "ots_bundle": ots}
     if images:
         record["os_image"] = images[0]
     manifest = validate_manifest(record)
@@ -305,9 +343,9 @@ def promote(client, tag, fetch=download):
         remote = {a["name"]: a for a in release["assets"]}
         verify_upload(remote["manet-release.json"], manifest_file)
         manifest = validate_manifest(json.loads(manifest_file.read_text()), tag)
-        # Releases from before offline bundles existed have none to check.
-        offline = {name for name in OFFLINE_BUNDLES if name in manifest["assets"]}
-        for name in set(PACKAGES) | offline | {"manet-flasher.zip", "flash-a-radio.sh", "Flash-a-Radio.cmd"}:
+        # Older releases have no offline or OpenTAKServer bundle to check.
+        optional = {name for name in (*OFFLINE_BUNDLES, OTS_BUNDLE) if name in manifest["assets"]}
+        for name in set(PACKAGES) | optional | {"manet-flasher.zip", "flash-a-radio.sh", "Flash-a-Radio.cmd"}:
             asset = manifest["assets"].get(name)
             if (not asset or name not in remote or remote[name].get("size") != asset["size"]
                     or remote[name].get("digest") != "sha256:" + asset["sha256"]):

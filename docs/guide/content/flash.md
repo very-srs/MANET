@@ -15,7 +15,7 @@ You can change the phone Wi-Fi name later in [Node config](settings.md).
 
 A CM4 with built-in eMMC uses USB boot access instead of a removable card. Follow the flasher's hardware instructions.
 
-No internet where the radio is going? Choose **Offline setup**. If the mesh uses TAK, bring the separate OTS USB drive for each radio's first boot.
+No internet where the radio is going? Choose **Offline setup**.
 
 ## User
 
@@ -72,16 +72,16 @@ The normal flasher selects the stable GitHub release marked **Latest**. Use `--d
 
 ### Prepare the mesh for OpenTAKServer
 
-Enable OpenTAKServer in the mesh profile to install it on every radio flashed
-from that profile. Enter the payload digest once. The TAK service uses
-`tak.mesh.local`. Use
-the `MANET_OTS` USB drive at every radio's first boot. Choose one host later
-in the radio's web admin page under **Node Config**.
-[Payload preparation and recovery](../../../MANET/share/manet/ots/README.md)
+Answer yes to **Run OpenTAKServer on this mesh?** and every radio flashed from
+that mesh profile gets it. The radio downloads it at first boot, about 500 MB,
+so the first start takes longer. It stays switched off until you start it on
+one radio, in that radio's web admin page under **Node Config**. Phones reach
+it at `tak.mesh.local`, whichever radio runs it.
+[More about running the server](../../../MANET/share/manet/ots/README.md)
 
 ### Set up radios without internet
 
-A radio normally needs Ethernet with internet the first time it starts, because it downloads its software during [first boot](first-boot.md). **Offline setup** puts the base radio software on the card. With OTS enabled in the mesh profile, each radio also reads the verified OTS USB payload. Offline setup works for the Compute Module 4 and the Raspberry Pi 4B.
+A radio normally needs Ethernet with internet the first time it starts, because it downloads its software during [first boot](first-boot.md). **Offline setup** puts that software on the card instead, and OpenTAKServer too if the mesh uses it. A card with OpenTAKServer on it needs 16 GB or more. Offline setup works for the Compute Module 4 and the Raspberry Pi 4B.
 
 If the computer you flash from has internet, tick **Offline setup** on the Windows confirmation page, or start the Linux flasher with `./flash-a-radio.sh --offline`. Offline setup needs Raspberry Pi Imager 1.9 or later. If yours is older, the Windows prerequisites page shows **Update it**, and the Linux flasher offers to download a newer copy for itself.
 
@@ -91,7 +91,7 @@ If the computer you flash from has no internet, prepare a USB stick on another c
 ./flash-a-radio.sh --make-kit /media/usb/manet-kit
 ```
 
-On Windows, run `"Flash-a-Radio.cmd" --make-kit E:\manet-kit` from Command Prompt. This puts about 860 MB on the stick: both flashers, the Raspberry Pi OS image, the MANET software for one release, and copies of Raspberry Pi Imager and rpiboot. Take the stick to the offline computer and run the flasher from the kit folder. Double-click `Flash-a-Radio.cmd` on Windows, or run `bash flash-a-radio.sh` on Linux. Every card it writes is set up for offline use, and nothing is downloaded. If that computer has no Raspberry Pi Imager 1.9 or later, the flasher uses or offers the one on the stick. A CM4 also needs `rpiboot`. Windows can install it from the stick. On Linux, install it before the computer goes offline.
+On Windows, run `"Flash-a-Radio.cmd" --make-kit E:\manet-kit` from Command Prompt. This puts about 1.4 GB on the stick: both flashers, the Raspberry Pi OS image, the MANET software for one release, OpenTAKServer, and copies of Raspberry Pi Imager and rpiboot. Take the stick to the offline computer and run the flasher from the kit folder. Double-click `Flash-a-Radio.cmd` on Windows, or run `bash flash-a-radio.sh` on Linux. Every card it writes is set up for offline use, and nothing is downloaded. If that computer has no Raspberry Pi Imager 1.9 or later, the flasher uses or offers the one on the stick. A CM4 also needs `rpiboot`. Windows can install it from the stick. On Linux, install it before the computer goes offline.
 
 When a card is done, the flasher says that it carries everything the radio needs. If it says the card is not ready for offline setup, flash that card again.
 
@@ -195,10 +195,12 @@ Check Linux and Windows rendering, saved configuration compatibility, unexpanded
 
 ### Optional OpenTAKServer payload
 
-The OTS choice and bundle digest are saved in the mesh profile. PKI rendering
-stages a distinct server-authentication leaf and key on each radio. The
-installer reads the separate USB payload through a local
-APT repository and uses `docker load`. The authenticated admin UI controls
+The mesh profile saves only the choice. The bundle and its digest come from the
+selected release, and an offline flash writes the bundle to its own partition
+on the card. PKI rendering stages a distinct server-authentication leaf and
+key on each radio, along with the digest. The installer takes the bundle from
+that partition or downloads it, checks it against the digest, and installs it
+through a local APT repository and `docker load`. The authenticated admin UI controls
 the local Compose service after first boot. The first-boot template records
 an install failure in its log and continues normal mesh provisioning.
 [Deployment files](../../../MANET/share/manet/ots/README.md)

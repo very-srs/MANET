@@ -22,6 +22,7 @@ BASE = f"https://github.com/{REPO}/releases"
 KIT_MARKER = "MANET-OFFLINE-KIT.txt"
 # Offline setup covers the CM4, the board with an offline bundle.
 KIT_BOARD = "cm4"
+OTS_BUNDLE = "manet-ots-arm64.tar"
 # Programs a kit carries for the flashing computer, pinned in the flasher ZIP.
 TOOL_URL = re.compile(r"https://github\.com/raspberrypi/(?:rpi-imager|usbboot)/releases/download/"
                       r"[A-Za-z0-9._-]+/([A-Za-z0-9._-]+)")
@@ -156,6 +157,29 @@ def kit_tools(bundle, version):
     return pins["files"]
 
 
+def fetch_ots_bundle(kit, manifest):
+    """Put the release's OpenTAKServer bundle in the kit, unpacked as the
+    flasher copies it to cards. Older releases have none."""
+    record = manifest.get("ots_bundle")
+    if not record:
+        return
+    folder = kit / "ots-bundle"
+    sums = folder / "SHA256SUMS"
+    if sums.is_file() and sha256(sums) == record["sums_sha256"]:
+        lines = [line.split("  ", 1) for line in sums.read_text().splitlines()]
+        if all((folder / name).is_file() and sha256(folder / name) == digest for digest, name in lines):
+            print("  ots-bundle: already in the kit", flush=True)
+            return
+    asset = manifest["assets"][OTS_BUNDLE]
+    fetch_into(kit, OTS_BUNDLE, BASE + f"/download/{manifest['tag']}/{OTS_BUNDLE}", asset["size"], asset["sha256"])
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir()
+    subprocess.run(["tar", "-x", "--no-same-owner", "--no-same-permissions", "-C", str(folder),
+                    "-f", str(kit / OTS_BUNDLE)], check=True)
+    (kit / OTS_BUNDLE).unlink()
+
+
 def make_kit(kit):
     """Fill kit with the launchers, setup scripts, image and packages for one
     release, so a computer without internet can flash CM4 radios from it."""
@@ -173,6 +197,7 @@ def make_kit(kit):
             asset = manifest["assets"][name]
             fetch_into(kit, name, BASE + f"/download/{manifest['tag']}/{name}", asset["size"], asset["sha256"])
         fetch_into(kit, image_name, image["url"], image["size"], image["sha256"])
+        fetch_ots_bundle(kit, manifest)
         tools = kit / "tools"
         tools.mkdir(exist_ok=True)
         for item in kit_tools(kit / "manet-flasher.zip", manifest["version"]):

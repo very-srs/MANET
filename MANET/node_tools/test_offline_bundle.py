@@ -125,6 +125,59 @@ class OfflineBundleReleaseTests(unittest.TestCase):
             PUBLISH.check_offline_bundle(path, self.version)
 
 
+class OtsBundleTests(unittest.TestCase):
+    """The release's OpenTAKServer bundle, against the committed installer."""
+
+    def bundle(self, version=b'1.8.4-p4:arm64\n', listed=None, extra=()):
+        files = {'VERSION': version, 'images.tar.gz': b'images', 'debs/Packages': b'index'}
+        sums = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
+                       for name, data in (listed or files).items()).encode()
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        path = Path(scratch.name) / 'manet-ots-arm64.tar'
+        with tarfile.open(path, 'w') as archive:
+            for name, data in [('SHA256SUMS', sums), *files.items(), *extra]:
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        path.with_name(path.name + '.sha256').write_text(
+            f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n')
+        return path, hashlib.sha256(sums).hexdigest()
+
+    def setUp(self):
+        # The working copy's installer, as it will be committed.
+        real = PUBLISH.git
+        PUBLISH.git = lambda *args: (ROOT / args[1].split(':', 1)[1]).read_bytes()
+        self.addCleanup(setattr, PUBLISH, 'git', real)
+
+    def test_a_matching_bundle_gives_the_manifest_record(self):
+        path, sums = self.bundle()
+        self.assertEqual(PUBLISH.check_ots_bundle(path), {'sums_sha256': sums})
+
+    def test_other_versions_and_unlisted_or_changed_files_are_refused(self):
+        listed = {'VERSION': b'1.8.4-p4:arm64\n', 'images.tar.gz': b'other', 'debs/Packages': b'index'}
+        for options, message in ((dict(version=b'1.8.4-p3:arm64\n'), 'not the version'),
+                                 (dict(listed=listed), 'do not match'),
+                                 (dict(extra=[('more', b'x')]), 'do not match'),
+                                 (dict(extra=[('VERSION', b'x')]), 'Unexpected entry')):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                PUBLISH.check_ots_bundle(self.bundle(**options)[0])
+
+    def test_the_manifest_record_and_the_file_go_together(self):
+        value = manifest()
+        value['assets']['manet-ots-arm64.tar'] = {'size': 1, 'sha256': 'd' * 64}
+        for record, good in (({'sums_sha256': 'e' * 64}, True), (None, False), ({'sums_sha256': 'x'}, False)):
+            with self.subTest(record=record):
+                value['ots_bundle'] = record
+                if good:
+                    validate_manifest(value)
+                else:
+                    self.assertRaises(ReleaseError, validate_manifest, value)
+        del value['assets']['manet-ots-arm64.tar']
+        value['ots_bundle'] = {'sums_sha256': 'e' * 64}
+        self.assertRaises(ReleaseError, validate_manifest, value)
+
+
 class FlasherToolTests(unittest.TestCase):
     def test_committed_pins_cover_every_kit_program(self):
         PUBLISH.check_flasher_tools((PROVISIONING / 'flasher-tools.json').read_text())
