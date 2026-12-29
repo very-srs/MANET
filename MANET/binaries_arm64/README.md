@@ -115,6 +115,13 @@ long anti-clogging token, or keep an invalid peer element for a Confirm
 retransmission. The fix was reported to the hostap maintainer. Drop the patch
 once the source base includes it.
 
+Patch 0010 lets a peer join over a weak link. The supplicant needs the
+elements of a peer's beacon before it answers that peer's SAE Commit. A Commit
+is repeated until it is acknowledged, a beacon is sent once and is easily
+lost. The supplicant now sends a Probe Request to an unknown peer whose Commit
+arrives, at most five per second for all peers. The Probe Response is repeated
+like the Commit and creates the peer entry.
+
 Mesh configs use the global setting `mesh_max_inactivity=10`. The patched
 Wi-Fi build frees an established peer when kernel inactivity reaches ten
 seconds. Received beacons refresh activity, so an idle peer in range remains

@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] mesh: ask an unknown peer for its elements when it authenticates
+
+A peer entry needs the elements of a Beacon frame, and an SAE Commit from a
+peer without an entry gets no answer. On a weak link the Commit arrives,
+because it is repeated until it is acknowledged, while the Beacon frames, sent
+once each, are lost.
+
+Send the peer a Probe Request, at most five per second for all peers. The
+Probe Response is repeated like the Commit and creates the entry, and
+authentication starts at once.
+---
+--- a/src/ap/hostapd.h
++++ b/src/ap/hostapd.h
+@@ -384,6 +384,7 @@
+ 				 struct sta_info *sta);
+ 	struct wpabuf *mesh_pending_auth;
+ 	struct os_reltime mesh_pending_auth_time;
++	struct os_reltime mesh_probe_time; /* last Probe Request sent */
+ 	u8 mesh_required_peer[ETH_ALEN];
+ #endif /* CONFIG_MESH */
+ 
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -85,6 +85,48 @@
+ #endif /* CONFIG_FILS */
+ #endif /* CONFIG_PASN */
+ 
++#ifdef CONFIG_MESH
++/* A peer entry needs what the neighbor announces. Its Beacon frames are sent
++ * once and are easily lost on a weak link, a Probe Response is repeated until
++ * it is acknowledged. */
++static void mesh_probe_peer(struct hostapd_data *hapd, const u8 *addr)
++{
++	struct mesh_conf *mconf = hapd->iface->mconf;
++	struct ieee80211_mgmt *req;
++	struct os_reltime now, age;
++	u8 buf[256], *pos;
++
++	/* spoofed senders must not fill the channel with unanswered requests */
++	os_get_reltime(&now);
++	os_reltime_sub(&now, &hapd->mesh_probe_time, &age);
++	if (!mconf || (!age.sec && age.usec < 200000))
++		return;
++	hapd->mesh_probe_time = now;
++
++	os_memset(buf, 0, sizeof(buf));
++	req = (struct ieee80211_mgmt *) buf;
++	req->frame_control = IEEE80211_FC(WLAN_FC_TYPE_MGMT,
++					  WLAN_FC_STYPE_PROBE_REQ);
++	os_memcpy(req->da, addr, ETH_ALEN);
++	os_memcpy(req->sa, hapd->own_addr, ETH_ALEN);
++	os_memcpy(req->bssid, addr, ETH_ALEN);
++	pos = buf + IEEE80211_HDRLEN;
++	*pos++ = WLAN_EID_SSID;
++	*pos++ = 0;
++	pos = hostapd_eid_supp_rates(hapd, pos);
++	pos = hostapd_eid_ext_supp_rates(hapd, pos);
++	*pos++ = WLAN_EID_MESH_ID;
++	*pos++ = mconf->meshid_len;
++	os_memcpy(pos, mconf->meshid, mconf->meshid_len);
++	pos += mconf->meshid_len;
++
++	if (hostapd_drv_send_mlme(hapd, buf, pos - buf, 0, NULL, 0, 0) < 0)
++		wpa_printf(MSG_DEBUG, "Mesh: Probe Request to " MACSTR
++			   " failed", MAC2STR(addr));
++}
++#endif /* CONFIG_MESH */
++
++
+ static void handle_auth(struct hostapd_data *hapd,
+ 			const struct ieee80211_mgmt *mgmt, size_t len,
+ 			int rssi, int from_queue);
+@@ -4613,6 +4655,8 @@
+ 			wpabuf_free(hapd->mesh_pending_auth);
+ 			hapd->mesh_pending_auth = wpabuf_alloc_copy(mgmt, len);
+ 			os_get_reltime(&hapd->mesh_pending_auth_time);
++			if (auth_alg == WLAN_AUTH_SAE && auth_transaction == 1)
++				mesh_probe_peer(hapd, mgmt->sa);
+ 			return;
+ 		}
+ #endif /* CONFIG_MESH */
