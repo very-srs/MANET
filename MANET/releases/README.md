@@ -57,7 +57,7 @@ flashers write, and holds the yq and MediaMTX the templates pin. That image's
 URL, size, and digest go into the manifest as `os_image`, which offline kits
 use. It checks that `manet-ots-arm64.tar` holds exactly the files its
 `SHA256SUMS` lists and the version the committed installer accepts, and records
-that list's digest in the manifest as `ots_bundle`. It checks
+that list's digest and the version in the manifest as `ots_bundle`. It checks
 `MANET/provisioning/flasher-tools.json`, the Raspberry Pi
 Imager and rpiboot files an offline kit carries, which must name exactly those
 programs as pinned GitHub release files. It packages the committed provisioning

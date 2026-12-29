@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Print the pinned install version, URL and digest for a flasher, then the
-offline bundle's URL and digest, then the OpenTAKServer bundle's URL, digest
-and the digest of its SHA256SUMS (empty lines for what the release lacks)."""
+offline bundle's URL and digest, then the OpenTAKServer bundle's URL, digest,
+the digest of its SHA256SUMS and its version (empty lines for what the release
+lacks)."""
 import json
 from pathlib import Path
 import sys
@@ -31,6 +32,7 @@ def main():
         print(asset_url(manifest, OTS_BUNDLE))
         print(manifest["assets"][OTS_BUNDLE]["sha256"])
         print(manifest["ots_bundle"]["sums_sha256"])
+        print(manifest["ots_bundle"]["version"])
 
 
 if __name__ == "__main__":

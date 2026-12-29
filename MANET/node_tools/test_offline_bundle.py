@@ -152,7 +152,7 @@ class OtsBundleTests(unittest.TestCase):
 
     def test_a_matching_bundle_gives_the_manifest_record(self):
         path, sums = self.bundle()
-        self.assertEqual(PUBLISH.check_ots_bundle(path), {'sums_sha256': sums})
+        self.assertEqual(PUBLISH.check_ots_bundle(path), {'sums_sha256': sums, 'version': '1.8.4-p4'})
 
     def test_other_versions_and_unlisted_or_changed_files_are_refused(self):
         listed = {'VERSION': b'1.8.4-p4:arm64\n', 'images.tar.gz': b'other', 'debs/Packages': b'index'}
@@ -166,7 +166,8 @@ class OtsBundleTests(unittest.TestCase):
     def test_the_manifest_record_and_the_file_go_together(self):
         value = manifest()
         value['assets']['manet-ots-arm64.tar'] = {'size': 1, 'sha256': 'd' * 64}
-        for record, good in (({'sums_sha256': 'e' * 64}, True), (None, False), ({'sums_sha256': 'x'}, False)):
+        for record, good in (({'sums_sha256': 'e' * 64, 'version': '1.8.4-p4'}, True), (None, False),
+                             ({'sums_sha256': 'e' * 64}, False), ({'sums_sha256': 'x', 'version': '1.8.4-p4'}, False)):
             with self.subTest(record=record):
                 value['ots_bundle'] = record
                 if good:
@@ -174,7 +175,7 @@ class OtsBundleTests(unittest.TestCase):
                 else:
                     self.assertRaises(ReleaseError, validate_manifest, value)
         del value['assets']['manet-ots-arm64.tar']
-        value['ots_bundle'] = {'sums_sha256': 'e' * 64}
+        value['ots_bundle'] = {'sums_sha256': 'e' * 64, 'version': '1.8.4-p4'}
         self.assertRaises(ReleaseError, validate_manifest, value)
 
 

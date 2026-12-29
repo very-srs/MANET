@@ -436,6 +436,15 @@ class FlasherTests(CardTestCase):
                 expected = '<version>:arm64' if record == 'architecture' else record
                 self.assertIn(expected, result.stderr)
 
+    def test_a_bundle_the_installer_would_refuse_never_reaches_a_card(self):
+        for version, needed, good in (('p3', '1.8.4-p4', False), ('p4', '1.8.4-p4', True), ('p3', '', True)):
+            with self.subTest(version=version, needed=needed):
+                self.make_bundle(self.bundle, f'1.8.4-{version}:arm64\n'.encode())
+                result = self.run_shell(self.source + f'\nOTS_BUNDLE_DIR={self.bundle}\nRELEASE_VERSION=0.589\n'
+                                        f'OTS_VERSION={needed}\ncheck_ots_bundle')
+                self.assertEqual(result.returncode == 0, good, result.stderr)
+                self.assertEqual('is version 1.8.4-p3. MANET 0.589 needs 1.8.4-p4.' in result.stderr, not good)
+
     def test_answering_yes_is_all_a_profile_needs(self):
         ask = between(FLASHER, 'ask_mesh_ots() {', '\n}\n')
         script = self.source + '\n' + ask + '\nask_mesh_ots <<< ANSWER && echo "HOST=$OTS_HOST"'
@@ -523,6 +532,7 @@ $OTS_BUNDLE = 'manet-ots-arm64.tar'
 $OTS_ROOT_MIN_BYTES = 8GB
 $PI_OS_ROOT_START_BYTES = 520MB
 function Write-Host { }
+function Get-ReleaseInstallAsset { [pscustomobject]@{ Version = '0.589'; OtsVersion = '1.8.4-p4' } }
 function Log($text) { Add-Content -LiteralPath $env:TEST_EVENTS -Value $text }
 function Get-Disk {
     if ($env:TEST_DISK_FAIL) { throw 'disk unavailable' }
@@ -583,6 +593,11 @@ function Remove-Partition { param($DiskNumber, $PartitionNumber, $Confirm, $Erro
                 out = self.run_pwsh('try { Assert-OtsBundle; "accepted" } catch { $_.Exception.Message }')
                 expected = '<version>:arm64' if record == 'architecture' else record
                 self.assertIn(expected, out)
+
+    def test_a_bundle_the_installer_would_refuse_never_reaches_a_card(self):
+        self.make_bundle(self.bundle, b'1.8.4-p3:arm64\n')
+        out = self.run_pwsh('try { Assert-OtsBundle; "accepted" } catch { $_.Exception.Message }')
+        self.assertIn('is version 1.8.4-p3. MANET 0.589 needs 1.8.4-p4.', out)
 
     def test_the_partition_goes_at_the_end_and_is_removed_when_the_copy_fails(self):
         card = 16 * 2**30 + 1234

@@ -2331,7 +2331,8 @@ function Get-ReleaseInstallAsset {
     $offline = $release.assets.$offlineName
     if ($offline -and $offline.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid offline bundle checksum.' }
     $ots = $release.assets.$OTS_BUNDLE
-    if ($ots -and ($ots.sha256 -notmatch '^[0-9a-f]{64}$' -or $release.ots_bundle.sums_sha256 -notmatch '^[0-9a-f]{64}$')) {
+    if ($ots -and ($ots.sha256 -notmatch '^[0-9a-f]{64}$' -or $release.ots_bundle.sums_sha256 -notmatch '^[0-9a-f]{64}$' -or
+                   $release.ots_bundle.version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+~-]*$')) {
         throw 'Invalid OpenTAKServer bundle checksum.'
     }
     $download = "https://github.com/very-srs/MANET/releases/download/$($release.tag)"
@@ -2346,6 +2347,7 @@ function Get-ReleaseInstallAsset {
         OtsUrl        = $(if ($ots) { "$download/$OTS_BUNDLE" } else { '' })
         OtsSha256     = $(if ($ots) { $ots.sha256 } else { '' })
         OtsSumsSha256 = $(if ($ots) { $release.ots_bundle.sums_sha256 } else { '' })
+        OtsVersion    = $(if ($ots) { $release.ots_bundle.version } else { '' })
     }
 }
 
@@ -2685,6 +2687,11 @@ function Assert-OtsBundle {
     $version = [IO.File]::ReadAllText((Join-Path $dir 'VERSION')).TrimEnd("`r", "`n")
     if ($version -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+~-]*:arm64\z') {
         throw "The OTS bundle's VERSION must have the form <version>:arm64."
+    }
+    # The installer on the radio takes only the version it was made for.
+    $release = Get-ReleaseInstallAsset
+    if ($release.OtsVersion -and $version -cne "$($release.OtsVersion):arm64") {
+        throw "The OTS bundle in $dir is version $($version -replace ':arm64$', ''). MANET $($release.Version) needs $($release.OtsVersion)."
     }
     $Script:OtsBundleChecked = (Get-FileHash -LiteralPath (Join-Path $dir 'SHA256SUMS') -Algorithm SHA256).Hash.ToLowerInvariant()
     $Script:OTS_BUNDLE_HASH = $Script:OtsBundleChecked

@@ -251,7 +251,7 @@ function powershell.exe {
                 archive.addfile(member, io.BytesIO(data))
         self.manifest['assets'][name] = {'size': (source / name).stat().st_size,
                                          'sha256': hashlib.sha256((source / name).read_bytes()).hexdigest()}
-        self.manifest['ots_bundle'] = {'sums_sha256': hashlib.sha256(sums).hexdigest()}
+        self.manifest['ots_bundle'] = {'sums_sha256': hashlib.sha256(sums).hexdigest(), 'version': '1.8.4-p4'}
         self.mapping[DOWNLOADS + f'/v0.551/{name}'] = str(source / name)
 
     def kit_tools(self, source):

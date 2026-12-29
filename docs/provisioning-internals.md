@@ -324,7 +324,7 @@ offline apt block exists only in `firstrun.sh.template`.
 
 Each release carries the OTS bundle as `manet-ots-arm64.tar`, one file for
 every board. The manifest lists it like any other asset, and its `ots_bundle`
-record repeats the digest of the `SHA256SUMS` inside. A mesh profile only
+record repeats the digest of the `SHA256SUMS` inside and names its version. A mesh profile only
 records `INSTALL_OTS="y"`. The flasher takes the digest from the release it
 is flashing, puts it in the radio's certificates as `ots-bundle.sha256`, and
 fills in `__OTS_URL__` and `__OTS_SHA256__` in the first-boot template. A
@@ -358,7 +358,8 @@ digest.
 On the flashing computer, `check_ots_bundle` (Linux) or `Assert-OtsBundle`
 (Windows) checks the folder's `SHA256SUMS` once per
 run. The manifest must list `VERSION`, `images.tar.gz` and `debs/Packages`,
-and `VERSION` must specify `arm64`. The radio's certificates use the
+and `VERSION` must be the version in the release manifest, for `arm64`. The
+radio's installer accepts no other. The radio's certificates use the
 manifest's digest as `OTS_BUNDLE_HASH`. Both flashers check the card size before writing the
 image. The card must hold 520 MiB for the pinned image's boot area, at least
 8 GiB for root, and space for the OTS bundle and FAT32 overhead.

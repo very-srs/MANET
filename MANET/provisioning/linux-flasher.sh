@@ -88,6 +88,7 @@ prepare_release() {
     OTS_URL="${release_values[5]:-}"
     OTS_SHA256="${release_values[6]:-}"
     OTS_SUMS_SHA256="${release_values[7]:-}"
+    OTS_VERSION="${release_values[8]:-}"
 }
 
 # --- Offline setup ---------------------------------------------------------
@@ -269,6 +270,11 @@ check_ots_bundle() {
     fi
     if ! version=$(cat "$dir/VERSION") || [[ ! ${version%$'\r'} =~ ^[A-Za-z0-9][A-Za-z0-9._+~-]*:arm64$ ]]; then
         echo "ERROR: The OTS bundle's VERSION must have the form <version>:arm64." >&2
+        return 1
+    fi
+    # The installer on the radio takes only the version it was made for.
+    if [ -n "${OTS_VERSION:-}" ] && [ "${version%$'\r'}" != "$OTS_VERSION:arm64" ]; then
+        echo "ERROR: The OTS bundle in $dir is version ${version%:arm64*}. MANET $RELEASE_VERSION needs $OTS_VERSION." >&2
         return 1
     fi
     OTS_BUNDLE_CHECKED=$(sha256sum "$dir/SHA256SUMS" | cut -d' ' -f1)

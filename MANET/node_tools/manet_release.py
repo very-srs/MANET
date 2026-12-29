@@ -108,7 +108,8 @@ def validate_manifest(value, tag=None):
     ots = value.get("ots_bundle")
     if ots is not None or OTS_BUNDLE in assets:
         if (OTS_BUNDLE not in assets or not isinstance(ots, dict)
-                or not re.fullmatch(r"[a-f0-9]{64}", ots.get("sums_sha256", ""))):
+                or not re.fullmatch(r"[a-f0-9]{64}", ots.get("sums_sha256", ""))
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+~-]*", ots.get("version", ""))):
             raise ReleaseError("Invalid OpenTAKServer bundle record")
     return value
 

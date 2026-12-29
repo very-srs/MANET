@@ -124,7 +124,7 @@ def check_ots_bundle(path):
         raise ValueError(f"The files in {path.name} do not match its SHA256SUMS")
     if not version or found["VERSION"][1].decode() != f"{version[1]}:arm64\n":
         raise ValueError(f"{path.name} is not the version the installer accepts")
-    return {"sums_sha256": sums}
+    return {"sums_sha256": sums, "version": version[1]}
 
 
 def check_flasher_tools(text):
