@@ -425,15 +425,16 @@ class FlasherTests(CardTestCase):
                 self.assertEqual('too small for OpenTAKServer' in result.stderr, expected == 1)
 
     def test_bundle_checks_require_the_index_and_arm64_version(self):
-        for record in ('VERSION', 'images.tar.gz', 'debs/Packages', 'empty', 'architecture'):
+        for record in ('VERSION', 'images.tar.gz', 'debs/Packages', 'empty', 'architecture', 'line ending'):
             with self.subTest(record=record):
-                version = b'1.8.4-p4:amd64\n' if record == 'architecture' else b'1.8.4-p4:arm64\n'
+                version = {'architecture': b'1.8.4-p4:amd64\n', 'line ending': b'1.8.4-p4:arm64\r\n'}.get(
+                    record, b'1.8.4-p4:arm64\n')
                 self.make_bundle(self.bundle, version, omitted=(record,))
                 if record == 'empty':
                     (self.bundle / 'SHA256SUMS').write_text('')
                 result = self.run_shell(self.source + f'\nOTS_BUNDLE_DIR={self.bundle}\ncheck_ots_bundle')
                 self.assertEqual(result.returncode, 1)
-                expected = '<version>:arm64' if record == 'architecture' else record
+                expected = '<version>:arm64' if record in ('architecture', 'line ending') else record
                 self.assertIn(expected, result.stderr)
 
     def test_a_bundle_the_installer_would_refuse_never_reaches_a_card(self):
@@ -584,14 +585,15 @@ function Remove-Partition { param($DiskNumber, $PartitionNumber, $Confirm, $Erro
         self.assertIn('damaged: images.tar.gz', out)
 
     def test_bundle_checks_require_the_index_and_arm64_version(self):
-        for record in ('VERSION', 'images.tar.gz', 'debs/Packages', 'empty', 'architecture'):
+        for record in ('VERSION', 'images.tar.gz', 'debs/Packages', 'empty', 'architecture', 'line ending'):
             with self.subTest(record=record):
-                version = b'1.8.4-p4:amd64\n' if record == 'architecture' else b'1.8.4-p4:arm64\n'
+                version = {'architecture': b'1.8.4-p4:amd64\n', 'line ending': b'1.8.4-p4:arm64\r\n'}.get(
+                    record, b'1.8.4-p4:arm64\n')
                 self.make_bundle(self.bundle, version, omitted=(record,))
                 if record == 'empty':
                     (self.bundle / 'SHA256SUMS').write_text('')
                 out = self.run_pwsh('try { Assert-OtsBundle; "accepted" } catch { $_.Exception.Message }')
-                expected = '<version>:arm64' if record == 'architecture' else record
+                expected = '<version>:arm64' if record in ('architecture', 'line ending') else record
                 self.assertIn(expected, out)
 
     def test_a_bundle_the_installer_would_refuse_never_reaches_a_card(self):
