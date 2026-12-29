@@ -31,6 +31,7 @@ typedef uint64_t u64;
 #define IEEE80211_CHAN_DISABLED 2
 #define IEEE80211_CHAN_NO_IR 4
 #define NL80211_IFTYPE_MESH_POINT 1
+#define NL80211_IFTYPE_STATION 2
 #define IEEE80211_IFACE_ITER_NORMAL 0
 #define MCU_EXT_CMD(x) (x)
 #define SET_RX_PATH 0x4e
@@ -46,12 +47,12 @@ typedef uint64_t u64;
 #define mt7915_hw_phy(hw) ((hw)->phy)
 #define mt7915_hw_dev(hw) ((hw)->phy->dev)
 #define lockdep_assert_held(x) ((void)(x))
-struct ieee80211_vif { int type; };
 struct ieee80211_channel { int band, flags; };
 struct cfg80211_chan_def { int width; struct ieee80211_channel *chan; };
 struct mt76_phy { unsigned long state; bool offchannel; int band_idx, antenna_mask; u16 chainmask; struct cfg80211_chan_def chandef; void *hw; };
 struct mt7915_dev { struct { int mutex; struct { u8 *data; } eeprom; } mt76; int chainshift, chainmask; bool dbdc_support, ibf, background_rx_reserved, rx_probe_failed; void *rdd2_phy; struct { bool dirty; } bg_scan; u32 rx_probe_count; u64 rx_probe_at_us, rx_probe_pause_us; int rx_probe_error, rx_probe_restore_error; };
-struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; };
+struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; unsigned streams_epoch; };
+static void mt7915_align_invalidate(struct mt7915_phy *p) {}
 static inline u8 mt7915_band_chainshift(struct mt7915_phy *phy) { struct mt7915_dev *dev = phy->dev; if (!dev->dbdc_support) return 0; return phy->mt76->band_idx * dev->chainshift; }
 static inline u16 mt7915_band_chainmask(struct mt7915_phy *phy) { return phy->mt76->chainmask >> mt7915_band_chainshift(phy); }
 struct wiphy { u32 available_antennas_tx; };
@@ -67,8 +68,7 @@ static int mt7915_mcu_set_mac(struct mt7915_dev *d, int b, bool tx, bool rx) { a
 static int mt7915_mcu_set_chan_info(struct mt7915_phy *p, int cmd) { assert(cmd == 0x4e); mask_seen[calls] = p->mt76->chainmask; return result(); }
 static void ieee80211_stop_queues(void *hw) { stopped = 1; }
 static void ieee80211_wake_queues(void *hw) { stopped = 0; }
-static void ieee80211_iterate_active_interfaces_atomic(void *hw, int flags, void (*f)(void *, u8 *, struct ieee80211_vif *), void *data) { struct ieee80211_vif vif = { .type = mode }; f(data, NULL, &vif); }
-'''
+''' + Path(__file__).with_name('rxprobe_fixture.h').read_text()
 main_source = (work / 'drivers/net/wireless/mediatek/mt76/mt7915/main.c').read_text()
 start = main_source.index('static int\nmt7915_set_antenna(')
 end = main_source.index('static void mt7915_sta_statistics(', start)
@@ -85,7 +85,7 @@ int main(void) {
   dev.mt76.eeprom.data = ee; dev.chainshift = 2; dev.dbdc_support = true; dev.chainmask = 0x1f;
   mphy.state = 1; mphy.band_idx = 1; mphy.antenna_mask = 3; mphy.chainmask = 0x1c;
   mphy.chandef.width = 20; mphy.chandef.chan = &ch; ch.band = 1;
-  mode = 1; failures = failure; calls = 0; stopped = 0;
+  mode = NL80211_IFTYPE_MESH_POINT; failures = failure; calls = 0; stopped = 0;
   int ret = mt7915_rx_probe_transition(&phy, true, false);
   assert(mphy.antenna_mask == 3);
   if (dev.rx_probe_failed) { assert(stopped && !dev.background_rx_reserved && ret); }
@@ -94,7 +94,11 @@ int main(void) {
    assert(!stopped && mphy.chainmask == 0x0c && dev.background_rx_reserved);
    assert(mt7915_rx_probe_transition(&phy, false, false) == -EAGAIN);
    now += 60000000000ULL; failures = 0;
+   hotspot = true;
+   unsigned before = steer_updates;
    assert(!mt7915_rx_probe_transition(&phy, false, false));
+   assert(steer_updates == before + 2);
+   hotspot = false;
    assert(mphy.chainmask == 0x1c && !dev.background_rx_reserved && !stopped);
   }
  }
@@ -103,7 +107,7 @@ int main(void) {
  dev.rdd2_phy = &dev; assert(mt7915_rx_probe_transition(&phy, true, false) == -EBUSY); dev.rdd2_phy = NULL;
  dev.bg_scan.dirty = true; assert(mt7915_rx_probe_transition(&phy, true, false) == -EBUSY); dev.bg_scan.dirty = false;
  dev.ibf = true; assert(mt7915_rx_probe_transition(&phy, true, false) == -EOPNOTSUPP); dev.ibf = false;
- mode = 2; assert(mt7915_rx_probe_transition(&phy, true, false) == -EOPNOTSUPP); mode = 1;
+ mode = NL80211_IFTYPE_STATION; assert(mt7915_rx_probe_transition(&phy, true, false) == -EOPNOTSUPP); mode = NL80211_IFTYPE_MESH_POINT;
  ch.flags = 1; assert(mt7915_rx_probe_transition(&phy, true, false) == -EPERM); ch.flags = 0;
  mphy.antenna_mask = 7; assert(mt7915_rx_probe_transition(&phy, true, false) == -EOPNOTSUPP); mphy.antenna_mask = 3;
  mphy.state = 1 | (1 << MT76_SCANNING); assert(mt7915_rx_probe_transition(&phy, true, false) == -EBUSY);

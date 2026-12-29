@@ -1,0 +1,249 @@
+wifi: mac80211: fail if the radar detector does not start
+
+Fail a channel availability check, or a start on a radar channel, if the
+driver could not start its detector.
+
+diff --git a/net/mac80211/chan.c b/net/mac80211/chan.c
+--- a/net/mac80211/chan.c
++++ b/net/mac80211/chan.c
+@@ -758,7 +758,7 @@ ieee80211_new_chanctx(struct ieee80211_local *local,
+ 		      const struct ieee80211_chan_req *chanreq,
+ 		      enum ieee80211_chanctx_mode mode,
+ 		      bool assign_on_failure,
+-		      int radio_idx)
++		      int radio_idx, bool radar_required)
+ {
+ 	struct ieee80211_chanctx *ctx;
+ 	int err;
+@@ -769,8 +769,19 @@ ieee80211_new_chanctx(struct ieee80211_local *local,
+ 	if (!ctx)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	/* For immediate use, make the first tune the radar tune. An
++	 * unmonitored intermediate tune would also abort background CAC.
++	 */
++	if (local->emulate_chanctx && radar_required) {
++		ctx->conf.radar_enabled = true;
++		ctx->conf.min_def = ctx->conf.def;
++	}
++
+ 	err = ieee80211_add_chanctx(local, ctx);
+ 	if (!assign_on_failure && err) {
++		/* Don't let the failed configuration suppress a retry. */
++		if (local->emulate_chanctx && ctx->conf.radar_enabled)
++			ieee80211_emulate_chanctx(local, NULL);
+ 		kfree(ctx);
+ 		return ERR_PTR(err);
+ 	}
+@@ -874,8 +885,8 @@ void ieee80211_recalc_chanctx_chantype(struct ieee80211_local *local,
+ 	ieee80211_change_chanctx(local, ctx, ctx, compat);
+ }
+ 
+-static void ieee80211_recalc_radar_chanctx(struct ieee80211_local *local,
+-					   struct ieee80211_chanctx *chanctx)
++static int ieee80211_recalc_radar_chanctx(struct ieee80211_local *local,
++					  struct ieee80211_chanctx *chanctx)
+ {
+ 	bool radar_enabled;
+ 
+@@ -884,11 +895,11 @@ static void ieee80211_recalc_radar_chanctx(struct ieee80211_local *local,
+ 	radar_enabled = ieee80211_chanctx_radar_required(local, chanctx);
+ 
+ 	if (radar_enabled == chanctx->conf.radar_enabled)
+-		return;
++		return 0;
+ 
+ 	chanctx->conf.radar_enabled = radar_enabled;
+ 
+-	drv_change_chanctx(local, chanctx, IEEE80211_CHANCTX_CHANGE_RADAR);
++	return drv_change_chanctx(local, chanctx, IEEE80211_CHANCTX_CHANGE_RADAR);
+ }
+ 
+ static int ieee80211_assign_link_chanctx(struct ieee80211_link_data *link,
+@@ -1275,7 +1286,7 @@ int ieee80211_link_reserve_chanctx(struct ieee80211_link_data *link,
+ 						   sdata->wdev.radio_mask,
+ 						   &radio_idx))
+ 			new_ctx = ieee80211_new_chanctx(local, chanreq, mode,
+-							false, radio_idx);
++							false, radio_idx, false);
+ 		else
+ 			new_ctx = ieee80211_replace_chanctx(local, chanreq,
+ 							    mode, curr_ctx);
+@@ -1964,7 +1975,8 @@ int _ieee80211_link_use_channel(struct ieee80211_link_data *link,
+ 		ctx = ERR_PTR(-EBUSY);
+ 	else
+ 		ctx = ieee80211_new_chanctx(local, chanreq, mode,
+-					    assign_on_failure, radio_idx);
++					    assign_on_failure, radio_idx,
++					    link->radar_required);
+ 	if (IS_ERR(ctx)) {
+ 		ret = PTR_ERR(ctx);
+ 		goto out;
+@@ -1989,7 +2001,9 @@ int _ieee80211_link_use_channel(struct ieee80211_link_data *link,
+ 	}
+ 
+ 	ieee80211_recalc_smps_chanctx(local, ctx);
+-	ieee80211_recalc_radar_chanctx(local, ctx);
++	ret = ieee80211_recalc_radar_chanctx(local, ctx);
++	if (ret)
++		ieee80211_link_release_channel(link);
+  out:
+ 	if (ret)
+ 		link->radar_required = false;
+diff --git a/net/mac80211/driver-ops.h b/net/mac80211/driver-ops.h
+--- a/net/mac80211/driver-ops.h
++++ b/net/mac80211/driver-ops.h
+@@ -1045,19 +1045,29 @@ static inline void drv_remove_chanctx(struct ieee80211_local *local,
+ 	ctx->driver_present = false;
+ }
+ 
+-static inline void drv_change_chanctx(struct ieee80211_local *local,
+-				      struct ieee80211_chanctx *ctx,
+-				      u32 changed)
++static inline int drv_change_chanctx(struct ieee80211_local *local,
++				     struct ieee80211_chanctx *ctx,
++				     u32 changed)
+ {
+ 	might_sleep();
+ 	lockdep_assert_wiphy(local->hw.wiphy);
+ 
+ 	trace_drv_change_chanctx(local, ctx, changed);
++	/* Preserve config errors for a first radar user on a shared
++	 * context. The public change_chanctx callback returns void.
++	 */
++	if (local->emulate_chanctx && (changed & IEEE80211_CHANCTX_CHANGE_RADAR)) {
++		int ret = ieee80211_emulate_chanctx(local, &ctx->conf);
++
++		trace_drv_return_int(local, ret);
++		return ret;
++	}
+ 	if (local->ops->change_chanctx) {
+ 		WARN_ON_ONCE(!ctx->driver_present);
+ 		local->ops->change_chanctx(&local->hw, &ctx->conf, changed);
+ 	}
+ 	trace_drv_return_void(local);
++	return 0;
+ }
+ 
+ int drv_assign_vif_chanctx(struct ieee80211_local *local,
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1929,6 +1929,8 @@ u64 ieee80211_calculate_rx_timestamp(struct ieee80211_local *local,
+ 				     unsigned int mpdu_offset);
+ int ieee80211_hw_config(struct ieee80211_local *local, int radio_idx,
+ 			u32 changed);
++int ieee80211_emulate_chanctx(struct ieee80211_local *local,
++			      struct ieee80211_chanctx_conf *ctx);
+ int ieee80211_hw_conf_chan(struct ieee80211_local *local);
+ void ieee80211_hw_conf_init(struct ieee80211_local *local);
+ void ieee80211_tx_set_protected(struct ieee80211_tx_data *tx);
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -225,14 +225,13 @@ int ieee80211_hw_config(struct ieee80211_local *local, int radio_idx,
+ 
+ /* for scanning, offchannel and chanctx emulation only */
+ static int _ieee80211_hw_conf_chan(struct ieee80211_local *local,
+-				   struct ieee80211_chanctx_conf *ctx)
++				   struct ieee80211_chanctx_conf *ctx,
++				   u32 changed)
+ {
+-	u32 changed;
+-
+ 	if (!local->open_count)
+ 		return 0;
+ 
+-	changed = ieee80211_calc_hw_conf_chan(local, ctx);
++	changed |= ieee80211_calc_hw_conf_chan(local, ctx);
+ 	if (!changed)
+ 		return 0;
+ 
+@@ -247,7 +246,7 @@ int ieee80211_hw_conf_chan(struct ieee80211_local *local)
+ 				       struct ieee80211_chanctx,
+ 				       list);
+ 
+-	return _ieee80211_hw_conf_chan(local, ctx ? &ctx->conf : NULL);
++	return _ieee80211_hw_conf_chan(local, ctx ? &ctx->conf : NULL, 0);
+ }
+ 
+ void ieee80211_hw_conf_init(struct ieee80211_local *local)
+@@ -273,25 +272,33 @@ void ieee80211_hw_conf_init(struct ieee80211_local *local)
+ 	WARN_ON(drv_config(local, -1, changed));
+ }
+ 
+-int ieee80211_emulate_add_chanctx(struct ieee80211_hw *hw,
+-				  struct ieee80211_chanctx_conf *ctx)
++int ieee80211_emulate_chanctx(struct ieee80211_local *local,
++			      struct ieee80211_chanctx_conf *ctx)
+ {
+-	struct ieee80211_local *local = hw_to_local(hw);
++	bool radar = ctx && ctx->radar_enabled;
++	u32 changed = 0;
+ 
+-	local->hw.conf.radar_enabled = ctx->radar_enabled;
++	/* Drivers consume radar_enabled on CONF_CHANGE_CHANNEL, even
++	 * when the chandef itself stays the same.
++	 */
++	if (local->hw.conf.radar_enabled != radar)
++		changed = IEEE80211_CONF_CHANGE_CHANNEL;
++	local->hw.conf.radar_enabled = radar;
+ 
+-	return _ieee80211_hw_conf_chan(local, ctx);
++	return _ieee80211_hw_conf_chan(local, ctx, changed);
++}
++
++int ieee80211_emulate_add_chanctx(struct ieee80211_hw *hw,
++				  struct ieee80211_chanctx_conf *ctx)
++{
++	return ieee80211_emulate_chanctx(hw_to_local(hw), ctx);
+ }
+ EXPORT_SYMBOL(ieee80211_emulate_add_chanctx);
+ 
+ void ieee80211_emulate_remove_chanctx(struct ieee80211_hw *hw,
+ 				      struct ieee80211_chanctx_conf *ctx)
+ {
+-	struct ieee80211_local *local = hw_to_local(hw);
+-
+-	local->hw.conf.radar_enabled = false;
+-
+-	_ieee80211_hw_conf_chan(local, NULL);
++	ieee80211_emulate_chanctx(hw_to_local(hw), NULL);
+ }
+ EXPORT_SYMBOL(ieee80211_emulate_remove_chanctx);
+ 
+@@ -299,23 +306,7 @@ void ieee80211_emulate_change_chanctx(struct ieee80211_hw *hw,
+ 				      struct ieee80211_chanctx_conf *ctx,
+ 				      u32 changed)
+ {
+-	struct ieee80211_local *local = hw_to_local(hw);
+-	u32 conf_changed;
+-
+-	local->hw.conf.radar_enabled = ctx->radar_enabled;
+-
+-	if (!local->open_count)
+-		return;
+-
+-	/* A new context starts without radar detection, which is only added
+-	 * once the link uses it. The channel is the same then, but the driver
+-	 * has to start its detector.
+-	 */
+-	conf_changed = ieee80211_calc_hw_conf_chan(local, ctx);
+-	if (changed & IEEE80211_CHANCTX_CHANGE_RADAR)
+-		conf_changed |= IEEE80211_CONF_CHANGE_CHANNEL;
+-	if (conf_changed)
+-		drv_config(local, -1, conf_changed);
++	ieee80211_emulate_chanctx(hw_to_local(hw), ctx);
+ }
+ EXPORT_SYMBOL(ieee80211_emulate_change_chanctx);
+ 
+@@ -329,8 +320,7 @@ int ieee80211_emulate_switch_vif_chanctx(struct ieee80211_hw *hw,
+ 	if (n_vifs <= 0)
+ 		return -EINVAL;
+ 
+-	local->hw.conf.radar_enabled = vifs[0].new_ctx->radar_enabled;
+-	_ieee80211_hw_conf_chan(local, vifs[0].new_ctx);
++	ieee80211_emulate_chanctx(local, vifs[0].new_ctx);
+ 
+ 	return 0;
+ }

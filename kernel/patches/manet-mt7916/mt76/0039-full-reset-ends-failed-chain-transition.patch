@@ -1,0 +1,50 @@
+Let a full reset end a failed chain transition
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -1588,6 +1588,7 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 	struct mt7915_phy *phy2;
+ 	struct mt76_phy *ext_phy;
+ 	struct mt76_dev *mdev = &dev->mt76;
++	bool probe_failed = dev->rx_probe_failed;
+ 	int i, ret;
+ 
+ 	ext_phy = dev->mt76.phys[MT_BAND1];
+@@ -1686,6 +1687,14 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 	if (ret)
+ 		goto out;
+ 
++	/* A chain transition that failed left the card in an unknown state,
++	 * which ends here. The chains are set again from the chainmask.
++	 */
++	if (probe_failed && ext_phy) {
++		dev->background_rx_reserved = ext_phy->chainmask == 0x0c;
++		dev->rx_probe_failed = false;
++	}
++
+ 	/* set the necessary init items */
+ 	ret = mt7915_mcu_set_eeprom(dev);
+ 	if (ret)
+@@ -1709,6 +1718,9 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 	}
+ 
+ out:
++	if (ret && probe_failed)
++		dev->rx_probe_failed = true;
++
+ 	/* reset done */
+ 	clear_bit(MT76_RESET, &dev->mphy.state);
+ 	if (phy2)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -1949,7 +1949,7 @@ mt7915_set_radar_background(struct ieee80211_hw *hw,
+ 			ret = -EOPNOTSUPP;
+ 			goto out;
+ 		}
+-		/* Failed transitions remain latched until module reload. */
++		/* Failed transitions remain latched until a full reset. */
+ 		if (dev->rx_probe_failed || phy->half.on ||
+ 		    READ_ONCE(dev->recovery.restart) ||
+ 		    test_bit(MT76_MCU_RESET, &dev->mphy.state)) {

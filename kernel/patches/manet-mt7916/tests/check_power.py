@@ -57,7 +57,6 @@ typedef uint8_t u8;typedef int8_t s8;typedef uint16_t u16;typedef int16_t s16;ty
 #define MT_PACKET_ID_FIRST 3
 #define MT_PHY_TYPE_HE_SU 8
 #define MT_PHY_TYPE_HE_EXT_SU 9
-#define MT7915_TX_PATHS_SINGLE 2
 #define NL80211_TX_POWER_AUTOMATIC 0
 #define NL80211_TX_POWER_LIMITED 1
 #define NL80211_IFTYPE_MESH_POINT 7
@@ -106,9 +105,13 @@ head += r'''
 #define MT_TXS0_TX_STATUS_MCU		BIT(14)
 #define MT_TXS0_TX_RATE			GENMASK(13, 0)
 '''
-head += block((HERE / 'mt7915.h').read_text(), 'struct mt7915_peer_power {') + ';\n'
+header = (HERE / 'mt7915.h').read_text()
+head += block(header, 'enum mt7915_tx_paths {') + ';\n'
+head += block(header, 'static inline bool mt7915_tx_paths_all(') + '\n'
+head += block(header, 'static inline bool mt7915_tx_paths_one_stream(') + '\n'
+head += block(header, 'struct mt7915_peer_power {') + ';\n'
 head += r'''
-struct mt7915_sta {struct {bool sta,sta_disabled;u16 idx;} wcid;struct mt7915_vif*vif;u8 tx_paths;struct ewma_avg_signal path_signal;unsigned long path_signal_jiffies;u16 path_signal_fc,path_signal_index;bool path_signal_by_index;struct mt7915_peer_power power;};
+struct mt7915_sta {struct {bool sta,sta_disabled;u16 idx;} wcid;struct mt7915_vif*vif;u8 tx_paths;struct {bool on;} streams;struct ewma_avg_signal path_signal;unsigned long path_signal_jiffies;u16 path_signal_fc,path_signal_index;bool path_signal_by_index;struct mt7915_peer_power power;};
 struct ieee80211_sta {u8 addr[6];struct {u8 rx_nss,bandwidth;struct {bool has_he;} he_cap;struct {int type,power;} txpwr;} deflink;struct mt7915_sta drv_priv[1];};
 struct mt76_phy {u8 antenna_mask;u16 chainmask;int txpower_cur;void*hw;struct {u16 center_freq1;} chandef;};
 struct mt7915_dev {bool peer_spe;struct {int sta_poll_lock,mutex;void*dev;} mt76;};
@@ -128,6 +131,7 @@ struct mt76_rx_status {u8 chains;int chain_signal[4];};
 static int mt76_rx_signal(u8 chains,int *signal){return signal[0];}
 #define MT7915_TX_PATHS_SAMPLE_AGE (10*HZ)
 static bool tx_paths_auto=true;
+static void mt7915_streams_restart(struct mt7915_dev *dev, struct mt7915_sta *sta) { assert(sta->streams.on); }
 extern bool mt7915_txpower_auto;
 #define ether_addr_equal(a,b) (!memcmp(a,b,6))
 '''

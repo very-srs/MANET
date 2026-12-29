@@ -10,8 +10,14 @@ application transaction. The `series` file orders three component series:
   reservation-v2 runtime transition that was benched separately, passive DFS
   observations, and main-detector transfer. Patches 0015 through 0018 add
   per-station power limits, thermal duty steps, per-peer transmit paths,
-  and automatic per-peer transmit power.
-- mac80211: mesh CSA precedence retention and DFS handling after a local CSA.
+  and automatic per-peer transmit power. Patches 0019 through 0053 add reset
+  recovery, the long range mesh modes, and a hotspot beside the mesh.
+- mac80211: mesh CSA precedence retention, DFS handling after a local CSA,
+  radar detector start and restart, and group frames sent to each peer.
+
+The build scripts also apply `kernel/patches/batman-adv/`. The
+[port record](../../../docs/kernel-6.18-morse-port.md) describes the new parts
+in sections 4.9 and 4.10.
 
 The preceding feature patches are preserved. Hold is split into cfg80211 and driver
 parts without changing its implementation. Runtime transition is rebased
@@ -35,15 +41,14 @@ objects. From the repository root, with the development venv activated:
 export MANET_KERNEL_WORK=/absolute/path/to/separate-work
 python3 kernel/build/prepare-sources.py --board cm4
 git -C "$MANET_KERNEL_WORK/real_work/morse-driver-1.16" submodule update --init --recursive
-BUILD=/absolute/path/to/build-cm4 LOCALVERSION=-r2 JOBS=7 \
+BUILD=/absolute/path/to/build-cm4 LOCALVERSION=-r5 JOBS=7 \
   bash kernel/patches/manet-mt7916/build-cm4.sh
 bash kernel/patches/manet-mt7916/package-cm4.sh \
   /absolute/path/to/build-cm4 /absolute/path/to/cm4-overlay /absolute/path/to/output
 ```
 
-The current release is `6.18.57-manet-r2`. It rebuilds the `-r1` sources
-under a new release string, so radios whose updater refused to reinstall a
-running `-r1` take it as an ordinary kernel trial. The build includes all configured
+The current CM4 release is `6.18.57-manet-r5`, the Rock 3A release is
+`6.18.57-manet-r2`. The build includes all configured
 modules, fresh Morse SPI/USB modules, and batman-adv 2026.3 built out of
 tree. Packaging includes every compiled Pi overlay, `overlay_map.dtb`, the
 matched upstream `overlays/README`, the Morse overlay, module dependencies,
@@ -69,7 +74,7 @@ overlay builder:
 export MANET_KERNEL_WORK=/absolute/path/to/separate-r3a-work
 python3 kernel/build/prepare-sources.py --board r3a
 git -C "$MANET_KERNEL_WORK/real_work/morse-driver-1.16" submodule update --init --recursive
-BUILD=/absolute/path/to/build-r3a LOCALVERSION=-r1 JOBS=7 \
+BUILD=/absolute/path/to/build-r3a LOCALVERSION=-r2 JOBS=7 \
   bash kernel/patches/manet-mt7916/build-r3a.sh
 BUILD=/absolute/path/to/build-r3a OVERLAY=/absolute/path/to/r3a-overlay \
   bash kernel/build/build-r3a-sbc-overlay.sh
@@ -78,7 +83,7 @@ BUILD=/absolute/path/to/build-r3a OVERLAY=/absolute/path/to/r3a-overlay \
 The wrapper adds the Rock 3A PCIe startup-delay DT fix and builds Morse for
 USB only. The stock `kernel/build/build-r3a.sh` applies the older feature
 set, without the hold, runtime transition, detector transfer, background
-CAC, or patches 0015 through 0018. A Rock 3A takes its kernel only from an
+CAC, or patches 0015 through 0053. A Rock 3A takes its kernel only from an
 install archive; the field updater does not activate Rock 3A kernels.
 
 For the Rock 3A bench, use a disposable source snapshot containing the pinned

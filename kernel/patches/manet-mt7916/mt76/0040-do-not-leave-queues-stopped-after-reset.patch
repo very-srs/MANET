@@ -1,0 +1,64 @@
+Do not leave the queues stopped after a full reset
+
+A full reset stops them, and only a restart that succeeds wakes them again.
+Leave a phy that is down alone, and wake them when an interface stops or
+does not start.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -1751,9 +1751,15 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ 
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	wake_up(&dev->mt76.mcu.wait);
+-	ieee80211_stop_queues(mt76_hw(dev));
+-	if (ext_phy)
++	/* Nothing wakes the queues of a phy that is down. With the lock,
++	 * mt7915_stop() either comes first or wakes them afterwards.
++	 */
++	mutex_lock(&dev->mt76.mutex);
++	if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state))
++		ieee80211_stop_queues(mt76_hw(dev));
++	if (ext_phy && test_bit(MT76_STATE_RUNNING, &ext_phy->state))
+ 		ieee80211_stop_queues(ext_phy->hw);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	cancel_delayed_work_sync(&dev->mphy.mac_work);
+ 	cancel_work_sync(&dev->phy.align.work);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -102,6 +102,8 @@ out:
+ 	return ret;
+ }
+ 
++static void mt7915_stop(struct ieee80211_hw *hw, bool suspend);
++
+ static int mt7915_start(struct ieee80211_hw *hw)
+ {
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+@@ -113,6 +115,12 @@ static int mt7915_start(struct ieee80211_hw *hw)
+ 	ret = mt7915_run(hw);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
++	/* mac80211 does not stop what did not start, but after a full reset
++	 * the phy still counts as running and its queues are stopped.
++	 */
++	if (ret)
++		mt7915_stop(hw, false);
++
+ 	return ret;
+ }
+ 
+@@ -154,6 +162,11 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 	}
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
++
++	/* A full reset stopped the queues. If mac80211 could not replay its
++	 * state, reconfig_complete does not come to wake them.
++	 */
++	ieee80211_wake_queues(hw);
+ }
+ 
+ static inline int get_free_idx(u32 mask, u8 start, u8 end)

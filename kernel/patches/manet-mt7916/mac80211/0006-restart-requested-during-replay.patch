@@ -1,0 +1,14 @@
+Do not lose a restart that is requested while another one is replayed
+
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -486,6 +486,8 @@ static void ieee80211_restart_work(struct work_struct *work)
+ 	rtnl_lock();
+ 	/* we might do interface manipulations, so need both */
+ 	wiphy_lock(local->hw.wiphy);
++	/* A previous replay can clear this after we were queued again. */
++	WRITE_ONCE(local->in_reconfig, true);
+ 	wiphy_work_flush(local->hw.wiphy, NULL);
+ 
+ 	WARN(test_bit(SCAN_HW_SCANNING, &local->scanning),

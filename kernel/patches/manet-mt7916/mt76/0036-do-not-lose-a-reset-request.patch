@@ -1,0 +1,94 @@
+Do not lose a full reset that is requested while another one ends
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c b/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c
+@@ -20,7 +20,7 @@ enum {
+ static bool mt7915_bg_scan_mcu_ready(struct mt7915_dev *dev)
+ {
+ 	return !test_bit(MT76_MCU_RESET, &dev->mphy.state) &&
+-	       !dev->recovery.restart && !dev->recovery.hw_full_reset;
++	       !READ_ONCE(dev->recovery.restart) && !dev->recovery.hw_full_reset;
+ }
+ 
+ /* Masks bound restoration to the MT7916 RDD2 startup controls.
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -1797,7 +1797,7 @@ void mt7915_request_full_reset(struct mt7915_dev *dev)
+ 	ieee80211_cac_interrupt(mt76_hw(dev));
+ 	if (ext_phy)
+ 		ieee80211_cac_interrupt(ext_phy->hw);
+-	dev->recovery.restart = true;
++	xchg(&dev->recovery.restart, MT7915_RESET_PENDING);
+ }
+ 
+ /* system error recovery */
+@@ -1831,7 +1831,8 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	/* chip full reset */
+-	if (dev->recovery.restart) {
++	if (cmpxchg(&dev->recovery.restart, MT7915_RESET_PENDING,
++		    MT7915_RESET_RUNNING) == MT7915_RESET_PENDING) {
+ 		/* disable WA/WM WDT */
+ 		mt76_clear(dev, MT_WFDMA0_MCU_HOST_INT_ENA,
+ 			   MT_MCU_CMD_WDT_MASK);
+@@ -1851,7 +1852,9 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 		mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
+ 
+ 		dev->recovery.state = MT_MCU_CMD_NORMAL_STATE;
+-		dev->recovery.restart = false;
++		/* A new request has its own dump or reset work queued. */
++		cmpxchg(&dev->recovery.restart, MT7915_RESET_RUNNING,
++			MT7915_RESET_IDLE);
+ 		return;
+ 	}
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -1951,7 +1951,7 @@ mt7915_set_radar_background(struct ieee80211_hw *hw,
+ 		}
+ 		/* Failed transitions remain latched until module reload. */
+ 		if (dev->rx_probe_failed || phy->half.on ||
+-		    dev->recovery.restart ||
++		    READ_ONCE(dev->recovery.restart) ||
+ 		    test_bit(MT76_MCU_RESET, &dev->mphy.state)) {
+ 			ret = -EBUSY;
+ 			goto out;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -187,9 +187,13 @@ mt7915_mcu_parse_response(struct mt76_dev *mdev, int cmd,
+ 			cmd, seq);
+ 
+ 		if (!test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state)) {
+-			mt7915_request_full_reset(dev);
++			/* Firmware reload already has a bounded retry loop. */
++			if (current_work() != &dev->reset_work ||
++			    !dev->recovery.hw_full_reset) {
++				mt7915_request_full_reset(dev);
++				queue_work(dev->mt76.wq, &dev->reset_work);
++			}
+ 			wake_up(&dev->mt76.mcu.wait);
+-			queue_work(dev->mt76.wq, &dev->reset_work);
+ 			wake_up(&dev->reset_wait);
+ 		}
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -493,7 +493,11 @@ struct mt7915_dev {
+ 		u32 wm_reset_count;
+ 		bool hw_full_reset:1;
+ 		bool hw_init_done:1;
+-		bool restart:1;
++		enum {
++			MT7915_RESET_IDLE,
++			MT7915_RESET_PENDING,
++			MT7915_RESET_RUNNING,
++		} restart;
+ 	} recovery;
+ 
+ 	/* protects coredump data */

@@ -1,0 +1,73 @@
+Keep packet numbers of mesh peers over a full reset
+
+The hardware counts them itself and starts at zero after a full reset, while
+the key stays. The peer drops everything as replayed until the next key, and
+numbers are used twice. Give them with each frame from a counter of the peer
+that never goes back.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -915,6 +915,21 @@ static void mt7915_tmr_probe_txwi(__le32 *txd)
+ 	txd[7] &= ~cpu_to_le32(MT_TXD7_HW_AMSDU);
+ }
+ 
++/* The hardware counts packet numbers itself, but a full reset sets its counter
++ * back to zero while the key stays. The peer then drops everything as replayed,
++ * and numbers are used twice with one key. So give the number with each frame.
++ * The counter belongs to the peer and never goes back, not for a new key
++ * either: frames numbered before the change may go out after it.
++ */
++static void mt7915_mac_set_pn(struct mt7915_sta *msta, __le32 *txd)
++{
++	u64 pn = atomic64_inc_return(&msta->tx_pn);
++
++	txd[3] |= cpu_to_le32(MT_TXD3_PN_VALID);
++	txd[4] = cpu_to_le32(lower_32_bits(pn));
++	txd[5] |= cpu_to_le32(FIELD_PREP(MT_TXD5_PN_HIGH, pn >> 32));
++}
++
+ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			  struct ieee80211_sta *sta,
+@@ -971,6 +986,10 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 		mt7915_power_tx_prepare(dev, sta, tx_info->skb);
+ 	mt7915_mac_write_txwi(mdev, txwi_ptr, tx_info->skb, wcid, pid, key,
+ 			      qid, 0);
++	if (key && sta &&
++	    READ_ONCE(((struct mt7915_sta *)sta->drv_priv)->host_pn))
++		mt7915_mac_set_pn((struct mt7915_sta *)sta->drv_priv,
++				  (__le32 *)txwi_ptr);
+ 
+ 	/* Request a timing report for frames to the peer. */
+ 	if (tmr) {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -506,6 +506,12 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		goto out;
+ 	}
+ 
++	if (sta && is_mt7916(&dev->mt76) && vif->type == NL80211_IFTYPE_MESH_POINT)
++		WRITE_ONCE(msta->host_pn, key->cipher == WLAN_CIPHER_SUITE_CCMP ||
++					  key->cipher == WLAN_CIPHER_SUITE_CCMP_256 ||
++					  key->cipher == WLAN_CIPHER_SUITE_GCMP ||
++					  key->cipher == WLAN_CIPHER_SUITE_GCMP_256);
++
+ 	mt76_wcid_key_setup(&dev->mt76, wcid, key);
+ 	err = mt76_connac_mcu_add_key(&dev->mt76, vif, &msta->bip,
+ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -262,6 +262,10 @@ struct mt7915_sta {
+ 		u8 flowid_mask;
+ 		struct mt7915_twt_flow flow[MT7915_MAX_STA_TWT_AGRT];
+ 	} twt;
++
++	/* packet number of the peer's protected frames, given by the driver */
++	atomic64_t tx_pn;
++	bool host_pn;
+ };
+ 
+ extern bool mt7915_txpower_auto;

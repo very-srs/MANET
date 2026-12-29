@@ -1,0 +1,39 @@
+wifi: mt76: mt7915: keep the bitrate mask over a full reset
+
+After a full chip reset mac80211 adds every interface again, but does not
+repeat the mask set with NL80211_CMD_SET_TX_BITRATE_MASK. The driver then
+starts over with all rates allowed, while mac80211 still holds the old
+mask. Initialise the mask only once per interface. mac80211 clears the
+driver's private data when an interface is removed, so a new start of the
+interface still begins with all rates.
+---
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -285,7 +285,13 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
+ 		vif->offload_flags = 0;
+ 	vif->offload_flags |= IEEE80211_OFFLOAD_ENCAP_4ADDR;
+ 
+-	mt7915_init_bitrate_mask(vif);
++	/* mac80211 clears drv_priv when it removes an interface. After a full
++	 * reset it only adds it again and does not repeat the bitrate mask.
++	 */
++	if (!mvif->bitrate_mask_valid) {
++		mt7915_init_bitrate_mask(vif);
++		mvif->bitrate_mask_valid = true;
++	}
+ 	memset(&mvif->cap, -1, sizeof(mvif->cap));
+ 
+ 	mt7915_mcu_add_bss_info(phy, vif, true);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -229,6 +229,7 @@ struct mt7915_vif {
+ 
+ 	struct ieee80211_tx_queue_params queue_params[IEEE80211_NUM_ACS];
+ 	struct cfg80211_bitrate_mask bitrate_mask;
++	bool bitrate_mask_valid;
+ };
+ 
+ /* crash-dump */

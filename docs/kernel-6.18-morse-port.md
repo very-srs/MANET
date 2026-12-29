@@ -23,9 +23,9 @@ Companion documents:
 
 | Target | SoC | Kernel tree | Kernel version | Morse bus | Module |
 |--------|-----|-------------|----------------|-----------|--------|
-| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r2 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
+| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r5 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
 | RPi5 | BCM2712 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet | SPI | mm6108 |
-| Rock 3A | RK3568 | `linux-6.18` (stable) | 6.18.57-manet | USB (M.2 E-key) | MM8108B2, Gateworks GW16167 |
+| Rock 3A | RK3568 | `linux-6.18` (stable) | 6.18.57-manet-r2 | USB (M.2 E-key) | MM8108B2, Gateworks GW16167 |
 
 Driver: **morse_driver 1.16.4**, built from the **Gateworks fork**
 (`https://github.com/Gateworks/morse_driver.git`, branch `1.16.4-gateworks`),
@@ -41,6 +41,8 @@ Changes fall into three groups:
 | Kernel trees | `spi-bcm2835.c` CS handling; `mt7915` txpower patch | per-tree (see §4) |
 | Kernel trees | cfg80211 background CAC fix (upstream backport) | all targets (§4.5) |
 | Kernel trees | MT7916 third-chain reservation and observer | CM4/Rock 3A (§4.6) |
+| Kernel trees | MT7916 long range mesh modes, shared 5 GHz hotspot | CM4/Rock 3A (§4.9) |
+| batman-adv 2026.3 | Route after a neighbor's restart | CM4/Rock 3A (§4.10) |
 
 Plus the DTS overlay (§5), config fragments (§6), and a post-build binary patch on
 `dot11ah.ko` (§7).
@@ -441,6 +443,53 @@ With 0018 on a Rock 3A, caps of 17 to 22 dBm toward peers at -33 to
 -42 dBm held through steady, bulk, light and idle traffic without a
 rollback. A fixed 150 Mbit/s UDP load and TCP on the same path ran the
 same capped and uncapped. No throughput gain appeared at these distances.
+### 4.9 MT7916 long range mesh modes
+
+Patches 0019 to 0053 in `kernel/patches/manet-mt7916/mt76/series`, with
+mac80211 patches 0002 to 0009, give weak mesh links more reach. They need the
+MANET WM, and every radio of a mesh needs the same band width.
+
+- **10 MHz on 2.4 GHz** (0030, 0046, 0048, 0052). The firmware tunes to 10 MHz
+  channels but never sends a real 10 MHz signal, so the driver runs the band's
+  converters, receiver and MAC timing at half speed. A small routine in the
+  firmware's memory restarts one receive block that otherwise stays deaf after
+  a broken reception. `iw` keeps showing 20 MHz. The band returns to normal
+  speed while it is a Wi-Fi uplink or an access point without a mesh. The
+  module parameter `half_clock_bands` is a bit per band, default 1 (2.4 GHz);
+  debugfs `mt76/half_clock` shows the state.
+- **Transmit mode per peer** (0025 to 0027, 0032, 0033, 0038, 0042, 0050). Each
+  mesh peer gets two streams, one stream with both antennas in step, or one
+  steered stream, whichever reaches the higher rate. `mt76/tx_align` and
+  `mt76/peer_tx_paths` show the choice.
+- **Extended range** (0045). At 10 MHz a peer that no longer hears ordinary
+  frames gets the HE extended range format with every bit sent twice.
+- **Group frames** (0041, mac80211 0008). With few peers, broadcast and
+  multicast frames go to each peer in its own mode, acknowledged.
+- **Resets** (0020 to 0023, 0036, 0039, 0040, 0043, 0044, 0049). Peers, rates,
+  packet numbers, and queues survive a full reset of the card.
+- **Radar** (0029, 0034, 0035, 0037, mac80211 0002 to 0007 and 0009). The main detector
+  starts for a foreground check, a failed start fails the check, a restart
+  begins it again, no scan leaves a radar channel, and neighbors are told
+  when radar is the reason for a move.
+- **Hotspot beside the mesh** (0051). A `manetap` access point and the mesh
+  share the 5 GHz band on one channel. 0053 locks the station table window.
+- 0047 keeps a peer that is gone from holding up the band with repeated block
+  ack requests.
+
+`mac80211.ko`, `mt76.ko`, `mt76-connac-lib.ko`, and `mt7915e.ko` must come from
+the same build.
+
+### 4.10 batman-adv route after a restart
+
+`kernel/patches/batman-adv/0001-drop-dead-route-after-restart.patch`. A radio
+that restarts continues with a new random OGM sequence number. When that number
+was lower than the old one, neighbors kept the route from before the restart
+until the 200 second purge, if its last throughput was higher than that of the
+path the radio was now heard on. That is the usual case for a radio that comes
+back over HaLow while it searches for the Wi-Fi channel. It could send but not
+receive. A sequence number that goes back by five or more now drops the old
+route.
+
 
 ## 5. DTS overlay: `dts-overlays/cm4-morse-spi.dts` (CM4 only)
 

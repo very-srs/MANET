@@ -1,0 +1,211 @@
+wifi: mt76: hold tx queues until all peers are set up again
+
+A full restart of the card gives every peer a new table entry. The send
+worker could run while the entries were still being written, on either
+band, and use one that belonged to another peer or to none. Park the
+worker for the restart and keep each band's queues closed until mac80211
+has restored that band.
+
+Return a queue that has to wait for an off-channel or resetting radio only
+after the round, so that it cannot end the turn of other radios behind the
+same wiphy, and use the wiphy the round was started for throughout.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt76.h b/drivers/net/wireless/mediatek/mt76/mt76.h
+--- a/drivers/net/wireless/mediatek/mt76/mt76.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76.h
+@@ -423,6 +423,7 @@ struct mt76_txq {
+ 	u16 agg_ssn;
+ 	bool send_bar;
+ 	bool aggr;
++	struct mt76_txq *deferred_next;
+ };
+ 
+ /* data0 */
+@@ -513,6 +514,7 @@ enum {
+ 	MT76_STATE_ROC,
+ 	MT76_STATE_PM,
+ 	MT76_STATE_WED_RESET,
++	MT76_TXQ_RECONFIG,
+ };
+ 
+ enum mt76_sta_event {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -1583,13 +1583,16 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 	if (ext_phy)
+ 		set_bit(MT76_RESET, &ext_phy->state);
+ 
+-	/* lock/unlock all queues to ensure that no tx is pending */
+-	mt76_txq_schedule_all(&dev->mphy);
+-	if (ext_phy)
+-		mt76_txq_schedule_all(ext_phy);
++	/* Park the sole scheduler before invalidating WCIDs. Channel
++	 * changes during reconfiguration can unpark it on either phy.
++	 */
++	mt76_worker_disable(&dev->mt76.tx_worker);
++	if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state))
++		set_bit(MT76_TXQ_RECONFIG, &dev->mphy.state);
++	if (ext_phy && test_bit(MT76_STATE_RUNNING, &ext_phy->state))
++		set_bit(MT76_TXQ_RECONFIG, &ext_phy->state);
+ 
+ 	/* disable all tx/rx napi */
+-	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(mdev, i) {
+ 		if (mdev->q_rx[i].ndesc)
+ 			napi_disable(&dev->mt76.napi[i]);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -134,6 +134,7 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 		cfg80211_background_cac_abort(hw->wiphy);
+ 	cfg80211_hold_main_stop_v3(hw->wiphy);
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
++	clear_bit(MT76_TXQ_RECONFIG, &phy->mt76->state);
+ 
+ 	if (phy != &dev->phy) {
+ 		mt76_connac_mcu_set_pm(&dev->mt76, phy->mt76->band_idx, 1);
+@@ -1913,6 +1914,8 @@ mt7915_reconfig_complete(struct ieee80211_hw *hw,
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 
+ 	ieee80211_wake_queues(hw);
++	if (test_and_clear_bit(MT76_TXQ_RECONFIG, &phy->mt76->state))
++		mt76_worker_schedule(&phy->dev->mt76.tx_worker);
+ 	ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+ 				     MT7915_WATCHDOG_TIME);
+ }
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7996/mac.c b/drivers/net/wireless/mediatek/mt76/mt7996/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/mac.c
+@@ -2341,11 +2341,7 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 		set_bit(MT76_RESET, &phy->mt76->state);
+ 	wake_up(&dev->mt76.mcu.wait);
+ 
+-	/* lock/unlock all queues to ensure that no tx is pending */
+-	mt7996_for_each_phy(dev, phy)
+-		mt76_txq_schedule_all(phy->mt76);
+-
+-	/* disable all tx/rx napi */
++	/* Park the TX scheduler instead of starting a concurrent round. */
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(mdev, i) {
+ 		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+diff --git a/drivers/net/wireless/mediatek/mt76/tx.c b/drivers/net/wireless/mediatek/mt76/tx.c
+--- a/drivers/net/wireless/mediatek/mt76/tx.c
++++ b/drivers/net/wireless/mediatek/mt76/tx.c
+@@ -228,6 +228,7 @@ mt76_tx_check_non_aql(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ {
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct ieee80211_sta *sta;
++	struct ieee80211_hw *hw;
+ 	int pending;
+ 	int i;
+ 
+@@ -244,11 +245,12 @@ mt76_tx_check_non_aql(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 	if (!sta || pending != MT_MAX_NON_AQL_PKT - 1)
+ 		return;
+ 
++	hw = mt76_phy_hw(dev, wcid->phy_idx);
+ 	for (i = 0; i < ARRAY_SIZE(sta->txq); i++) {
+ 		if (!sta->txq[i])
+ 			continue;
+ 
+-		ieee80211_schedule_txq(dev->hw, sta->txq[i]);
++		ieee80211_schedule_txq(hw, sta->txq[i]);
+ 	}
+ }
+ 
+@@ -560,6 +562,8 @@ static int
+ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ {
+ 	struct mt76_dev *dev = phy->dev;
++	struct ieee80211_hw *hw = phy->hw;
++	struct mt76_txq *deferred = NULL;
+ 	struct ieee80211_txq *txq;
+ 	struct mt76_txq *mtxq;
+ 	struct mt76_wcid *wcid;
+@@ -569,7 +573,7 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 	while (1) {
+ 		int n_frames = 0;
+ 
+-		txq = ieee80211_next_txq(phy->hw, qid);
++		txq = ieee80211_next_txq(hw, qid);
+ 		if (!txq)
+ 			break;
+ 
+@@ -579,11 +583,16 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 			continue;
+ 
+ 		phy = mt76_dev_phy(dev, wcid->phy_idx);
+-		/* Keep the queue on the list. The worker runs again once the
+-		 * phy is back, but nothing would put the queue back by then.
+-		 */
+ 		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel) {
+-			ieee80211_return_txq(phy->hw, txq, false);
++			/* A backlogged STA can go straight to the head and
++			 * end this round. Give other radios a turn first.
++			 */
++			if (hw->wiphy->n_radio > 1 && txq->sta) {
++				mtxq->deferred_next = deferred;
++				deferred = mtxq;
++			} else {
++				ieee80211_return_txq(hw, txq, false);
++			}
+ 			continue;
+ 		}
+ 
+@@ -596,10 +605,12 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 			if (!mt76_txq_stopped(q))
+ 				n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
+ 
+-			ieee80211_return_txq(phy->hw, txq, false);
++			ieee80211_return_txq(hw, txq, false);
+ 
+-			if (unlikely(n_frames < 0))
+-				return n_frames;
++			if (unlikely(n_frames < 0)) {
++				ret = n_frames;
++				break;
++			}
+ 			ret += n_frames;
+ 			continue;
+ 		}
+@@ -626,14 +637,24 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 		if (!mt76_txq_stopped(q))
+ 			n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
+ 
+-		ieee80211_return_txq(phy->hw, txq, false);
++		ieee80211_return_txq(hw, txq, false);
+ 
+-		if (unlikely(n_frames < 0))
+-			return n_frames;
++		if (unlikely(n_frames < 0)) {
++			ret = n_frames;
++			break;
++		}
+ 
+ 		ret += n_frames;
+ 	}
+ 
++	/* Still in the same round and RCU read-side critical section. */
++	while (deferred) {
++		mtxq = deferred;
++		deferred = mtxq->deferred_next;
++		mtxq->deferred_next = NULL;
++		ieee80211_return_txq(hw, mtxq_to_txq(mtxq), false);
++	}
++
+ 	return ret;
+ }
+ 
+@@ -748,6 +769,10 @@ void mt76_txq_schedule_all(struct mt76_phy *phy)
+ 	struct mt76_phy *main_phy = &phy->dev->phy;
+ 	int i;
+ 
++	/* A full restart can change WCID assignments on either phy. */
++	if (test_bit(MT76_TXQ_RECONFIG, &phy->state))
++		return;
++
+ 	mt76_txq_schedule_pending(phy);
+ 
+ 	if (phy != main_phy && phy->hw == main_phy->hw)

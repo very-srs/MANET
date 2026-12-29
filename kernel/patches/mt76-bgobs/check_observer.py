@@ -105,7 +105,7 @@ struct mt76_phy {
     struct cfg80211_chan_def chandef; struct ieee80211_hw *hw;
 };
 struct mt76_dev { int mutex; int region; struct mt76_phy phy, *phys[2]; };
-struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; };
+struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; struct { bool on; } half; };
 '''
 
 shim += '\n'.join(struct('mt7915.h', x) for x in ('mt7915_ipi_sample', 'mt7915_bg_scan'))
@@ -113,6 +113,7 @@ shim += '\n'.join(struct('mcu.h', x) for x in ('mt7915_mcu_ipi_req', 'mt7915_mcu
 shim += r'''
 struct mt7915_dev {
     struct mt76_dev mt76; struct mt76_phy mphy;
+    struct work_struct reset_work;
     struct { bool restart, hw_full_reset; } recovery;
     struct mt7915_bg_scan bg_scan; struct mt7915_phy *rdd2_phy;
     bool background_rx_reserved; unsigned hw_pattern;
@@ -212,6 +213,8 @@ struct sk_buff { unsigned char *data; size_t len; };
 #define MCU_CMD(x) MCU_CMD_##x
 #define dev_err(...) ((void)0)
 #define wake_up(...) ((void)0)
+static struct work_struct *current_work(void) { return NULL; }
+static void mt7915_request_full_reset(struct mt7915_dev *d) { d->recovery.restart = true; }
 #define queue_work(...) ((void)0)
 struct mt76_connac2_mcu_rxd {
     __le32 rxd[6]; __le16 len, pkt_type_id;
@@ -335,7 +338,7 @@ int main(void) {
     struct wiphy w={}; struct ieee80211_hw hw={&w};
     struct mt76_channel_state channel={};
     struct mt76_phy m={.chan_state=&channel,.band_idx=1,.state=1UL<<MT76_STATE_RUNNING,.antenna_mask=3,.hw=&hw};
-    struct mt7915_phy p={&d,&m};
+    struct mt7915_phy p={.dev=&d,.mt76=&m};
     struct mt7915_bg_scan *s=&d.bg_scan;
     struct seq_file output={.private=&p, .out=fopen(getenv("OBSERVER_JSON_PATH"),"w")};
     assert(output.out);

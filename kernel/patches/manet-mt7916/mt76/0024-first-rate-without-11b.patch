@@ -1,0 +1,71 @@
+wifi: mt76: mt7915: no 11b rate for peers without 11b
+
+Until a block ack session is up, the firmware sends data at 1 Mbit/s 11b on
+2.4 GHz, even to a peer that announces no 11b rates. Use 6 Mbit/s for these
+peers, as the firmware does on 5 GHz.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1497,6 +1497,51 @@ mt7915_mcu_set_spe_idx(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 					      RATE_PARAM_SPE_UPDATE);
+ }
+ 
++/* Until a block ack session is up the hardware sends data at the rates in
++ * the station table. The firmware fills those by band alone: 1 Mbit/s 11b
++ * on 2.4 GHz, even for a peer without 11b rates. Such a peer gets 6 Mbit/s,
++ * the rate the firmware itself uses on 5 GHz. Must follow every rebuild of
++ * the rate records, as each writes the table again.
++ */
++static int mt7915_mcu_set_first_rate(struct mt7915_dev *dev,
++				     struct ieee80211_vif *vif,
++				     struct ieee80211_sta *sta)
++{
++#define MT_WTBL_TAG_RATE	18
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	enum nl80211_band band = mvif->phy->mt76->chandef.chan->band;
++	u32 rates = sta->deflink.supp_rates[band] &
++		    mvif->bitrate_mask.control[band].legacy;
++	struct wtbl_req_hdr *hdr;
++	struct sk_buff *skb = NULL;
++	struct {
++		__le16 tag;
++		__le16 len;
++		__le16 rate[8];
++	} __packed *req;
++	int i;
++
++	/* bits 0 to 3 are the 11b rates, bit 4 is 6 Mbit/s */
++	if (!is_mt7916(&dev->mt76) || band != NL80211_BAND_2GHZ ||
++	    rates & GENMASK(3, 0) || !(rates & BIT(4)))
++		return 0;
++
++	hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, &msta->wcid, WTBL_SET,
++					     NULL, &skb);
++	if (IS_ERR(hdr))
++		return PTR_ERR(hdr);
++
++	req = (void *)mt76_connac_mcu_add_nested_tlv(skb, MT_WTBL_TAG_RATE,
++						     sizeof(*req), hdr, NULL);
++	for (i = 0; i < ARRAY_SIZE(req->rate); i++)
++		req->rate[i] = cpu_to_le16(FIELD_PREP(MT_TX_RATE_MODE,
++						      MT_PHY_TYPE_OFDM) | 0xb);
++
++	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				     MCU_EXT_CMD(WTBL_UPDATE), true);
++}
++
+ /* Apply the peer's tx_paths mode. The rate records built from the mode
+  * carry its stream and STBC limits; rebuilding them restores the
+  * firmware's default SPE. rebuild = true makes a complete transaction,
+@@ -1527,6 +1572,9 @@ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 						     RATE_PARAM_SPE_UPDATE);
+ 	}
+ 
++	if (!ret)
++		ret = mt7915_mcu_set_first_rate(dev, vif, sta);
++
+ 	if (ret) {
+ 		msta->tx_paths_failed = true;
+ 		dev_warn_ratelimited(dev->mt76.dev,

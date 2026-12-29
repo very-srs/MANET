@@ -1,0 +1,581 @@
+wifi: mt76: mt7915: put both antennas in step for one-stream peers
+
+The card shifts its antennas against each other, which avoids nulls but
+gives no gain. In step they add up at the receiver if the phase is right.
+Measure which of two opposite phases suits the peers of a band and keep it.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+@@ -3,7 +3,7 @@
+ obj-$(CONFIG_MT7915E) += mt7915e.o
+ 
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+-	     debugfs.o bgscan.o tmr.o mmio.o tmr_trace.o power.o
++	     debugfs.o bgscan.o tmr.o mmio.o tmr_trace.o power.o align.o
+ 
+ CFLAGS_tmr_trace.o := -I$(src)
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/align.c b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: ISC
++/* Phase between the two transmit antennas for peers in the joint mode.
++ *
++ * One stream leaves both antennas. The card normally shifts them against
++ * each other, which avoids nulls but gives no gain. In step they add up at
++ * the receiver, if the phase between them is right. Of two phases, half a
++ * turn apart, one is always usable. Which one depends on position and
++ * surroundings and changes whenever a radio is moved, so it is measured
++ * again and again: the acknowledged share of the frames to joint peers is
++ * compared in short alternating windows.
++ *
++ * Only the data part of a frame is put in step. Preambles keep their shift,
++ * and two-stream peers are not affected by the phase.
++ */
++#include "mt7915.h"
++
++#define ALIGN_BAND(_phy)	((_phy)->mt76->band_idx * 0x100000)
++#define ALIGN_SHIFT(_phy)	(0x830ab004 + ALIGN_BAND(_phy))
++#define ALIGN_SHIFT_OFF		BIT(4)
++#define ALIGN_TURN(_phy)	(0x8301d030 + ALIGN_BAND(_phy))
++#define ALIGN_TURN_HALF		BIT(1)
++#define ALIGN_STATE(_phy)	(0x83081040 + ALIGN_BAND(_phy))
++#define ALIGN_STATE_BUSY	0xf9
++
++#define ALIGN_HOLD_MIN		(HZ / 2)
++#define ALIGN_HOLD_MAX		(2 * HZ)
++#define ALIGN_LOSS_WAIT		(HZ / 5)
++#define ALIGN_WINDOWS		10
++
++struct mt7915_align_scan {
++	struct mt7915_phy *phy;
++	bool found;
++};
++
++static bool mt7915_align_ready(struct mt7915_phy *phy)
++{
++	return !phy->mt76->offchannel &&
++	       test_bit(MT76_STATE_RUNNING, &phy->mt76->state) &&
++	       !test_bit(MT76_RESET, &phy->mt76->state) &&
++	       !test_bit(MT76_MCU_RESET, &phy->dev->mphy.state);
++}
++
++static void mt7915_align_peer(void *data, struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_align_scan *scan = data;
++
++	if (msta->vif->phy == scan->phy && msta->wcid.sta &&
++	    READ_ONCE(msta->tx_paths) == MT7915_TX_PATHS_JOINT &&
++	    !READ_ONCE(msta->tx_paths_failed))
++		scan->found = true;
++}
++
++/* The band's own totals. The firmware leaves the retry counts in its
++ * transmit reports at zero, so there are no usable counts per peer. Frames
++ * to two-stream peers are in here too. They add noise, but neither phase
++ * suits them better.
++ */
++static struct mt7915_align_count mt7915_align_count(struct mt7915_phy *phy)
++{
++	lockdep_assert_held(&phy->dev->mt76.mutex);
++	mt7915_mac_update_tx_mib(phy);
++
++	return (struct mt7915_align_count) {
++		.bundles = phy->mib.tx_ampdu_cnt,
++		.tried = phy->mib.tx_mpdu_attempts_cnt,
++		.acked = phy->mib.tx_mpdu_success_cnt,
++	};
++}
++
++/* Counted since an earlier snapshot. False if that makes no sense. */
++static bool mt7915_align_since(struct mt7915_align_count now,
++			       struct mt7915_align_count from,
++			       struct mt7915_align_count *got)
++{
++	got->bundles = now.bundles - from.bundles;
++	got->tried = now.tried - from.tried;
++	got->acked = now.acked - from.acked;
++
++	return got->bundles < BIT(16) && got->tried < BIT(16) &&
++	       got->acked < BIT(16);
++}
++
++static void mt7915_align_turn(struct mt7915_phy *phy, bool turned)
++{
++	struct mt7915_dev *dev = phy->dev;
++	int i;
++
++	/* not inside a frame if possible, but never wait longer than one */
++	for (i = 0; i < 40; i++) {
++		if (mt76_rr(dev, ALIGN_STATE(phy)) >> 24 != ALIGN_STATE_BUSY)
++			break;
++		usleep_range(100, 200);
++	}
++	if (mt7915_align_ready(phy))
++		mt76_rmw(dev, ALIGN_TURN(phy), ALIGN_TURN_HALF,
++			 turned ? ALIGN_TURN_HALF : 0);
++}
++
++/* 1: the other phase is better, -1: worse, 0: not clear. Clear is more than
++ * 4 points of acknowledged share and more than 1.7 standard deviations. The
++ * frames of a bundle are lost together: a bundle counts as three independent
++ * trials, whatever its size.
++ */
++static int mt7915_align_compare(const struct mt7915_align_count *c)
++{
++	u32 tried = c[0].tried + c[1].tried, share;
++	s32 d;
++
++	if (min(c[0].bundles, c[1].bundles) < 3 || !c[0].tried || !c[1].tried)
++		return 0;
++
++	d = (s32)div_u64((u64)c[1].acked << 10, c[1].tried) -
++	    (s32)div_u64((u64)c[0].acked << 10, c[0].tried);
++	share = div_u64((u64)(c[0].acked + c[1].acked) << 10, tried);
++	if (abs(d) <= 41 ||
++	    (u64)(d * d) * c[0].bundles * c[1].bundles <=
++	    div_u64(289ULL * share * (1024 - share) *
++		    (c[0].bundles + c[1].bundles), 300))
++		return 0;
++
++	return d > 0 ? 1 : -1;
++}
++
++/* Whatever was measured so far no longer applies: other channel, other peers
++ * or modes, restart. A running look notices and gives up.
++ */
++void mt7915_align_invalidate(struct mt7915_phy *phy)
++{
++	struct mt7915_align *al = &phy->align;
++
++	lockdep_assert_held(&phy->dev->mt76.mutex);
++
++	al->serial++;
++	al->counting = false;
++	al->hold = ALIGN_HOLD_MIN;
++	al->next = jiffies;
++	al->loss = jiffies;
++}
++
++/* One look. The mutex covers every register access and the result, not the
++ * waiting in between.
++ */
++void mt7915_align_work(struct work_struct *work)
++{
++	struct mt7915_align *al = container_of(work, struct mt7915_align, work);
++	struct mt7915_phy *phy = container_of(al, struct mt7915_phy, align);
++	struct mutex *lock = &phy->dev->mt76.mutex;
++	struct mt7915_align_count c[2] = {}, from, got = {};
++	int i, k, side, result = 0;
++	u32 serial;
++
++	mutex_lock(lock);
++	serial = al->serial;
++	if (al->mode != MT7915_ALIGN_AUTO)
++		goto out;
++
++	for (i = 0; i < ALIGN_WINDOWS; i++) {
++		if (serial != al->serial || !mt7915_align_ready(phy))
++			goto out;
++
++		/* A B B A, so that a steady change favours neither */
++		side = (i ^ (i >> 1) ^ al->looks) & 1;
++		mt7915_align_turn(phy, al->turned ^ side);
++		mutex_unlock(lock);
++		usleep_range(1000, 2000);
++		mutex_lock(lock);
++		if (serial != al->serial || !mt7915_align_ready(phy))
++			goto out;
++
++		from = mt7915_align_count(phy);
++		for (k = 0; k < 3; k++) {
++			mutex_unlock(lock);
++			msleep(20);
++			mutex_lock(lock);
++			if (serial != al->serial || !mt7915_align_ready(phy))
++				goto out;
++			if (!mt7915_align_since(mt7915_align_count(phy), from,
++						&got))
++				goto out;
++			if (got.bundles >= 3)
++				break;
++		}
++		c[side].bundles += got.bundles;
++		c[side].tried += got.tried;
++		/* read one after the other, so a few more can be acknowledged */
++		c[side].acked += min(got.acked, got.tried);
++		if (!(i & 1))
++			continue;
++
++		result = mt7915_align_compare(c);
++		if (result || (i >= 3 && c[0].bundles + c[1].bundles < 4))
++			break;
++	}
++
++	if (result > 0) {
++		al->turned = !al->turned;
++		al->changes++;
++		al->hold = ALIGN_HOLD_MIN;
++	} else {
++		al->hold = min_t(unsigned long, al->hold * 2, ALIGN_HOLD_MAX);
++	}
++	al->looks++;
++	memcpy(al->last, c, sizeof(c));
++	al->next = jiffies + al->hold;
++	al->loss = jiffies + ALIGN_LOSS_WAIT;
++out:
++	/* after a change underneath, the next tick sets what applies then */
++	if (serial == al->serial && mt7915_align_ready(phy))
++		mt7915_align_turn(phy, al->turned);
++	al->counting = false;
++	mutex_unlock(lock);
++}
++
++/* From mac_work, every 100 ms with dev->mt76.mutex held */
++void mt7915_align_tick(struct mt7915_phy *phy)
++{
++	struct mt7915_align *al = &phy->align;
++	struct mt7915_align_scan scan = { .phy = phy };
++	struct mt7915_align_count now, got;
++	struct mt7915_dev *dev = phy->dev;
++	bool on = al->mode != MT7915_ALIGN_OFF, sane;
++
++	if ((!on && !al->active) || work_busy(&al->work) ||
++	    !mt7915_align_ready(phy))
++		return;
++
++	if (al->mode == MT7915_ALIGN_AUTO) {
++		ieee80211_iterate_stations_atomic(phy->mt76->hw,
++						  mt7915_align_peer, &scan);
++		on = scan.found;
++		if (!on && !al->active)
++			return;
++	}
++
++	/* the firmware may have written the registers since the last pass */
++	mt76_rmw(dev, ALIGN_SHIFT(phy), ALIGN_SHIFT_OFF,
++		 on ? ALIGN_SHIFT_OFF : 0);
++	if (al->mode != MT7915_ALIGN_AUTO)
++		al->turned = al->mode == MT7915_ALIGN_TURNED;
++	mt76_rmw(dev, ALIGN_TURN(phy), ALIGN_TURN_HALF,
++		 on && al->turned ? ALIGN_TURN_HALF : 0);
++	al->active = on;
++	if (al->mode != MT7915_ALIGN_AUTO || !on)
++		return;
++
++	now = mt7915_align_count(phy);
++	sane = mt7915_align_since(now, al->seen, &got) && al->counting;
++	al->seen = now;
++	if (!sane) {
++		al->counting = true;
++		al->waiting = 0;
++		return;
++	}
++	al->waiting += got.bundles;
++	if (al->waiting < 4)
++		return;
++
++	/* time for a look, or most frames of the last 100 ms were lost */
++	if (time_after_eq(jiffies, al->next) ||
++	    (got.bundles >= 2 && got.acked * 5 < got.tried * 2 &&
++	     time_after_eq(jiffies, al->loss))) {
++		al->waiting = 0;
++		queue_work(system_unbound_wq, &al->work);
++	}
++}
++
++void mt7915_align_init(struct mt7915_phy *phy)
++{
++	INIT_WORK(&phy->align.work, mt7915_align_work);
++	phy->align.hold = ALIGN_HOLD_MIN;
++	phy->align.next = jiffies;
++	phy->align.loss = jiffies;
++}
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -869,6 +869,75 @@ mt7915_sta_hw_queue_read(void *data, struct ieee80211_sta *sta)
+ 	}
+ }
+ 
++static const char * const mt7915_align_names[] = {
++	[MT7915_ALIGN_OFF] = "off",
++	[MT7915_ALIGN_NORMAL] = "normal",
++	[MT7915_ALIGN_TURNED] = "turned",
++	[MT7915_ALIGN_AUTO] = "auto",
++};
++
++/* Phase of the transmit antennas on this band: "<off|normal|turned|auto>".
++ * Takes effect within 100 ms. auto acts only while there are joint peers.
++ */
++static ssize_t mt7915_tx_align_set(struct file *file,
++				   const char __user *user_buf,
++				   size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	char buf[16];
++	int mode;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	mode = sysfs_match_string(mt7915_align_names, buf);
++	if (mode < 0)
++		return mode;
++	if (mode != MT7915_ALIGN_OFF && !is_mt7916(&phy->dev->mt76))
++		return -EOPNOTSUPP;
++
++	mutex_lock(&phy->dev->mt76.mutex);
++	if (phy->align.mode != mode) {
++		mt7915_align_invalidate(phy);
++		phy->align.mode = mode;
++	}
++	mutex_unlock(&phy->dev->mt76.mutex);
++
++	return count;
++}
++
++static ssize_t mt7915_tx_align_get(struct file *file, char __user *user_buf,
++				   size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	struct mt7915_align *al = &phy->align;
++	char buf[192];
++	int len;
++
++	mutex_lock(&phy->dev->mt76.mutex);
++	len = scnprintf(buf, sizeof(buf),
++			"%s %s phase=%s looks=%u changes=%u hold_ms=%u last=%u/%u other=%u/%u\n",
++			mt7915_align_names[al->mode],
++			al->active ? "active" : "idle",
++			al->turned ? "turned" : "normal", al->looks, al->changes,
++			jiffies_to_msecs(al->hold), al->last[0].acked,
++			al->last[0].tried, al->last[1].acked, al->last[1].tried);
++	mutex_unlock(&phy->dev->mt76.mutex);
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static const struct file_operations fops_tx_align = {
++	.write = mt7915_tx_align_set,
++	.read = mt7915_tx_align_get,
++	.open = simple_open,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
+ static const char * const mt7915_tx_paths_names[] = {
+ 	[MT7915_TX_PATHS_FULL] = "full",
+ 	[MT7915_TX_PATHS_DUAL] = "dual",
+@@ -1738,6 +1807,7 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
+ 	}
+ 	debugfs_create_file("muru_debug", 0600, dir, dev, &fops_muru_debug);
+ 	debugfs_create_file("peer_tx_paths", 0600, dir, phy, &fops_peer_tx_paths);
++	debugfs_create_file("tx_align", 0600, dir, phy, &fops_tx_align);
+ 	debugfs_create_file("muru_stats", 0400, dir, phy,
+ 			    &mt7915_muru_stats_fops);
+ 	debugfs_create_file("hw-queues", 0400, dir, phy,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/init.c b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+@@ -709,6 +709,7 @@ mt7915_register_ext_phy(struct mt7915_dev *dev, struct mt7915_phy *phy)
+ 	int ret;
+ 
+ 	INIT_DELAYED_WORK(&mphy->mac_work, mt7915_mac_work);
++	mt7915_align_init(phy);
+ 
+ 	mt7915_eeprom_parse_hw_cap(dev, phy);
+ 
+@@ -1264,6 +1265,7 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	mt7915_bg_scan_init(dev);
+ 	INIT_WORK(&dev->rc_work, mt7915_mac_sta_rc_work);
+ 	INIT_DELAYED_WORK(&dev->mphy.mac_work, mt7915_mac_work);
++	mt7915_align_init(&dev->phy);
+ 	INIT_LIST_HEAD(&dev->sta_rc_list);
+ 	INIT_LIST_HEAD(&dev->twt_list);
+ 	dev->tmr_spe = -1;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -1385,6 +1385,8 @@ void mt7915_mac_reset_counters(struct mt7915_phy *phy)
+ 		 MT_WF_RMAC_MIB_RXTIME_CLR);
+ 
+ 	mt7915_mcu_get_chan_mib_info(phy, true);
++
++	mt7915_align_invalidate(phy);
+ }
+ 
+ void mt7915_mac_set_timing(struct mt7915_phy *phy)
+@@ -1703,8 +1705,11 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ 		ieee80211_stop_queues(ext_phy->hw);
+ 
+ 	cancel_delayed_work_sync(&dev->mphy.mac_work);
+-	if (ext_phy)
++	cancel_work_sync(&dev->phy.align.work);
++	if (ext_phy) {
+ 		cancel_delayed_work_sync(&ext_phy->mac_work);
++		cancel_work_sync(&((struct mt7915_phy *)ext_phy->priv)->align.work);
++	}
+ 
+ 	mt76_abort_scan(&dev->mt76);
+ 
+@@ -1803,9 +1808,11 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	wake_up(&dev->mt76.mcu.wait);
+ 	cancel_delayed_work_sync(&dev->mphy.mac_work);
++	cancel_work_sync(&dev->phy.align.work);
+ 	if (phy2) {
+ 		set_bit(MT76_RESET, &phy2->mt76->state);
+ 		cancel_delayed_work_sync(&phy2->mt76->mac_work);
++		cancel_work_sync(&phy2->align.work);
+ 	}
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+@@ -1976,6 +1983,28 @@ void mt7915_reset(struct mt7915_dev *dev)
+ 	wake_up(&dev->reset_wait);
+ }
+ 
++/* Bundles, frames tried and frames acknowledged. The counters clear on read. */
++void mt7915_mac_update_tx_mib(struct mt7915_phy *phy)
++{
++	struct mt76_mib_stats *mib = &phy->mib;
++	struct mt7915_dev *dev = phy->dev;
++	u8 band = phy->mt76->band_idx;
++	u32 cnt;
++
++	cnt = mt76_rr(dev, MT_MIB_SDR12(band));
++	mib->tx_ampdu_cnt += cnt;
++
++	cnt = mt76_rr(dev, MT_MIB_SDR14(band));
++	mib->tx_mpdu_attempts_cnt += is_mt7915(&dev->mt76) ?
++		FIELD_GET(MT_MIB_SDR14_TX_MPDU_ATTEMPTS_CNT_MASK, cnt) :
++		FIELD_GET(MT_MIB_SDR14_TX_MPDU_ATTEMPTS_CNT_MASK_MT7916, cnt);
++
++	cnt = mt76_rr(dev, MT_MIB_SDR15(band));
++	mib->tx_mpdu_success_cnt += is_mt7915(&dev->mt76) ?
++		FIELD_GET(MT_MIB_SDR15_TX_MPDU_SUCCESS_CNT_MASK, cnt) :
++		FIELD_GET(MT_MIB_SDR15_TX_MPDU_SUCCESS_CNT_MASK_MT7916, cnt);
++}
++
+ void mt7915_mac_update_stats(struct mt7915_phy *phy)
+ {
+ 	struct mt76_mib_stats *mib = &phy->mib;
+@@ -2015,23 +2044,12 @@ void mt7915_mac_update_stats(struct mt7915_phy *phy)
+ 	mib->rx_len_mismatch_cnt +=
+ 		FIELD_GET(MT_MIB_SDR11_RX_LEN_MISMATCH_CNT_MASK, cnt);
+ 
+-	cnt = mt76_rr(dev, MT_MIB_SDR12(band));
+-	mib->tx_ampdu_cnt += cnt;
++	mt7915_mac_update_tx_mib(phy);
+ 
+ 	cnt = mt76_rr(dev, MT_MIB_SDR13(band));
+ 	mib->tx_stop_q_empty_cnt +=
+ 		FIELD_GET(MT_MIB_SDR13_TX_STOP_Q_EMPTY_CNT_MASK, cnt);
+ 
+-	cnt = mt76_rr(dev, MT_MIB_SDR14(band));
+-	mib->tx_mpdu_attempts_cnt += is_mt7915(&dev->mt76) ?
+-		FIELD_GET(MT_MIB_SDR14_TX_MPDU_ATTEMPTS_CNT_MASK, cnt) :
+-		FIELD_GET(MT_MIB_SDR14_TX_MPDU_ATTEMPTS_CNT_MASK_MT7916, cnt);
+-
+-	cnt = mt76_rr(dev, MT_MIB_SDR15(band));
+-	mib->tx_mpdu_success_cnt += is_mt7915(&dev->mt76) ?
+-		FIELD_GET(MT_MIB_SDR15_TX_MPDU_SUCCESS_CNT_MASK, cnt) :
+-		FIELD_GET(MT_MIB_SDR15_TX_MPDU_SUCCESS_CNT_MASK_MT7916, cnt);
+-
+ 	cnt = mt76_rr(dev, MT_MIB_SDR16(band));
+ 	mib->primary_cca_busy_time +=
+ 		FIELD_GET(MT_MIB_SDR16_PRIMARY_CCA_BUSY_TIME_MASK, cnt);
+@@ -2415,6 +2433,7 @@ void mt7915_mac_work(struct work_struct *work)
+ 	}
+ 	/* Guard/disable cleanup runs on every watchdog pass, including stock WM. */
+ 	mt7915_power_work(phy);
++	mt7915_align_tick(phy);
+ 
+ 	mutex_unlock(&mphy->dev->mutex);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -123,6 +123,10 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 	atomic_cmpxchg(&dev->tmr_probe_busy, 1, 2);
+ 
+ 	cancel_delayed_work_sync(&phy->mt76->mac_work);
++	mutex_lock(&dev->mt76.mutex);
++	mt7915_align_invalidate(phy);
++	mutex_unlock(&dev->mt76.mutex);
++	cancel_work_sync(&phy->align.work);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1555,6 +1555,7 @@ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	int ret = 0;
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
++	mt7915_align_invalidate(msta->vif->phy);
+ 	mt7915_power_invalidate(dev, sta);
+ 
+ 	if (rebuild)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -165,6 +165,30 @@ struct mt7915_peer_power {
+ 	bool ready, dirty, qualified;
+ };
+ 
++enum mt7915_align_mode {
++	MT7915_ALIGN_OFF,	/* as shipped */
++	MT7915_ALIGN_NORMAL,	/* antennas in step */
++	MT7915_ALIGN_TURNED,	/* in step, the second one half a turn on */
++	MT7915_ALIGN_AUTO,	/* the better of the two for the joint peers */
++};
++
++struct mt7915_align_count {
++	u32 bundles, tried, acked;
++};
++
++struct mt7915_align {
++	struct work_struct work; /* one look; the rest under mt76.mutex */
++	unsigned long hold, next, loss;
++	struct mt7915_align_count seen;
++	struct mt7915_align_count last[2]; /* last look: the phase in use, the other */
++	u32 waiting; /* bundles since the last look */
++	u32 looks, changes;
++	u8 mode; /* enum mt7915_align_mode */
++	bool active, turned;
++	bool counting; /* seen holds a snapshot of the present state */
++	u32 serial; /* changes whenever earlier counts stop to apply */
++};
++
+ struct mt7915_sta {
+ 	struct mt76_wcid wcid; /* must be first */
+ 
+@@ -305,6 +329,7 @@ struct mt7915_phy {
+ #endif
+ 
+ 	u8 tx_paths_tick; /* mac_work runs between policy passes */
++	struct mt7915_align align;
+ 	u16 power_cursor; /* round-robin WCID for bounded power transactions */
+ 	bool power_active; /* enabled previously, or automatic cleanup remains */
+ };
+@@ -640,6 +665,11 @@ int mt7915_mcu_add_obss_spr(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd);
+ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			     struct ieee80211_sta *sta, bool changed);
++void mt7915_align_invalidate(struct mt7915_phy *phy);
++void mt7915_align_init(struct mt7915_phy *phy);
++void mt7915_align_work(struct work_struct *work);
++void mt7915_align_tick(struct mt7915_phy *phy);
++void mt7915_mac_update_tx_mib(struct mt7915_phy *phy);
+ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, bool rebuild);
+ int mt7915_set_sta_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,

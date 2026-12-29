@@ -1,0 +1,29 @@
+Choose the best transmit mode for each mesh peer by default
+
+Two streams, one stream in step or one steered stream, whichever is fastest
+to the peer. Without the MANET WM firmware peers stay with two streams.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/align.c b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/align.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+@@ -18,7 +18,7 @@
+  */
+ #include "mt7915.h"
+ 
+-static bool tx_align_auto;
++static bool tx_align_auto = true;
+ module_param(tx_align_auto, bool, 0444);
+ MODULE_PARM_DESC(tx_align_auto,
+ 		 "Start with tx_align auto: one stream in step for mesh peers where that is faster");
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/init.c b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+@@ -12,7 +12,7 @@
+ #include "coredump.h"
+ #include "eeprom.h"
+ 
+-bool mt7915_mesh_bf;
++bool mt7915_mesh_bf = true;
+ static unsigned int mesh_group_unicast = 4;
+ module_param(mesh_group_unicast, uint, 0444);
+ MODULE_PARM_DESC(mesh_group_unicast,

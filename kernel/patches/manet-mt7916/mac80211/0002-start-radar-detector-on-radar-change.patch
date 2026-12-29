@@ -1,0 +1,33 @@
+wifi: mac80211: start the radar detector when radar detection is added
+
+A new channel context starts without radar detection, which is only added
+once the link uses it. The channel is the same by then, so the driver was
+not told and never started its detector.
+
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -300,10 +300,22 @@ void ieee80211_emulate_change_chanctx(struct ieee80211_hw *hw,
+ 				      u32 changed)
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
++	u32 conf_changed;
+ 
+ 	local->hw.conf.radar_enabled = ctx->radar_enabled;
+ 
+-	_ieee80211_hw_conf_chan(local, ctx);
++	if (!local->open_count)
++		return;
++
++	/* A new context starts without radar detection, which is only added
++	 * once the link uses it. The channel is the same then, but the driver
++	 * has to start its detector.
++	 */
++	conf_changed = ieee80211_calc_hw_conf_chan(local, ctx);
++	if (changed & IEEE80211_CHANCTX_CHANGE_RADAR)
++		conf_changed |= IEEE80211_CONF_CHANGE_CHANNEL;
++	if (conf_changed)
++		drv_config(local, -1, conf_changed);
+ }
+ EXPORT_SYMBOL(ieee80211_emulate_change_chanctx);
+ 

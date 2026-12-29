@@ -66,26 +66,30 @@ typedef uint64_t u64;
 #define NL80211_EXT_FEATURE_RADAR_BACKGROUND 0
 #define MCU_EXT_CMD(x) (x)
 #define SET_RX_PATH 0x4e
+#define MT76_MCU_RESET 3
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define IS_ENABLED(x) (debugfs_enabled)
 #define lockdep_assert_held(x) assert(*(x) == 1)
 struct wiphy { bool feature; };
 struct mt7915_phy;
 struct ieee80211_hw { struct wiphy *wiphy; struct mt7915_phy *phy; };
-struct ieee80211_vif { int type; };
 struct ieee80211_channel { int band, flags; };
 struct cfg80211_chan_def { int width; struct ieee80211_channel *chan; };
 struct device { bool *of_node; };
 struct mt76_dev { int mutex, region; struct { u8 *data; } eeprom; struct device *dev; };
 struct mt76_phy { unsigned long state; bool offchannel; int band_idx, antenna_mask;
  u16 chainmask; struct cfg80211_chan_def chandef; struct ieee80211_hw *hw; };
-struct mt7915_dev { struct mt76_dev mt76; int chainshift, chainmask;
+struct mt7915_dev { struct mt76_dev mt76;
+ struct mt76_phy mphy;
+ struct { bool restart; } recovery;
+ int chainshift, chainmask;
  bool ibf, background_rx_reserved, rx_probe_failed;
  struct mt7915_phy *rdd2_phy; struct cfg80211_chan_def rdd2_chandef;
  struct { bool dirty, borrowed, cac_attempted; } bg_scan;
  u32 rx_probe_count; u64 rx_probe_at_us, rx_probe_pause_us;
  int rx_probe_error, rx_probe_restore_error; };
-struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; };
+struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; struct { bool on; } half; };
 static int chip = 0x7906, mode = NL80211_IFTYPE_MESH_POINT, starts, stops, holds;
 static bool debugfs_enabled = true;
 static u64 now = 100000000000;
@@ -98,10 +102,7 @@ static int mt7915_mcu_set_mac(struct mt7915_dev *d, int b, bool tx, bool rx) { r
 static int mt7915_mcu_set_chan_info(struct mt7915_phy *p, int cmd) { return 0; }
 static void ieee80211_stop_queues(void *hw) {}
 static void ieee80211_wake_queues(void *hw) {}
-static void ieee80211_iterate_active_interfaces_atomic(void *hw, int flags,
- void (*f)(void *, u8 *, struct ieee80211_vif *), void *data) {
- struct ieee80211_vif vif = { .type = mode }; f(data, NULL, &vif);
-}
+''' + Path(__file__).with_name('rxprobe_fixture.h').read_text() + r'''
 static int mt7915_mcu_get_eeprom(struct mt7915_dev *d, int offset, u8 *buf) {
  memcpy(buf, d->mt76.eeprom.data + (offset & ~15), 16); return 0;
 }

@@ -1,0 +1,17 @@
+wifi: mt76: mt7915: accept OFDM rates of peers with few rates
+
+A 2.4 GHz peer counted as an OFDM peer only if it had more than four rates.
+Look at the rates themselves instead.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1805,7 +1805,7 @@ mt7915_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7915_dev *dev,
+ 			ra->supp_mode = MODE_CCK;
+ 			ra->supp_cck_rate = supp_rate & GENMASK(3, 0);
+ 
+-			if (ra->rate_len > 4) {
++			if (supp_rate & GENMASK(11, 4)) {
+ 				ra->supp_mode |= MODE_OFDM;
+ 				ra->supp_ofdm_rate = supp_rate >> 4;
+ 			}

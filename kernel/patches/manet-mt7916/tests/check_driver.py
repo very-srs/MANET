@@ -19,20 +19,25 @@ head = r'''
 #define MT_BAND1 1
 #define NL80211_DFS_UNSET 0
 #define IEEE80211_CHAN_RADAR 1
+#define MT76_MCU_RESET 3
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 struct ieee80211_channel { int flags; };
 struct cfg80211_chan_def { struct ieee80211_channel *chan; };
 struct mt7915_phy;
 struct ieee80211_hw { struct mt7915_phy *phy; void *wiphy; };
-struct mt76_phy { int band_idx, chainmask; struct ieee80211_hw *hw; };
+struct mt76_phy { unsigned long state; int band_idx, chainmask; struct ieee80211_hw *hw; };
 struct mt7915_dev {
+ struct mt76_phy mphy;
+ struct { bool restart; } recovery;
  struct { int mutex, region; } mt76;
  bool background_rx_reserved, rx_probe_failed;
  struct { bool dirty, borrowed, cac_attempted; } bg_scan;
  struct mt7915_phy *rdd2_phy;
  struct cfg80211_chan_def rdd2_chandef;
 };
-struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; };
+struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; struct { bool on; } half; };
+static bool test_bit(int bit, unsigned long *s) { return (*s & (1UL << bit)) != 0; }
 static int starts, stops, fail_start, fail_stop, aborts;
 static bool mt7915_eeprom_can_reserve_background_radar(struct mt7915_phy *p) { return true; }
 static void mt7915_hold_start(struct mt7915_phy *p) {}
@@ -57,6 +62,14 @@ int main(void) {
  struct ieee80211_channel channel={.flags=1};
  struct cfg80211_chan_def ch={.chan=&channel};
  hw.phy=&phy;
+ phy.half.on=true;
+ assert(mt7915_set_radar_background(&hw,&ch)==-EBUSY);
+ phy.half.on=false; dev.recovery.restart=true;
+ assert(mt7915_set_radar_background(&hw,&ch)==-EBUSY);
+ dev.recovery.restart=false; dev.mphy.state=1UL<<MT76_MCU_RESET;
+ assert(mt7915_set_radar_background(&hw,&ch)==-EBUSY);
+ assert(!starts && !dev.rdd2_phy && !dev.bg_scan.cac_attempted);
+ dev.mphy.state=0;
  assert(!mt7915_set_radar_background(&hw,&ch));
  assert(starts==1 && stops==0 && dev.rdd2_phy==&phy && dev.bg_scan.cac_attempted);
  dev.mt76.region=0;

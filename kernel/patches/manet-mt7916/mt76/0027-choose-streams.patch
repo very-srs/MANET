@@ -1,0 +1,934 @@
+wifi: mt76: mt7915: choose one or two streams for each mesh peer
+
+Two streams carry more on strong links, one stream from both antennas gets
+further on weak ones. Try both now and then and keep the faster one.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+@@ -3,7 +3,8 @@
+ obj-$(CONFIG_MT7915E) += mt7915e.o
+ 
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+-	     debugfs.o bgscan.o tmr.o mmio.o tmr_trace.o power.o align.o
++	     debugfs.o bgscan.o tmr.o mmio.o tmr_trace.o power.o align.o \
++	     streams.o
+ 
+ CFLAGS_tmr_trace.o := -I$(src)
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/align.c b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/align.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+@@ -32,7 +32,7 @@ struct mt7915_align_scan {
+ 	bool found;
+ };
+ 
+-static bool mt7915_align_ready(struct mt7915_phy *phy)
++bool mt7915_align_ready(struct mt7915_phy *phy)
+ {
+ 	return !phy->mt76->offchannel &&
+ 	       test_bit(MT76_STATE_RUNNING, &phy->mt76->state) &&
+@@ -133,6 +133,7 @@ void mt7915_align_invalidate(struct mt7915_phy *phy)
+ 
+ 	al->serial++;
+ 	al->counting = false;
++	al->looked = false;
+ 	al->hold = ALIGN_HOLD_MIN;
+ 	al->next = jiffies;
+ 	al->loss = jiffies;
+@@ -151,8 +152,8 @@ void mt7915_align_work(struct work_struct *work)
+ 	u32 serial;
+ 
+ 	mutex_lock(lock);
+-	serial = al->serial;
+-	if (al->mode != MT7915_ALIGN_AUTO)
++	serial = al->queued_serial;
++	if (al->mode != MT7915_ALIGN_AUTO || serial != al->serial)
+ 		goto out;
+ 
+ 	for (i = 0; i < ALIGN_WINDOWS; i++) {
+@@ -201,6 +202,7 @@ void mt7915_align_work(struct work_struct *work)
+ 		al->hold = min_t(unsigned long, al->hold * 2, ALIGN_HOLD_MAX);
+ 	}
+ 	al->looks++;
++	al->looked = true;
+ 	memcpy(al->last, c, sizeof(c));
+ 	al->next = jiffies + al->hold;
+ 	al->loss = jiffies + ALIGN_LOSS_WAIT;
+@@ -261,6 +263,7 @@ void mt7915_align_tick(struct mt7915_phy *phy)
+ 	    (got.bundles >= 2 && got.acked * 5 < got.tried * 2 &&
+ 	     time_after_eq(jiffies, al->loss))) {
+ 		al->waiting = 0;
++		al->queued_serial = al->serial;
+ 		queue_work(system_unbound_wq, &al->work);
+ 	}
+ }
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -902,6 +902,7 @@ static ssize_t mt7915_tx_align_set(struct file *file,
+ 	mutex_lock(&phy->dev->mt76.mutex);
+ 	if (phy->align.mode != mode) {
+ 		mt7915_align_invalidate(phy);
++		phy->streams_epoch++;
+ 		phy->align.mode = mode;
+ 	}
+ 	mutex_unlock(&phy->dev->mt76.mutex);
+@@ -994,6 +995,7 @@ static void mt7915_peer_tx_paths_list(void *data, struct ieee80211_sta *sta)
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct mt7915_tx_paths_list *list = data;
+ 	struct mt7915_dev *dev = msta->vif->phy->dev;
++	struct mt7915_streams s;
+ 	struct mt7915_peer_power p;
+ 	unsigned long stamp, retry_ms;
+ 	int signal;
+@@ -1002,6 +1004,7 @@ static void mt7915_peer_tx_paths_list(void *data, struct ieee80211_sta *sta)
+ 
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	p = msta->power;
++	s = msta->streams;
+ 	stamp = msta->path_signal_jiffies;
+ 	signal = -(int)ewma_avg_signal_read(&msta->path_signal);
+ 	fc = msta->path_signal_fc;
+@@ -1014,7 +1017,8 @@ static void mt7915_peer_tx_paths_list(void *data, struct ieee80211_sta *sta)
+ 	list->len += scnprintf(list->buf + list->len, list->size - list->len,
+ 			       "%pM %s%s%s power=%d%s rate=%u/%u/%u samples=%u "
+ 			       "errors=%u baseline_q8=%u per=%u stable=%u retry_ms=%lu backoff_s=%u "
+-			       "signal=%d age_ms=%ld src=%s raw=%u fc=%04x\n",
++			       "signal=%d age_ms=%ld src=%s raw=%u fc=%04x "
++			       "streams=%s stream_rate=%u other=%u trials=%u changes=%u hold_ms=%u\n",
+ 			       sta->addr,
+ 			       mt7915_tx_paths_names[READ_ONCE(msta->tx_paths)],
+ 			       READ_ONCE(msta->tx_paths_manual) ? " manual" : "",
+@@ -1024,7 +1028,10 @@ static void mt7915_peer_tx_paths_list(void *data, struct ieee80211_sta *sta)
+ 			       p.errors, p.baseline_mcs, p.baseline_per, p.stable,
+ 			       retry_ms, p.backoff, signal,
+ 			       stamp ? (long)jiffies_to_msecs(jiffies - stamp) : -1L,
+-			       !stamp ? "none" : by_index ? "index" : "TA", index, fc);
++			       !stamp ? "none" : by_index ? "index" : "TA", index, fc,
++			       !s.on ? "off" : s.trial ? "trial" : "on", s.rate >> 4,
++			       s.other >> 4, s.trials, s.changes,
++			       jiffies_to_msecs(s.hold));
+ }
+ 
+ static ssize_t mt7915_peer_tx_paths_get(struct file *file,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -938,9 +938,10 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 
+ 		msta = (struct mt7915_sta *)sta->drv_priv;
+ 
+-		if (time_after(jiffies, msta->jiffies + HZ / 4)) {
++		if (time_after(jiffies, READ_ONCE(msta->jiffies) +
++			       (READ_ONCE(msta->streams.on) ? HZ / 20 : HZ / 4))) {
+ 			info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+-			msta->jiffies = jiffies;
++			WRITE_ONCE(msta->jiffies, jiffies);
+ 		}
+ 	}
+ 
+@@ -1231,12 +1232,18 @@ static void mt7915_mac_add_txs_skb(struct mt7915_dev *dev,
+ 			!!(info->flags & IEEE80211_TX_STAT_ACK);
+ 		info->status.rates[0].idx = -1;
+ 
+-		if (!(mt76_tx_skb_cb(skb)->flags & MT7915_TX_CB_TMR))
++		if (!(mt76_tx_skb_cb(skb)->flags & MT7915_TX_CB_TMR)) {
++			struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
++
+ 			mt7915_power_tx_status(dev,
+ 				container_of((void *)wcid, struct ieee80211_sta,
+ 					     drv_priv), skb, txs_data);
+-		if (!(mt76_tx_skb_cb(skb)->flags & MT7915_TX_CB_TMR))
+ 			mt76_connac2_mac_fill_txs(mdev, wcid, txs_data);
++			if (wcid->sta)
++				mt7915_streams_status(dev, (void *)wcid,
++						      le32_to_cpu(txs_data[0]),
++						      cb->rate_generation);
++		}
+ 		mt76_tx_status_skb_done(mdev, skb, &list);
+ 	}
+ 	mt76_tx_status_unlock(mdev, &list);
+@@ -1714,6 +1721,13 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ 	mt76_abort_scan(&dev->mt76);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	dev->phy.streams_epoch++;
++	mt7915_align_invalidate(&dev->phy);
++	if (phy2) {
++		phy2->streams_epoch++;
++		mt7915_align_invalidate(phy2);
++	}
++
+ 	for (i = 0; i < 10; i++) {
+ 		if (!mt7915_mac_restart(dev))
+ 			break;
+@@ -1817,6 +1831,13 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	dev->phy.streams_epoch++;
++	mt7915_align_invalidate(&dev->phy);
++	if (phy2) {
++		phy2->streams_epoch++;
++		mt7915_align_invalidate(phy2);
++	}
++
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(&dev->mt76, i)
+ 		napi_disable(&dev->mt76.napi[i]);
+@@ -2276,6 +2297,13 @@ void mt7915_mac_sta_rc_work(struct work_struct *work)
+ 		sta = container_of((void *)msta, struct ieee80211_sta, drv_priv);
+ 		vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
+ 
++		if (!msta->wcid.sta || msta->wcid.sta_disabled)
++			goto next;
++		if (changed & (IEEE80211_RC_SUPP_RATES_CHANGED |
++			       IEEE80211_RC_NSS_CHANGED | IEEE80211_RC_BW_CHANGED |
++			       IEEE80211_RC_SMPS_CHANGED))
++			msta->streams_reset = true;
++
+ 		/* rebuilds the rate records, then applies this peer's paths */
+ 		if (changed & (IEEE80211_RC_SUPP_RATES_CHANGED |
+ 			       IEEE80211_RC_NSS_CHANGED |
+@@ -2289,6 +2317,7 @@ void mt7915_mac_sta_rc_work(struct work_struct *work)
+ 				mt7915_mcu_set_tx_paths(dev, vif, sta, false);
+ 		}
+ 
++next:
+ 		spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	}
+ 
+@@ -2320,6 +2349,7 @@ static void mt7915_tx_paths_scan_sta(void *data, struct ieee80211_sta *sta)
+ 	u8 mode = READ_ONCE(msta->tx_paths), want;
+ 	unsigned long stamp;
+ 	int signal;
++	bool joint;
+ 
+ 	if (msta->vif->phy != scan->phy || READ_ONCE(msta->tx_paths_manual) ||
+ 	    !msta->wcid.sta || msta->wcid.sta_disabled ||
+@@ -2330,14 +2360,20 @@ static void mt7915_tx_paths_scan_sta(void *data, struct ieee80211_sta *sta)
+ 	if (vif->type != NL80211_IFTYPE_MESH_POINT)
+ 		return;
+ 
+-	/* the policy only chooses full or dual */
+-	want = mt7915_tx_paths_one_stream(mode) ? MT7915_TX_PATHS_FULL : mode;
++	/* Don't replace a trial arm or retry it behind the selector. */
++	if (msta->streams.trial || msta->streams_retry)
++		return;
++
++	/* joint is up to streams.c, this policy only chooses full or dual */
++	joint = mode == MT7915_TX_PATHS_JOINT && READ_ONCE(msta->streams.on);
++	want = mt7915_tx_paths_one_stream(mode) && !joint ?
++		MT7915_TX_PATHS_FULL : mode;
+ 
+ 	/* an incomplete transaction, or a one-stream peer, needs no new sample */
+ 	if (READ_ONCE(msta->tx_paths_failed) || want != mode)
+ 		goto queue;
+ 
+-	if (!scan->choose)
++	if (!scan->choose || joint)
+ 		return;
+ 
+ 	spin_lock_bh(&scan->phy->dev->mt76.sta_poll_lock);
+@@ -2433,6 +2469,7 @@ void mt7915_mac_work(struct work_struct *work)
+ 	}
+ 	/* Guard/disable cleanup runs on every watchdog pass, including stock WM. */
+ 	mt7915_power_work(phy);
++	mt7915_streams_tick(phy);
+ 	mt7915_align_tick(phy);
+ 
+ 	mutex_unlock(&mphy->dev->mutex);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -124,6 +124,7 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 
+ 	cancel_delayed_work_sync(&phy->mt76->mac_work);
+ 	mutex_lock(&dev->mt76.mutex);
++	phy->streams_epoch++;
+ 	mt7915_align_invalidate(phy);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	cancel_work_sync(&phy->align.work);
+@@ -371,6 +372,8 @@ int mt7915_set_channel(struct mt76_phy *mphy)
+ 		cfg80211_hold_token_v2(mphy->hw->wiphy, &token);
+ 	int ret;
+ 
++	phy->streams_epoch++;
++	mt7915_align_invalidate(phy);
+ 	if (mphy->dfs_state != MT_DFS_STATE_ACTIVE || !mphy->radar_enabled)
+ 		cfg80211_hold_main_stop_v3(mphy->hw->wiphy);
+ 	/* Keep RDD2 through the retune and main RDD start on its exact chandef. */
+@@ -829,6 +832,7 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	ewma_avg_signal_init(&msta->avg_ack_signal);
+ 	ewma_avg_signal_init(&msta->path_signal);
+ 	mt7915_power_init(dev, sta);
++	mt7915_streams_init(dev, msta);
+ 
+ 	mt7915_mac_wtbl_update(dev, idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+@@ -921,11 +925,14 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 
+ 	switch (ev) {
+ 	case MT76_STA_EVENT_ASSOC:
+-		mt7915_power_init(dev, sta);
+ 		/* peer_tx_paths writers hold this mutex: build the records and
+ 		 * reapply under it so they all see one transmit-path mode
+ 		 */
+ 		mutex_lock(&dev->mt76.mutex);
++		mt7915_power_init(dev, sta);
++		mt7915_streams_init(dev, msta);
++		if (!msta->tx_paths_manual && msta->tx_paths == MT7915_TX_PATHS_JOINT)
++			WRITE_ONCE(msta->tx_paths, MT7915_TX_PATHS_FULL);
+ 		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_CONNECT, true);
+ 		if (!ret) {
+ 			addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
+@@ -933,17 +940,14 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 
+ 			ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, false);
+ 		}
+-		if (!ret)
++		if (!ret) {
+ 			mt7915_sta_reapply(dev, vif, sta, false);
++			msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
++			msta->wcid.sta = 1;
++			msta->wcid.sta_disabled = 0;
++		}
+ 		mutex_unlock(&dev->mt76.mutex);
+-		if (ret)
+-			return ret;
+-
+-		msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+-		msta->wcid.sta = 1;
+-		msta->wcid.sta_disabled = 0;
+-
+-		return 0;
++		return ret;
+ 
+ 	case MT76_STA_EVENT_AUTHORIZE:
+ 		mt7915_drop_other_sta(dev, vif, sta);
+@@ -956,6 +960,9 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 		return ret;
+ 
+ 	case MT76_STA_EVENT_DISASSOC:
++		mutex_lock(&dev->mt76.mutex);
++		mt7915_align_invalidate(msta->vif->phy);
++		mt7915_streams_init(dev, msta);
+ 		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
+ 			mt7915_mac_twt_teardown_flow(dev, msta, i);
+ 
+@@ -964,12 +971,27 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 		msta->wcid.sta_disabled = 1;
+ 		msta->wcid.sta = 0;
+ 		mt7915_power_invalidate(dev, sta);
++		mutex_unlock(&dev->mt76.mutex);
+ 		return 0;
+ 	}
+ 
+ 	return 0;
+ }
+ 
++/* mac80211 unlinks a station before the disassociation callback. */
++static void mt7915_sta_pre_rcu_remove(struct ieee80211_hw *hw,
++				      struct ieee80211_vif *vif,
++				      struct ieee80211_sta *sta)
++{
++	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct mt7915_sta *msta = (void *)sta->drv_priv;
++
++	mutex_lock(&dev->mt76.mutex);
++	mt7915_align_invalidate(msta->vif->phy);
++	mutex_unlock(&dev->mt76.mutex);
++	mt76_sta_pre_rcu_remove(hw, vif, sta);
++}
++
+ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 			   struct ieee80211_sta *sta)
+ {
+@@ -1244,6 +1266,8 @@ mt7915_set_antenna(struct ieee80211_hw *hw, int radio_idx, u32 tx_ant, u32 rx_an
+ 		return -EBUSY;
+ 	}
+ 
++	phy->streams_epoch++;
++	mt7915_align_invalidate(phy);
+ 	phy->mt76->antenna_mask = tx_ant;
+ 
+ 	/* handle a variant of mt7916/mt7981 which has 3T3R but nss2 on 5 GHz band */
+@@ -1369,7 +1393,9 @@ mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	struct mt7915_dev *dev = phy->dev;
+ 	u32 changed = IEEE80211_RC_SUPP_RATES_CHANGED;
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	mvif->bitrate_mask = *mask;
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	/* if multiple rates across different preambles are given we can
+ 	 * reconfigure this info with all peers using sta_rec command with
+@@ -1429,6 +1455,7 @@ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
+ {
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct mt7915_sta *msta = (void *)sta->drv_priv;
+ 	s16 txpower = sta->deflink.txpwr.power;
+ 	int ret;
+ 
+@@ -1438,6 +1465,7 @@ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
+ 	mutex_lock(&dev->mt76.mutex);
+ 	/* A user limit owns the station; AUTO explicitly starts a new trial. */
+ 	mt7915_power_init(dev, sta);
++	msta->streams_reset = true;
+ 
+ 	/* NOTE: temporarily use 0 as minimum limit, which is a
+ 	 * global setting and will be applied to all stations.
+@@ -1452,8 +1480,6 @@ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
+ 	 */
+ 	ret = mt7915_mcu_set_txpower_frame(phy, vif, sta, txpower);
+ 	if (!ret) {
+-		struct mt7915_sta *msta = (void *)sta->drv_priv;
+-
+ 		spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 		msta->power.dirty = false;
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+@@ -1947,7 +1973,7 @@ const struct ieee80211_ops mt7915_ops = {
+ 	.start_ap = mt7915_start_ap,
+ 	.stop_ap = mt7915_stop_ap,
+ 	.sta_state = mt76_sta_state,
+-	.sta_pre_rcu_remove = mt76_sta_pre_rcu_remove,
++	.sta_pre_rcu_remove = mt7915_sta_pre_rcu_remove,
+ 	.link_sta_rc_update = mt7915_sta_rc_update,
+ 	.set_key = mt7915_set_key,
+ 	.ampdu_action = mt7915_ampdu_action,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1557,7 +1557,6 @@ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	lockdep_assert_held(&dev->mt76.mutex);
+ 	mt7915_align_invalidate(msta->vif->phy);
+ 	mt7915_power_invalidate(dev, sta);
+-
+ 	if (rebuild)
+ 		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, true);
+ 
+@@ -1588,19 +1587,22 @@ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	} else if (rebuild) {
+ 		msta->tx_paths_failed = false;
+ 	}
++	mt7915_streams_restart(dev, msta);
+ 
+ 	return ret;
+ }
+ 
+ /* Set one station's mode. The caller holds dev->mt76.mutex, which
+  * mt76_sta_remove() takes before a station is freed, so sta stays valid.
+- * MT7915_TX_PATHS_AUTO hands a hand-set peer back to the policy, which
+- * only chooses full or dual: a one-stream peer returns to full first.
++ * MT7915_TX_PATHS_AUTO releases a manual override. Restore full before
++ * handing back a one-stream peer or an incomplete transaction.
+  */
+ int mt7915_set_sta_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, u8 mode, bool manual)
+ {
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	bool release = mode == MT7915_TX_PATHS_AUTO;
++	int ret;
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
+ 
+@@ -1609,15 +1611,25 @@ int mt7915_set_sta_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		return -EOPNOTSUPP;
+ 
+ 	WRITE_ONCE(msta->tx_paths_manual, manual);
+-	if (mode == MT7915_TX_PATHS_AUTO) {
+-		if (!mt7915_tx_paths_one_stream(msta->tx_paths))
++	if (manual || release)
++		mt7915_streams_init(dev, msta);
++	if (release) {
++		if (!mt7915_tx_paths_one_stream(msta->tx_paths) &&
++		    !msta->tx_paths_failed)
+ 			return 0;
+ 		mode = MT7915_TX_PATHS_FULL;
+ 	}
+ 
+ 	WRITE_ONCE(msta->tx_paths, mode);
+ 
+-	return mt7915_mcu_set_tx_paths(dev, vif, sta, true);
++	ret = mt7915_mcu_set_tx_paths(dev, vif, sta, true);
++	if (ret && release && vif->type == NL80211_IFTYPE_MESH_POINT) {
++		msta->streams_retry = true;
++		msta->streams_retry_at = jiffies + HZ;
++		msta->vif->phy->streams_active = true;
++	}
++
++	return ret;
+ }
+ 
+ struct mt7915_peer_lookup {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -145,7 +145,7 @@ enum mt7915_tx_paths {
+ 	MT7915_TX_PATHS_FULL,	/* firmware default */
+ 	MT7915_TX_PATHS_DUAL,	/* negotiated streams, no spatial expansion */
+ 	MT7915_TX_PATHS_SINGLE,	/* one stream on one path */
+-	MT7915_TX_PATHS_JOINT,	/* one stream on every path; set by hand only */
++	MT7915_TX_PATHS_JOINT,	/* one stream on every path */
+ 	MT7915_TX_PATHS_AUTO = 0xff,	/* setter only: hand the peer back to the policy */
+ };
+ 
+@@ -186,9 +186,30 @@ struct mt7915_align {
+ 	u8 mode; /* enum mt7915_align_mode */
+ 	bool active, turned;
+ 	bool counting; /* seen holds a snapshot of the present state */
++	bool looked; /* there was a look since the last change */
++	u32 queued_serial;
+ 	u32 serial; /* changes whenever earlier counts stop to apply */
+ };
+ 
++/* One or two streams, chosen by the rate reached (streams.c). Rates are
++ * averages of transmit statuses. Under dev->mt76.sta_poll_lock.
++ */
++struct mt7915_streams {
++	bool on;
++	u8 two; /* full or dual, retained across joint trials */
++	u32 epoch;
++	unsigned long deadline;
++	unsigned long since, last; /* samples count from, last one */
++	unsigned long next, early, hold; /* when to try the other mode */
++	u32 rate; /* in the present mode */
++	u32 other; /* in the other mode, when last used */
++	u32 ref; /* rate at the last decision */
++	u32 trials, changes;
++	u8 samples;
++	bool trial;
++	bool phase; /* the trial's phase has been compared */
++};
++
+ struct mt7915_sta {
+ 	struct mt76_wcid wcid; /* must be first */
+ 
+@@ -212,6 +233,10 @@ struct mt7915_sta {
+ 	u16 path_signal_fc, path_signal_index; /* last sampled RX attribution */
+ 	bool path_signal_by_index;
+ 	struct mt7915_peer_power power;
++	struct mt7915_streams streams;
++	bool streams_reset; /* external rate change, under device mutex */
++	bool streams_retry; /* automatic path transaction still owed */
++	unsigned long streams_retry_at;
+ 
+ 	unsigned long changed;
+ 	unsigned long jiffies;
+@@ -329,6 +354,8 @@ struct mt7915_phy {
+ #endif
+ 
+ 	u8 tx_paths_tick; /* mac_work runs between policy passes */
++	u32 streams_epoch;
++	bool streams_active; /* there may be peers put on joint by streams.c */
+ 	struct mt7915_align align;
+ 	u16 power_cursor; /* round-robin WCID for bounded power transactions */
+ 	bool power_active; /* enabled previously, or automatic cleanup remains */
+@@ -665,6 +692,12 @@ int mt7915_mcu_add_obss_spr(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd);
+ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			     struct ieee80211_sta *sta, bool changed);
++bool mt7915_align_ready(struct mt7915_phy *phy);
++void mt7915_streams_init(struct mt7915_dev *dev, struct mt7915_sta *msta);
++void mt7915_streams_restart(struct mt7915_dev *dev, struct mt7915_sta *msta);
++void mt7915_streams_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			   u32 txs, u32 cookie);
++void mt7915_streams_tick(struct mt7915_phy *phy);
+ void mt7915_align_invalidate(struct mt7915_phy *phy);
+ void mt7915_align_init(struct mt7915_phy *phy);
+ void mt7915_align_work(struct work_struct *work);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/power.c b/drivers/net/wireless/mediatek/mt76/mt7915/power.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/power.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/power.c
+@@ -155,7 +155,8 @@ void mt7915_power_tx_prepare(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 	struct ieee80211_hdr *hdr = (void *)skb->data;
+ 	struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
+ 
+-	if (!READ_ONCE(mt7915_txpower_auto) || !dev->peer_spe ||
++	if ((!READ_ONCE(mt7915_txpower_auto) && !READ_ONCE(msta->streams.on)) ||
++	    !dev->peer_spe ||
+ 	    cb->pktid < MT_PACKET_ID_FIRST ||
+ 	    info->flags & (IEEE80211_TX_CTL_RATE_CTRL_PROBE |
+ 			   IEEE80211_TX_CTL_NO_ACK) ||
+@@ -163,7 +164,7 @@ void mt7915_power_tx_prepare(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 	     !ieee80211_is_data_present(hdr->frame_control)))
+ 		return;
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	if (msta->power.ready)
++	if (msta->power.ready || msta->streams.on)
+ 		cb->rate_generation = msta->power.generation;
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+@@ -255,6 +256,8 @@ static int mt7915_power_apply(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			mt7915_power_backoff(p, jiffies);
+ 	}
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++	if (READ_ONCE(msta->streams.on))
++		mt7915_streams_restart(dev, msta);
+ 	if (ret)
+ 		dev_warn_ratelimited(dev->mt76.dev, "peer %pM power %d failed: %d\n",
+ 				     sta->addr, limit, ret);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/streams.c b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+@@ -0,0 +1,357 @@
++// SPDX-License-Identifier: ISC
++/* One or two streams per mesh peer, while tx_align is "auto".
++ *
++ * Two streams carry more on strong links. On weaker ones a single stream
++ * from both antennas in step (the joint mode) gets further. Where the two
++ * meet depends on the band, the antennas and the angle between the radios,
++ * so signal strength does not tell. The firmware's rate control does: it
++ * settles on a rate within half a second in either mode. The other mode is
++ * tried now and then, and the one with the higher rate is kept.
++ *
++ * Peers set by hand are left alone, and so are peers without traffic.
++ */
++#include "mt7915.h"
++#include "mac.h"
++
++#define STREAMS_SETTLE		(HZ / 2)
++#define STREAMS_SAMPLES		8	/* enough if the rates are far apart */
++#define STREAMS_AVERAGE		16
++#define STREAMS_PHASE_MAX	(3 * HZ / 2)
++#define STREAMS_FRESH		(HZ / 2)
++#define STREAMS_TRIAL_MAX	(5 * HZ / 2)
++#define STREAMS_HOLD_MIN	(2 * HZ)
++#define STREAMS_HOLD_MAX	(32 * HZ)
++
++/* Bits per tone and stream of MCS 0 to 11, times 12 */
++static const u8 mt7915_streams_bits[] = {
++	6, 12, 18, 24, 36, 48, 54, 60, 72, 80, 90, 100
++};
++
++/* Rates are kept with four more bits than the table. Two streams must be a
++ * sixth ahead: at equal rates the joint mode loses fewer frames.
++ */
++#define STREAMS_ONE_TOP		(100 << 4)
++#define STREAMS_ONE_LOW		(24 << 4)
++
++static bool mt7915_streams_two_better(u32 two, u32 one)
++{
++	return two * 6 > one * 7;
++}
++
++static bool mt7915_streams_far_apart(u32 a, u32 b)
++{
++	return a * 2 > b * 3 || b * 2 > a * 3;
++}
++
++void mt7915_streams_init(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	struct mt7915_streams *s = &msta->streams;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	WRITE_ONCE(s->on, false);
++	memset_startat(s, 0, two);
++	msta->streams_reset = false;
++	msta->streams_retry = false;
++	s->hold = STREAMS_HOLD_MIN;
++	s->next = jiffies;
++	s->early = jiffies;
++	s->since = jiffies + STREAMS_SETTLE;
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++}
++
++/* The rate records were rebuilt: rate control starts again */
++void mt7915_streams_restart(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	/* Share the power cookie, including when automatic power is off. */
++	msta->power.generation++;
++	msta->streams.samples = 0;
++	msta->streams.since = jiffies + STREAMS_SETTLE;
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++}
++
++/* From a transmit status, with the rate the frame was sent at */
++void mt7915_streams_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			   u32 txs, u32 cookie)
++{
++	struct mt7915_streams *s = &msta->streams;
++	u32 rate = FIELD_GET(MT_TXS0_TX_RATE, txs);
++	u8 nss = FIELD_GET(MT_TX_RATE_NSS, rate) + 1;
++	u8 mcs = FIELD_GET(MT_TX_RATE_IDX, rate);
++	unsigned long now = jiffies;
++	u32 bits;
++
++	if (!cookie || !READ_ONCE(s->on) || (txs & MT_TXS0_FIXED_RATE))
++		return;
++
++	switch (FIELD_GET(MT_TX_RATE_MODE, rate)) {
++	case MT_PHY_TYPE_HT:
++	case MT_PHY_TYPE_HT_GF:
++		nss = mcs / 8 + 1;
++		mcs %= 8;
++		break;
++	case MT_PHY_TYPE_HE_SU:
++	case MT_PHY_TYPE_HE_EXT_SU:
++	case MT_PHY_TYPE_HE_TB:
++	case MT_PHY_TYPE_HE_MU:
++		mcs &= 0xf;
++		fallthrough;
++	case MT_PHY_TYPE_VHT:
++		if (FIELD_GET(MT_TX_RATE_MODE, rate) == MT_PHY_TYPE_VHT && mcs > 9)
++			return;
++		if (rate & MT_TX_RATE_STBC && nss > 1)
++			nss /= 2;
++		break;
++	default:
++		return;
++	}
++	if (mcs >= ARRAY_SIZE(mt7915_streams_bits) || nss > 2)
++		return;
++
++	bits = (mt7915_streams_bits[mcs] * nss) << 4;
++	if (rate & MT_TX_RATE_DCM)
++		bits /= 2;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	if (s->on && cookie == msta->power.generation &&
++	    time_after_eq(now, s->since)) {
++		if (time_after(now, s->last + STREAMS_FRESH))
++			s->samples = 0;
++		if (s->samples < STREAMS_AVERAGE)
++			s->samples++;
++		s->rate += ((s32)bits - (s32)s->rate) / s->samples;
++		s->last = now;
++	}
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++}
++
++/* Wait once for the first phase comparison. Anchor the fallback to the
++ * trial start, so a rebuild or a late look cannot restart the wait.
++ */
++static void mt7915_streams_phase(struct mt7915_streams *s, bool looked)
++{
++	unsigned long start = s->deadline - STREAMS_TRIAL_MAX - STREAMS_SETTLE;
++	unsigned long now = jiffies;
++
++	if (!s->trial || s->phase)
++		return;
++
++	s->samples = 0;
++	if (time_before(now, start + STREAMS_PHASE_MAX)) {
++		if (!looked)
++			return;
++		/* Preserve any longer settle after a rate rebuild. */
++		if (time_before(s->since, now + STREAMS_SETTLE / 2))
++			s->since = now + STREAMS_SETTLE / 2;
++	}
++	s->phase = true;
++}
++
++/* Is the joint mode the better one for this peer? Called under the lock. */
++static bool mt7915_streams_joint(struct mt7915_streams *s, bool joint)
++{
++	unsigned long now = jiffies;
++	u32 one, two, rate;
++	bool moved, better;
++
++	/* Rebuilding rate records must never extend a trial. Back off on
++	 * sparse traffic too, even before the first successful comparison.
++	 */
++	if (s->trial && time_after(now, s->deadline)) {
++		s->trial = false;
++		s->hold = min_t(unsigned long, s->hold * 2, STREAMS_HOLD_MAX);
++		s->next = now + s->hold;
++		s->early = s->next;
++		return !joint;
++	}
++	if (s->samples < STREAMS_SAMPLES ||
++	    time_after(now, s->last + STREAMS_FRESH))
++		return joint;
++
++	rate = s->rate;
++	if (s->trial) {
++		one = joint ? rate : s->other;
++		two = joint ? s->other : rate;
++		if (s->samples < STREAMS_AVERAGE &&
++		    !mt7915_streams_far_apart(one, two))
++			return joint;
++
++		better = !mt7915_streams_two_better(two, one);
++
++		s->trial = false;
++		/* a narrow win is no reason to look again soon */
++		if (better == joint && mt7915_streams_far_apart(one, two))
++			s->hold = STREAMS_HOLD_MIN;
++		else
++			s->hold = min_t(unsigned long, s->hold * 2,
++					STREAMS_HOLD_MAX);
++		if (better == joint)
++			s->changes++;
++		else
++			swap(rate, s->other);
++		s->ref = rate;
++		s->next = now + s->hold;
++		s->early = now + max_t(unsigned long, s->hold / 4,
++				       STREAMS_HOLD_MIN);
++		return better;
++	}
++
++	/* rates vary by a fifth on their own */
++	if (s->samples < STREAMS_AVERAGE)
++		return joint;
++
++	/* sooner if the rate has changed a lot since the last trial */
++	moved = mt7915_streams_far_apart(rate, s->ref) &&
++		time_after_eq(now, s->early);
++	if (!moved && time_before(now, s->next))
++		return joint;
++
++	/* A weak joint rate can also be a null. Occasionally check. */
++	if (joint ? (rate < STREAMS_ONE_LOW &&
++		     time_before(now, s->next + STREAMS_HOLD_MAX)) :
++		    mt7915_streams_two_better(rate, STREAMS_ONE_TOP))
++		return joint;
++
++	s->other = rate;
++	s->trial = true;
++	s->phase = joint; /* no matter for two streams */
++	s->deadline = now + STREAMS_SETTLE + STREAMS_TRIAL_MAX;
++	s->trials++;
++
++	return !joint;
++}
++
++struct mt7915_streams_scan {
++	struct mt7915_phy *phy;
++	bool on, pending, looking;
++	int n;
++	struct {
++		struct ieee80211_sta *sta;
++		u8 mode;
++	} change[8];
++};
++
++static void mt7915_streams_scan_sta(void *data, struct ieee80211_sta *sta)
++{
++	struct mt7915_streams_scan *scan = data;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_dev *dev = scan->phy->dev;
++	struct ieee80211_vif *vif;
++	struct mt7915_streams *s = &msta->streams;
++	bool joint = msta->tx_paths == MT7915_TX_PATHS_JOINT;
++	bool on, want = false, clear = false;
++	u8 two;
++
++	if (msta->vif->phy != scan->phy || scan->n >= ARRAY_SIZE(scan->change))
++		return;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	if (msta->tx_paths_manual || !msta->wcid.sta ||
++	    msta->wcid.sta_disabled || vif->type != NL80211_IFTYPE_MESH_POINT)
++		return;
++
++	on = scan->on && sta->deflink.rx_nss > 1;
++	if (!on && !s->on && !joint && !msta->streams_retry)
++		return;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	if (!joint)
++		s->two = msta->tx_paths;
++	two = dev->peer_spe ? s->two : MT7915_TX_PATHS_FULL;
++	if (!on || !s->on || msta->streams_reset || msta->tx_paths_failed ||
++	    s->epoch != scan->phy->streams_epoch) {
++		/* Discard both sides together. A failed trial rolls back to
++		 * its incumbent. Off and loss of NSS always release joint.
++		 */
++		want = on && (joint ^ s->trial);
++		if (s->epoch != scan->phy->streams_epoch || on != s->on ||
++		    msta->streams_reset)
++			msta->power.generation++;
++		s->epoch = scan->phy->streams_epoch;
++		s->trial = false;
++		s->samples = 0;
++		s->ref = 0;
++		s->hold = STREAMS_HOLD_MIN;
++		s->next = jiffies;
++		s->early = s->next;
++		s->since = jiffies + STREAMS_SETTLE;
++		msta->streams_reset = false;
++	} else if (s->trial && time_after(jiffies, s->deadline)) {
++		want = mt7915_streams_joint(s, joint);
++	} else {
++		bool trial = s->trial;
++
++		if (joint)
++			mt7915_streams_phase(s, scan->phy->align.looked);
++		if (scan->looking || msta->power.dirty)
++			want = joint;
++		else
++			want = mt7915_streams_joint(s, joint);
++		/* Re-measure an incumbent without its automatic cap before
++		 * comparing it to an uncapped challenger.
++		 */
++		if (!trial && s->trial && msta->power.limit >= 0) {
++			s->trial = false;
++			s->trials--;
++			clear = true;
++			want = joint;
++		}
++	}
++	WRITE_ONCE(s->on, on);
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
++	if (clear)
++		mt7915_power_invalidate(dev, sta);
++	if (want == joint) {
++		if (!msta->tx_paths_failed) {
++			msta->streams_retry = false;
++			return;
++		}
++		if (msta->streams_retry &&
++		    time_before(jiffies, msta->streams_retry_at)) {
++			scan->pending = true;
++			return;
++		}
++	}
++
++	scan->change[scan->n].sta = sta;
++	scan->change[scan->n++].mode = want ? MT7915_TX_PATHS_JOINT : two;
++}
++
++/* From mac_work, every 100 ms with dev->mt76.mutex held, which also keeps
++ * the stations collected here from being freed.
++ */
++void mt7915_streams_tick(struct mt7915_phy *phy)
++{
++	struct mt7915_streams_scan scan = {
++		.phy = phy,
++		.on = phy->align.mode == MT7915_ALIGN_AUTO &&
++		      phy->dev->peer_spe &&
++		      hweight8(phy->mt76->antenna_mask) > 1,
++	};
++	int i;
++
++	if ((!scan.on && !phy->streams_active) || !mt7915_align_ready(phy))
++		return;
++
++	/* Let the current look finish before another voluntary change. */
++	scan.looking = work_busy(&phy->align.work);
++	ieee80211_iterate_stations_atomic(phy->mt76->hw,
++					  mt7915_streams_scan_sta, &scan);
++	/* Keep cleanup alive across failed restores and bounded batches. */
++	phy->streams_active = scan.on || scan.n || scan.pending;
++
++	for (i = 0; i < scan.n; i++) {
++		struct ieee80211_sta *sta = scan.change[i].sta;
++		struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++		struct ieee80211_vif *vif;
++		int ret;
++
++		vif = container_of((void *)msta->vif, struct ieee80211_vif,
++				   drv_priv);
++		ret = mt7915_set_sta_tx_paths(phy->dev, vif, sta,
++					      scan.change[i].mode, false);
++		msta->streams_retry = !!ret;
++		msta->streams_retry_at = jiffies + HZ;
++	}
++}

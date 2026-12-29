@@ -44,7 +44,7 @@ struct chandef {struct channel *chan;};
 struct hw {void *wiphy;struct {int flags;} conf;};
 #define ieee80211_hw hw
 struct mt76_dev;
-struct mt76_phy {struct hw *hw;struct mt76_dev *dev;unsigned long state;bool radar_enabled;enum mt76_dfs_state dfs_state;struct chandef chandef;};
+struct mt76_phy {struct hw *hw;struct mt76_dev *dev;unsigned long state;bool radar_enabled,offchannel;enum mt76_dfs_state dfs_state;struct chandef chandef;};
 struct mt76_dev {int region;struct mt76_phy phy,*phys[2];void *dev;};
 struct mt7915_dev;
 struct mt7915_phy {struct mt76_phy *mt76;struct mt7915_dev *dev;};
@@ -62,6 +62,7 @@ static int mt7915_dfs_start_radar_detector(struct mt7915_phy *p) {starts++;retur
 static void mt7915_dfs_stop_radar_detector(struct mt7915_phy *p) {stops++;}
 static int mt76_connac_mcu_rdd_cmd(struct mt76_dev *d,int cmd,int idx,int a,int b) {assert(idx==1);if(cmd==RDD_CAC_END)ends++;return 0;}
 static bool is_mt7915(struct mt76_dev *d) {return false;}
+static bool is_mt7916(struct mt76_dev *d) {return true;}
 static bool is_mt7986(struct mt76_dev *d) {return false;}
 static int mt7915_check_adie(struct mt7915_dev *d,bool second) {return 0;}
 static void cfg80211_background_radar_event(void *w,struct chandef *c,int gfp) {bg_events++;}
@@ -76,6 +77,11 @@ int main(void) {
  assert(mt76_phy_dfs_state(&m)==MT_DFS_STATE_ACTIVE);
  assert(!mt7915_dfs_init_radar_detector(&p));
  assert(starts==1 && ends==1 && m.dfs_state==MT_DFS_STATE_ACTIVE);
+ int before=stops;
+ m.state=1UL<<MT76_SCANNING;
+ assert(!mt7915_dfs_init_radar_detector(&p));
+ assert(m.dfs_state==MT_DFS_STATE_ACTIVE && starts==1 && stops==before);
+ m.state=0;
  struct mt7915_mcu_rdd_report event={.rdd_idx=MT_RDD_IDX_BAND1};struct sk_buff skb={.data=&event};
  mt7915_mcu_rx_radar_detected(&d,&skb);
  assert(main_events==1 && !bg_events && detected==&hw);

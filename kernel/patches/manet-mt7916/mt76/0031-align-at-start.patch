@@ -1,0 +1,29 @@
+wifi: mt76: mt7915: add an option to choose phase and streams from the start
+
+With tx_align_auto a band starts with the automatic choice, without a write
+to debugfs.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/align.c b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/align.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+@@ -14,6 +14,11 @@
+  */
+ #include "mt7915.h"
+ 
++static bool tx_align_auto;
++module_param(tx_align_auto, bool, 0444);
++MODULE_PARM_DESC(tx_align_auto,
++		 "Start with tx_align auto: one stream in step for mesh peers where that is faster");
++
+ #define ALIGN_BAND(_phy)	((_phy)->mt76->band_idx * 0x100000)
+ #define ALIGN_SHIFT(_phy)	(0x830ab004 + ALIGN_BAND(_phy))
+ #define ALIGN_SHIFT_OFF		BIT(4)
+@@ -271,6 +276,8 @@ void mt7915_align_tick(struct mt7915_phy *phy)
+ void mt7915_align_init(struct mt7915_phy *phy)
+ {
+ 	INIT_WORK(&phy->align.work, mt7915_align_work);
++	if (tx_align_auto && is_mt7916(&phy->dev->mt76))
++		phy->align.mode = MT7915_ALIGN_AUTO;
+ 	phy->align.hold = ALIGN_HOLD_MIN;
+ 	phy->align.next = jiffies;
+ 	phy->align.loss = jiffies;

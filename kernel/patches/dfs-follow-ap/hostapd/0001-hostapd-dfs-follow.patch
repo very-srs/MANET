@@ -1,0 +1,189 @@
+Subject: [PATCH] hostapd 2.10: explicit paired DFS follower mode
+
+diff --git a/hostapd/config_file.c b/hostapd/config_file.c
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -2473,6 +2473,22 @@
+ 		conf->country[2] = strtol(pos, NULL, 16);
+ 	} else if (os_strcmp(buf, "ieee80211d") == 0) {
+ 		conf->ieee80211d = atoi(pos);
++	} else if (os_strcmp(buf, "dfs_follow_station") == 0) {
++		FILE *cap;
++		int enabled;
++
++		if (os_strcmp(pos, "0") && os_strcmp(pos, "1"))
++			return 1;
++		conf->dfs_follow_station = atoi(pos);
++		if (conf->dfs_follow_station) {
++			cap = fopen("/sys/module/cfg80211/parameters/dfs_follow_ap_v1", "r");
++			if (!cap)
++				return 1;
++			enabled = fgetc(cap);
++			fclose(cap);
++			if (enabled != 'Y')
++				return 1;
++		}
+ 	} else if (os_strcmp(buf, "ieee80211h") == 0) {
+ 		conf->ieee80211h = atoi(pos);
+ 	} else if (os_strcmp(buf, "ieee8021x") == 0) {
+diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -940,6 +940,7 @@
+  * struct hostapd_config - Per-radio interface configuration
+  */
+ struct hostapd_config {
++	int dfs_follow_station; /* paired MANET kernel, explicit opt-in */
+ 	struct hostapd_bss_config **bss, *last_bss;
+ 	size_t num_bss;
+ 
+diff --git a/src/ap/beacon.c b/src/ap/beacon.c
+--- a/src/ap/beacon.c
++++ b/src/ap/beacon.c
+@@ -1853,6 +1853,7 @@
+ 				    &cmode->he_capab[IEEE80211_MODE_AP]) == 0)
+ 		params.freq = &freq;
+ 
++	params.dfs_follow_station = iconf->dfs_follow_station;
+ 	res = hostapd_drv_set_ap(hapd, &params);
+ 	hostapd_free_ap_extra_ies(hapd, beacon, proberesp, assocresp);
+ 	if (res)
+diff --git a/src/ap/dfs.c b/src/ap/dfs.c
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -759,6 +759,9 @@
+ 	int res, n_chans, n_chans1, start_chan_idx, start_chan_idx1;
+ 	int skip_radar = 0;
+ 
++	/* The paired kernel validates the current BSS again at START_AP. */
++	if (iface->conf->dfs_follow_station)
++		return 1;
+ 	if (is_6ghz_freq(iface->freq))
+ 		return 1;
+ 
+@@ -926,6 +929,10 @@
+ 		"freq=%d ht_enabled=%d chan_offset=%d chan_width=%d cf1=%d cf2=%d",
+ 		freq, ht_enabled, chan_offset, chan_width, cf1, cf2);
+ 
++	if (iface->conf->dfs_follow_station) {
++		hostapd_disable_iface(iface);
++		return 0;
++	}
+ 	/* Proceed only if DFS is not offloaded to the driver */
+ 	if (iface->drv_flags & WPA_DRIVER_FLAGS_DFS_OFFLOAD)
+ 		return 0;
+@@ -1178,6 +1185,10 @@
+ 		"freq=%d ht_enabled=%d chan_offset=%d chan_width=%d cf1=%d cf2=%d",
+ 		freq, ht_enabled, chan_offset, chan_width, cf1, cf2);
+ 
++	if (iface->conf->dfs_follow_station) {
++		hostapd_disable_iface(iface);
++		return 0;
++	}
+ 	/* Proceed only if DFS is not offloaded to the driver */
+ 	if (iface->drv_flags & WPA_DRIVER_FLAGS_DFS_OFFLOAD)
+ 		return 0;
+@@ -1231,6 +1242,8 @@
+ {
+ 	int n_chans, n_chans1, start_chan_idx, start_chan_idx1, res;
+ 
++	if (iface->conf->dfs_follow_station)
++		return 0;
+ 	if ((!(iface->drv_flags & WPA_DRIVER_FLAGS_DFS_OFFLOAD) &&
+ 	     !iface->conf->ieee80211h) ||
+ 	    !iface->current_mode ||
+diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+--- a/src/ap/hostapd.c
++++ b/src/ap/hostapd.c
+@@ -2059,7 +2059,7 @@
+ 		}
+ #endif /* CONFIG_MESH */
+ 
+-		if (!delay_apply_cfg &&
++		if (!delay_apply_cfg && !iface->conf->dfs_follow_station &&
+ 		    hostapd_set_freq(hapd, hapd->iconf->hw_mode, iface->freq,
+ 				     hapd->iconf->channel,
+ 				     hapd->iconf->enable_edmg,
+diff --git a/src/ap/ctrl_iface_ap.c b/src/ap/ctrl_iface_ap.c
+--- a/src/ap/ctrl_iface_ap.c
++++ b/src/ap/ctrl_iface_ap.c
+@@ -686,6 +686,7 @@
+ 	size_t i;
+ 
+ 	ret = os_snprintf(buf + len, buflen - len,
++			  "dfs_follow_station=%d\n"
+ 			  "state=%s\n"
+ 			  "phy=%s\n"
+ 			  "freq=%d\n"
+@@ -699,6 +700,7 @@
+ 			  "num_sta_ht40_intolerant=%d\n"
+ 			  "olbc_ht=%d\n"
+ 			  "ht_op_mode=0x%x\n",
++			  iface->conf->dfs_follow_station,
+ 			  hostapd_state_text(iface->state),
+ 			  iface->phy,
+ 			  iface->freq,
+diff --git a/src/drivers/driver.h b/src/drivers/driver.h
+--- a/src/drivers/driver.h
++++ b/src/drivers/driver.h
+@@ -1227,6 +1227,7 @@
+ };
+ 
+ struct wpa_driver_ap_params {
++	int dfs_follow_station;
+ 	/**
+ 	 * head - Beacon head from IEEE 802.11 header to IEs before TIM IE
+ 	 */
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -4533,6 +4533,9 @@
+ #endif /* CONFIG_IEEE80211AX */
+ 
+ 
++static int nl80211_put_freq_params(struct nl_msg *msg,
++				   const struct hostapd_freq_params *freq);
++
+ static int wpa_driver_nl80211_set_ap(void *priv,
+ 				     struct wpa_driver_ap_params *params)
+ {
+@@ -4549,6 +4552,8 @@
+ 	struct wpa_driver_mesh_bss_params mesh_params;
+ #endif /* CONFIG_MESH */
+ 
++	if (params->dfs_follow_station && !params->freq)
++		return -EINVAL;
+ 	beacon_set = params->reenable ? 0 : bss->beacon_set;
+ 
+ 	wpa_printf(MSG_DEBUG, "nl80211: Set beacon (beacon_set=%d)",
+@@ -4571,6 +4576,10 @@
+ 	wpa_printf(MSG_DEBUG, "nl80211: ssid=%s",
+ 		   wpa_ssid_txt(params->ssid, params->ssid_len));
+ 	if (!(msg = nl80211_bss_msg(bss, 0, cmd)) ||
++	    /* Linux 6.18 AP_SETTINGS_FLAGS=309, private paired bit 31. */
++	    (!beacon_set && params->dfs_follow_station &&
++	     (nla_put_u32(msg, 309, 1U << 31) ||
++	      nl80211_put_freq_params(msg, params->freq))) ||
+ 	    nla_put(msg, NL80211_ATTR_BEACON_HEAD, params->head_len,
+ 		    params->head) ||
+ 	    nla_put(msg, NL80211_ATTR_BEACON_TAIL, params->tail_len,
+@@ -4833,6 +4842,8 @@
+ 			   ret, strerror(-ret));
+ 	} else {
+ 		bss->beacon_set = 1;
++		if (params->dfs_follow_station)
++			bss->freq = params->freq->freq;
+ 		nl80211_set_bss(bss, params->cts_protect, params->preamble,
+ 				params->short_slot_time, params->ht_opmode,
+ 				params->isolate, params->basic_rates);
+diff --git a/src/common/version.h b/src/common/version.h
+--- a/src/common/version.h
++++ b/src/common/version.h
+@@ -9,6 +9,6 @@
+ #define GIT_VERSION_STR_POSTFIX ""
+ #endif /* GIT_VERSION_STR_POSTFIX */
+ 
+-#define VERSION_STR "2.10" VERSION_STR_POSTFIX GIT_VERSION_STR_POSTFIX
++#define VERSION_STR "2.10-manet-dfs-follow-v1" VERSION_STR_POSTFIX GIT_VERSION_STR_POSTFIX
+ 
+ #endif /* VERSION_H */

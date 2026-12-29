@@ -1,0 +1,216 @@
+wifi: mt76: forget peers and interfaces from before a full reset
+
+A full chip reset clears the table of peers (dev->wcid[], wcid_mask), which
+all bands of a card share. mac80211 does not know that. While it still
+restores one band, it can remove a peer of the other band that was added
+before the reset, for example the access point of a station that lost its
+link during the reset. That late removal gives back a table index that
+already belongs to a restored peer. The next peer gets the same index, one
+of the two is freed, and the table keeps a pointer to freed memory. The
+kernel then crashes in mt76_rx_aggr_reorder() or in the next reset.
+
+Number the resets. Each entry carries the number under which it was added,
+and mt76_wcid_known() tells whether it is still valid. An entry from before
+the last reset has no index to give back and no slot to clear. A known entry
+that is added a second time is released first.
+
+Empty the lists of a reset with their locks held, unlink entries one by one,
+and take an entry out of the table before it is cleaned up if adding it
+failed.
+---
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mac80211.c b/drivers/net/wireless/mediatek/mt76/mac80211.c
+--- a/drivers/net/wireless/mediatek/mt76/mac80211.c
++++ b/drivers/net/wireless/mediatek/mt76/mac80211.c
+@@ -683,6 +683,7 @@ mt76_alloc_device(struct device *pdev, unsigned int size,
+ 	dev->dev = pdev;
+ 	dev->drv = drv_ops;
+ 	dev->dma_dev = pdev;
++	dev->wcid_gen = 1;
+ 
+ 	phy = &dev->phy;
+ 	phy->dev = dev;
+@@ -829,7 +830,13 @@ static void mt76_reset_phy(struct mt76_phy *phy)
+ 	if (!phy)
+ 		return;
+ 
+-	INIT_LIST_HEAD(&phy->tx_list);
++	/* A station between pre_rcu_remove and sta_remove is no longer
++	 * in the table. Its cleanup must not unlink from a reused head.
++	 */
++	spin_lock_bh(&phy->tx_lock);
++	while (!list_empty(&phy->tx_list))
++		list_del_init(phy->tx_list.next);
++	spin_unlock_bh(&phy->tx_lock);
+ 	phy->num_sta = 0;
+ 	phy->chanctx = NULL;
+ 	mt76_roc_complete(phy);
+@@ -853,8 +860,13 @@ void mt76_reset_device(struct mt76_dev *dev)
+ 	}
+ 	rcu_read_unlock();
+ 
+-	INIT_LIST_HEAD(&dev->wcid_list);
+-	INIT_LIST_HEAD(&dev->sta_poll_list);
++	/* Include unpublished stations still waiting for TX status. */
++	mt76_tx_status_check(dev, true);
++	spin_lock_bh(&dev->sta_poll_lock);
++	while (!list_empty(&dev->sta_poll_list))
++		list_del_init(dev->sta_poll_list.next);
++	spin_unlock_bh(&dev->sta_poll_lock);
++	dev->wcid_gen++;
+ 	dev->vif_mask = 0;
+ 	memset(dev->wcid_mask, 0, sizeof(dev->wcid_mask));
+ 
+@@ -1587,6 +1599,17 @@ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
+ }
+ EXPORT_SYMBOL_GPL(mt76_rx_poll_complete);
+ 
++/* Take an entry out of the table, unless another one has its place by now */
++static void mt76_wcid_unpublish(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	lockdep_assert_held(&dev->mutex);
++
++	spin_lock_bh(&dev->status_lock);
++	if (rcu_access_pointer(dev->wcid[wcid->idx]) == wcid)
++		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
++	spin_unlock_bh(&dev->status_lock);
++}
++
+ static int
+ mt76_sta_add(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 	     struct ieee80211_sta *sta)
+@@ -1599,9 +1622,13 @@ mt76_sta_add(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 
+ 	mutex_lock(&dev->mutex);
+ 
++	/* A second full reset can come while mac80211 restores the stations
++	 * after the first one, which then arrive here twice.
++	 */
++	if (mt76_wcid_known(dev, wcid))
++		__mt76_sta_remove(phy, vif, sta);
++
+ 	ret = dev->drv->sta_add(dev, vif, sta);
+-	if (ret)
+-		goto out;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(sta->txq); i++) {
+ 		struct mt76_txq *mtxq;
+@@ -1610,16 +1637,20 @@ mt76_sta_add(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 			continue;
+ 
+ 		mtxq = (struct mt76_txq *)sta->txq[i]->drv_priv;
+-		mtxq->wcid = wcid->idx;
++		/* mac80211 can finish replay even when sta_add failed. */
++		mtxq->wcid = ret ? MT76_N_WCIDS : wcid->idx;
+ 	}
++	if (ret)
++		goto out;
+ 
++	wcid->gen = dev->wcid_gen;
+ 	published = rcu_dereference_protected(dev->wcid[wcid->idx],
+ 					      lockdep_is_held(&dev->mutex));
+ 	if (published != wcid) {
+ 		WARN_ON_ONCE(published);
+ 		ewma_signal_init(&wcid->rssi);
+-		rcu_assign_pointer(dev->wcid[wcid->idx], wcid);
+ 		mt76_wcid_init(wcid, phy->band_idx);
++		rcu_assign_pointer(dev->wcid[wcid->idx], wcid);
+ 	} else {
+ 		wcid->phy_idx = phy->band_idx;
+ 	}
+@@ -1639,6 +1670,14 @@ void __mt76_sta_remove(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
+ 	int i, idx = wcid->idx;
+ 
++	/* Failed insertion unwinds without sta_pre_rcu_remove. Drain
++	 * readers before destroying state if we still own the slot.
++	 */
++	if (rcu_access_pointer(dev->wcid[idx]) == wcid) {
++		mt76_wcid_unpublish(dev, wcid);
++		synchronize_net();
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(wcid->aggr); i++)
+ 		mt76_rx_aggr_stop(dev, wcid, i);
+ 
+@@ -1647,8 +1686,12 @@ void __mt76_sta_remove(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 
+ 	mt76_wcid_cleanup(dev, wcid);
+ 
++	if (!mt76_wcid_known(dev, wcid))
++		return;
++
+ 	mt76_wcid_mask_clear(dev->wcid_mask, idx);
+ 	phy->num_sta--;
++	wcid->gen = 0;
+ }
+ EXPORT_SYMBOL_GPL(__mt76_sta_remove);
+ 
+@@ -1711,9 +1754,7 @@ void mt76_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
+ 
+ 	mutex_lock(&dev->mutex);
+-	spin_lock_bh(&dev->status_lock);
+-	rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+-	spin_unlock_bh(&dev->status_lock);
++	mt76_wcid_unpublish(dev, wcid);
+ 	mutex_unlock(&dev->mutex);
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_pre_rcu_remove);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt76.h b/drivers/net/wireless/mediatek/mt76/mt76.h
+--- a/drivers/net/wireless/mediatek/mt76/mt76.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76.h
+@@ -415,6 +415,8 @@ struct mt76_wcid {
+ 	struct list_head poll_list;
+ 
+ 	struct mt76_wcid *def_wcid;
++
++	u32 gen; /* wcid_gen of the device when the card learned this entry */
+ };
+ 
+ struct mt76_txq {
+@@ -973,6 +975,7 @@ struct mt76_dev {
+ 	spinlock_t status_lock;
+ 
+ 	u32 wcid_mask[DIV_ROUND_UP(MT76_N_WCIDS, 32)];
++	u32 wcid_gen; /* changes with every full reset */
+ 
+ 	u64 vif_mask;
+ 
+@@ -1293,6 +1296,15 @@ __mt76_wcid_ptr(struct mt76_dev *dev, u16 idx)
+ 
+ #define mt76_wcid_ptr(dev, idx) __mt76_wcid_ptr(&(dev)->mt76, idx)
+ 
++/* A full reset empties the card and its tables. Until an entry is added again
++ * its index is void and may already belong to another one.
++ */
++static inline bool mt76_wcid_known(struct mt76_dev *dev,
++				   const struct mt76_wcid *wcid)
++{
++	return wcid->gen == dev->wcid_gen;
++}
++
+ struct mt76_dev *mt76_alloc_device(struct device *pdev, unsigned int size,
+ 				   const struct ieee80211_ops *ops,
+ 				   const struct mt76_driver_ops *drv_ops);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c b/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
+@@ -2838,9 +2838,16 @@ int mt76_connac_mcu_bss_basic_tlv(struct sk_buff *skb,
+ 	case NL80211_IFTYPE_STATION:
+ 		if (enable) {
+ 			rcu_read_lock();
+-			if (!sta)
++			if (!sta) {
+ 				sta = ieee80211_find_sta(vif,
+ 							 vif->bss_conf.bssid);
++				/* After a full reset the interface comes back
++				 * before its access point does.
++				 */
++				if (sta && !mt76_wcid_known(phy->dev,
++							    (void *)sta->drv_priv))
++					sta = NULL;
++			}
+ 			/* TODO: enable BSS_INFO_UAPSD & BSS_INFO_PM */
+ 			if (sta) {
+ 				struct mt76_wcid *wcid;

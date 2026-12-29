@@ -1,0 +1,89 @@
+Send mesh group frames to each peer when there are few
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -1837,6 +1837,33 @@ static const struct file_operations mt7915_tmr_peer_fops = {
+ 	.llseek = default_llseek,
+ };
+ 
++static int
++mt7915_mesh_group_unicast_set(void *data, u64 val)
++{
++	struct mt7915_phy *phy = data;
++
++	if (val > U8_MAX)
++		return -EINVAL;
++
++	phy->mesh_group_unicast = val;
++	ieee80211_set_mesh_group_unicast(phy->mt76->hw, val);
++
++	return 0;
++}
++
++static int
++mt7915_mesh_group_unicast_get(void *data, u64 *val)
++{
++	struct mt7915_phy *phy = data;
++
++	*val = phy->mesh_group_unicast;
++
++	return 0;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(fops_mesh_group_unicast, mt7915_mesh_group_unicast_get,
++			 mt7915_mesh_group_unicast_set, "%llu\n");
++
+ int mt7915_init_debugfs(struct mt7915_phy *phy)
+ {
+ 	struct mt7915_dev *dev = phy->dev;
+@@ -1892,6 +1919,9 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "twt_stats", dir,
+ 				    mt7915_twt_stats);
+ 	debugfs_create_file("rf_regval", 0600, dir, dev, &fops_rf_regval);
++	if (is_mt7916(&dev->mt76))
++		debugfs_create_file("mesh_group_unicast", 0600, dir, phy,
++				    &fops_mesh_group_unicast);
+ 
+ 	if (!dev->dbdc_support || phy->mt76->band_idx) {
+ 		debugfs_create_u32("dfs_hw_pattern", 0400, dir,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/init.c b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+@@ -13,6 +13,11 @@
+ #include "eeprom.h"
+ 
+ bool mt7915_mesh_bf;
++static unsigned int mesh_group_unicast = 4;
++module_param(mesh_group_unicast, uint, 0444);
++MODULE_PARM_DESC(mesh_group_unicast,
++		 "MT7916: send mesh group frames to each peer, up to this many peers (0: never)");
++
+ module_param_named(mesh_he_su_bf, mt7915_mesh_bf, bool, 0444);
+ MODULE_PARM_DESC(mesh_he_su_bf, "MT7916: HE single-user explicit beamforming for mesh peers");
+ 
+@@ -424,8 +429,11 @@ mt7915_init_wiphy(struct mt7915_phy *phy)
+ 		wiphy_ext_feature_set(wiphy,
+ 				      NL80211_EXT_FEATURE_RADAR_BACKGROUND);
+ 
+-	if (is_mt7916(&dev->mt76))
++	if (is_mt7916(&dev->mt76)) {
+ 		ieee80211_forbid_dfs_offchannel_scan(hw);
++		phy->mesh_group_unicast = mesh_group_unicast;
++		ieee80211_set_mesh_group_unicast(hw, mesh_group_unicast);
++	}
+ 
+ 	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
+ 	ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -390,6 +390,8 @@ struct mt7915_phy {
+ 	struct mt7915_half half;
+ 	u16 power_cursor; /* round-robin WCID for bounded power transactions */
+ 	bool power_active; /* enabled previously, or automatic cleanup remains */
++
++	unsigned int mesh_group_unicast;
+ };
+ 
+ struct mt7915_ipi_sample {

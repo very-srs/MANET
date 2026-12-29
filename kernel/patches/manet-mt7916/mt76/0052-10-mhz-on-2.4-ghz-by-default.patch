@@ -1,0 +1,24 @@
+wifi: mt76: mt7915: run the 2.4 GHz mesh at 10 MHz by default
+
+10 MHz reaches further than 20 MHz at the same power, and is wide enough for
+what a 2.4 GHz mesh link carries. All MT7916 radios of a mesh need the same
+setting: a band at 10 MHz and one at 20 MHz do not hear each other. A band
+that serves as station or access point without a mesh stays at 20 MHz.
+half_clock_bands=0 switches it off.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/half.c b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/half.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+@@ -24,10 +24,10 @@
+  */
+ #include "mt7915.h"
+ 
+-static int half_clock_bands;
++static int half_clock_bands = BIT(0);
+ module_param(half_clock_bands, int, 0444);
+ MODULE_PARM_DESC(half_clock_bands,
+-		 "Bands which start with 10 MHz channels, bit 0: 2.4 GHz, bit 1: 5 GHz");
++		 "Bands which start with 10 MHz channels, bit 0: 2.4 GHz (default), bit 1: 5 GHz");
+ 
+ #define HALF_BAND(_phy)		((_phy)->mt76->band_idx * 0x100000)
+ #define HALF_CTRL(_phy)		(0x83081000 + HALF_BAND(_phy))

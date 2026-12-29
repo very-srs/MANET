@@ -3,7 +3,7 @@ set -e
 export KBUILD_BUILD_USER=build
 export KBUILD_BUILD_HOST=manet
 export KBUILD_BUILD_TIMESTAMP=""
-export LOCALVERSION="${LOCALVERSION:--r1}"
+export LOCALVERSION="${LOCALVERSION:--r2}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -84,6 +84,10 @@ cp morse.ko "$MORSE_STAGING/"
 cp dot11ah/dot11ah.ko "$MORSE_STAGING/"
 make KERNEL_SRC="$BUILD" clean
 cd -
+
+# batman-adv fix kept in the MANET repo (kernel/patches/batman-adv); skip if applied
+BATMAN_PATCH="$REPO_ROOT/kernel/patches/batman-adv/0001-drop-dead-route-after-restart.patch"
+git -C "$BATMAN" apply --reverse --check "$BATMAN_PATCH" 2>/dev/null || git -C "$BATMAN" apply "$BATMAN_PATCH"
 
 # batman-adv 2026.3 is built out of tree. It replaces the kernel's own module
 # so only one batman-adv.ko exists for depmod to find.

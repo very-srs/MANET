@@ -1,0 +1,32 @@
+wifi: mt76: keep tx queues scheduled while off channel
+
+mt76_txq_schedule_list() takes a queue off the active list and skips it
+while its phy is off channel or in reset, without returning it. Frames
+already waiting then stay there until a new frame for the same queue
+arrives. A sender that has filled its socket buffer never sends one, so
+a single stream hangs after a scan. Return the queue instead. The worker
+is scheduled again when the channel switch or a partial reset is over.
+
+On hardware with several radios behind one wiphy a returned queue can end
+the scheduling round for the others. MT7915 and MT7916 register one wiphy
+per phy and are not affected.
+---
+
+diff --git a/drivers/net/wireless/mediatek/mt76/tx.c b/drivers/net/wireless/mediatek/mt76/tx.c
+--- a/drivers/net/wireless/mediatek/mt76/tx.c
++++ b/drivers/net/wireless/mediatek/mt76/tx.c
+@@ -579,8 +579,13 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ 			continue;
+ 
+ 		phy = mt76_dev_phy(dev, wcid->phy_idx);
+-		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
++		/* Keep the queue on the list. The worker runs again once the
++		 * phy is back, but nothing would put the queue back by then.
++		 */
++		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel) {
++			ieee80211_return_txq(phy->hw, txq, false);
+ 			continue;
++		}
+ 
+ 		q = phy->q_tx[qid];
+ 

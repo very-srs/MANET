@@ -1,0 +1,1100 @@
+wifi: mt76: mt7915: 10 MHz channels at half clock on the MT7916
+
+Run converters, receiver and MAC timing of a band at half speed. Every rate
+and format then works as on a 20 MHz channel, at half the speed and half the
+width, with about 3 dB more reach. Off by default (half_clock_bands). Both
+ends of a link need the same setting.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+@@ -4,7 +4,7 @@ obj-$(CONFIG_MT7915E) += mt7915e.o
+ 
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+ 	     debugfs.o bgscan.o tmr.o mmio.o tmr_trace.o power.o align.o \
+-	     streams.o
++	     streams.o half.o
+ 
+ CFLAGS_tmr_trace.o := -I$(src)
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c b/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/bgscan.c
+@@ -463,7 +463,8 @@ mt7915_bg_scan_start(struct mt7915_phy *phy, unsigned int freq,
+ 	if (scan->shutdown)
+ 		return -ESHUTDOWN;
+ 	/* Includes post-CAC monitoring. Never silently interrupt radar ownership. */
+-	if (dev->rdd2_phy || scan->dirty || work_busy(&scan->work.work))
++	if (phy->half.on || dev->rdd2_phy || scan->dirty ||
++	    work_busy(&scan->work.work))
+ 		return -EBUSY;
+ 	if (!mt7915_bg_scan_mcu_ready(dev) ||
+ 	    !test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -220,6 +220,10 @@ mt7915_radar_trigger(void *data, u64 val)
+ 	if (!val || val > RADAR_BACKGROUND)
+ 		return -EINVAL;
+ 
++	guard(mutex)(&dev->mt76.mutex);
++	if (phy->half.on)
++		return -EBUSY;
++
+ 	if (val == RADAR_BACKGROUND && !dev->rdd2_phy) {
+ 		dev_err(dev->mt76.dev, "Background radar is not enabled\n");
+ 		return -EINVAL;
+@@ -939,6 +943,52 @@ static const struct file_operations fops_tx_align = {
+ 	.llseek = default_llseek,
+ };
+ 
++/* 10 MHz channels at half clock: 0 or 1. Both ends need the same. */
++static ssize_t mt7915_half_clock_set(struct file *file,
++				     const char __user *user_buf,
++				     size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	bool on;
++	int ret;
++
++	ret = kstrtobool_from_user(user_buf, count, &on);
++	if (ret)
++		return ret;
++	if (!is_mt7916(&phy->dev->mt76))
++		return -EOPNOTSUPP;
++
++	/* wiphy_unregister drains debugfs with this mutex held. */
++	if (!mutex_trylock(&phy->mt76->hw->wiphy->mtx))
++		return -EBUSY;
++	ret = mt7915_half_set(phy, on);
++	mutex_unlock(&phy->mt76->hw->wiphy->mtx);
++
++	return ret ? ret : count;
++}
++
++static ssize_t mt7915_half_clock_get(struct file *file, char __user *user_buf,
++				     size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	char buf[128];
++	int len;
++
++	mutex_lock(&phy->dev->mt76.mutex);
++	len = mt7915_half_get(phy, buf, sizeof(buf));
++	mutex_unlock(&phy->dev->mt76.mutex);
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static const struct file_operations fops_half_clock = {
++	.write = mt7915_half_clock_set,
++	.read = mt7915_half_clock_get,
++	.open = simple_open,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
+ static const char * const mt7915_tx_paths_names[] = {
+ 	[MT7915_TX_PATHS_FULL] = "full",
+ 	[MT7915_TX_PATHS_DUAL] = "dual",
+@@ -1397,6 +1447,7 @@ mt7915_rf_regval_get(void *data, u64 *val)
+ 	u32 regval;
+ 	int ret;
+ 
++	guard(mutex)(&dev->mt76.mutex);
+ 	ret = mt7915_mcu_rf_regval(dev, dev->mt76.debugfs_reg, &regval, false);
+ 	if (ret)
+ 		return ret;
+@@ -1412,6 +1463,7 @@ mt7915_rf_regval_set(void *data, u64 val)
+ 	struct mt7915_dev *dev = data;
+ 	u32 val32 = val;
+ 
++	guard(mutex)(&dev->mt76.mutex);
+ 	return mt7915_mcu_rf_regval(dev, dev->mt76.debugfs_reg, &val32, true);
+ }
+ 
+@@ -1815,6 +1867,7 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
+ 	debugfs_create_file("muru_debug", 0600, dir, dev, &fops_muru_debug);
+ 	debugfs_create_file("peer_tx_paths", 0600, dir, phy, &fops_peer_tx_paths);
+ 	debugfs_create_file("tx_align", 0600, dir, phy, &fops_tx_align);
++	debugfs_create_file("half_clock", 0600, dir, phy, &fops_half_clock);
+ 	debugfs_create_file("muru_stats", 0400, dir, phy,
+ 			    &mt7915_muru_stats_fops);
+ 	debugfs_create_file("hw-queues", 0400, dir, phy,
+@@ -1965,6 +2018,10 @@ static ssize_t mt7915_sta_fixed_rate_set(struct file *file,
+ 
+ out:
+ 	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	guard(mutex)(&dev->mt76.mutex);
++	if (field == RATE_PARAM_FIXED && phy.type == MT_PHY_TYPE_CCK &&
++	    msta->vif->phy->half.want)
++		return -EINVAL;
+ 	ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy, field);
+ 	if (ret)
+ 		return -EFAULT;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/half.c b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+@@ -0,0 +1,445 @@
++// SPDX-License-Identifier: ISC
++/* 10 MHz channels at half clock.
++ *
++ * The firmware of the MT7916 can tune to a 10 MHz channel but never sends
++ * or receives a real 10 MHz signal. Everything that is missing sits in
++ * registers: converters, receiver and MAC timing at half speed. Every rate
++ * and format then works as on a 20 MHz channel, at half the speed, half the
++ * width and about 3 dB more reach. The channel is set up as an ordinary
++ * 20 MHz channel first. mac80211 and the firmware keep believing in that.
++ *
++ * At half clock the card does not reset one receive block (OPOST) after a
++ * reception that broke off, and then stays deaf. The block is held on, and
++ * a routine in the firmware's memory, called every 0.25 ms by one of its
++ * own timers, restarts it when the receiver stands still.
++ *
++ * The clock of the MAC is shared by both bands. While one band is at 10 MHz,
++ * a 20 MHz band pads its bundles to twice their length and loses about half
++ * of its speed.
++ */
++#include "mt7915.h"
++
++static int half_clock_bands;
++module_param(half_clock_bands, int, 0444);
++MODULE_PARM_DESC(half_clock_bands,
++		 "Bands which start with 10 MHz channels, bit 0: 2.4 GHz, bit 1: 5 GHz");
++
++#define HALF_BAND(_phy)		((_phy)->mt76->band_idx * 0x100000)
++#define HALF_CTRL(_phy)		(0x83081000 + HALF_BAND(_phy))
++#define HALF_CTRL_BAND		GENMASK(30, 28)
++#define HALF_STATE(_phy)	(0x83081040 + HALF_BAND(_phy))
++#define HALF_BLOCKS(_phy)	(0x83081044 + HALF_BAND(_phy))
++#define HALF_OPOST_MASK		GENMASK(7, 6)
++#define HALF_OPOST_RESTART	BIT(7)
++#define HALF_OPOST_ON		GENMASK(7, 6)
++#define HALF_DRIFT(_phy)	(0x83086010 + HALF_BAND(_phy))
++#define HALF_DRIFT_MASK		(GENMASK(27, 16) | GENMASK(11, 0))
++#define HALF_SAMPLES(_phy)	(0x8308f090 + HALF_BAND(_phy))
++#define HALF_SAMPLES_10M	0xacf40000
++#define HALF_RESAMPLE(_phy)	(0x8308f104 + HALF_BAND(_phy))
++#define HALF_RESAMPLE_STEP	GENMASK(27, 16)
++#define HALF_RXCLK(_phy)	(0x830a3000 + HALF_BAND(_phy))
++#define HALF_RXCLK_DIV		GENMASK(1, 0)
++#define HALF_TXSTRETCH(_phy)	(0x830ab55c + HALF_BAND(_phy))
++#define HALF_TXSTRETCH_MASK	GENMASK(30, 29)
++
++#define HALF_GATE(_n)		(0x8102600c + (_n) * 4)
++#define HALF_GATE_ON		BIT(15)
++#define HALF_MAC_CLOCK		0x820b00a0
++#define HALF_MAC_CLOCK_10M	5
++
++/* The receiver guard, for this one build of the firmware */
++#define HALF_GUARD_CODE		0x02227200
++#define HALF_GUARD_SETUP	(HALF_GUARD_CODE + 0x100)
++#define HALF_GUARD_BOX(_phy)	(0x02227700 + (_phy)->mt76->band_idx * 0x80)
++#define HALF_GUARD_HOOK		0x02231e40
++#define HALF_GUARD_HOOK_ORIG	0xe00a1a80
++#define HALF_GUARD_TIMER(_phy)	(0x820ec060 + (_phy)->mt76->band_idx * 0x10000)
++#define HALF_GUARD_TIMER_ON	BIT(19)
++#define HALF_GUARD_PERIOD	250	/* us */
++#define HALF_GUARD_TSF		3	/* runs without an interface */
++#define HALF_USEC		0x820eb37c
++
++enum {
++	HALF_BOX_REQUEST = 0x00,
++	HALF_BOX_BAND = 0x04,
++	HALF_BOX_TSF = 0x08,
++	HALF_BOX_PERIOD = 0x0c,
++	HALF_BOX_RESULT = 0x10,
++	HALF_BOX_ACTIVE = 0x14,
++	HALF_BOX_STATE = 0x18,
++	HALF_BOX_BLOCKS = 0x1c,
++	HALF_BOX_BLOCKS_RESTART = 0x20,
++	HALF_BOX_BLOCKS_ON = 0x24,
++	HALF_BOX_TXSTRETCH = 0x28,
++	HALF_BOX_TXSTRETCH_KEEP = 0x2c,
++	HALF_BOX_TICKS = 0x30,
++	HALF_BOX_RESTARTS = 0x34,
++	HALF_BOX_USEC = 0x48,
++	HALF_BOX_SIZE = 0x80,
++};
++
++/* NDS32 code. The source is tickh.s next to this patch series. */
++static const u32 mt7915_half_guard[] = {
++	0x04003040, 0x27225046, 0x00875258, 0x01145040, 0x0600524e, 0x80ff5250,
++	0x6e00534e, 0x12800104, 0x00004004, 0x0f801104, 0x0f804114, 0x0c00124e,
++	0x01041240, 0x10802104, 0x06045140, 0x0400524e, 0x10801114, 0x0c801104,
++	0x01801050, 0x0c801114, 0x05801104, 0x3e00124e, 0x06801104, 0x90a02246,
++	0x00002158, 0x4000f044, 0xfffff750, 0x1e00f24e, 0x00805004, 0x1a40514c,
++	0x00005004, 0x01905240, 0x0480525c, 0xf2ff534e, 0x07801104, 0x08802104,
++	0x09805104, 0x00802014, 0x00805014, 0x0d801104, 0x01801050, 0x0d801114,
++	0x0a801104, 0x1200124e, 0x00802004, 0x0b805104, 0x02145140, 0x0a00514c,
++	0x00805014, 0x0e801104, 0x01801050, 0x0e801114, 0x00005004, 0x01905240,
++	0x14802104, 0x00142140, 0x14802114, 0x13802104, 0x06141140, 0x0400124e,
++	0x13805114, 0x0078004a, 0x00000000, 0x00000000, 0xbcb80f3a, 0x27226046,
++	0x00076358, 0x00007304, 0x0800734e, 0x80006350, 0x00007304, 0x5e00724e,
++	0x00000044, 0x00000314, 0x01008044, 0x4440744c, 0x01000304, 0x02001304,
++	0xf0ffff51, 0x04fc2f40, 0x73009e46, 0x68889458, 0x0124e04b, 0x00803f04,
++	0x1080ff51, 0x0400a040, 0xd0873150, 0x01000304, 0x03001044, 0x02002304,
++	0x03004304, 0x4d009e46, 0x3a849458, 0x0124e04b, 0x0820a540, 0x0400a540,
++	0x01000304, 0x03001044, 0x01002044, 0x27223046, 0x00823158, 0x04184340,
++	0x4d009e46, 0x44849458, 0x0124e04b, 0x0820a540, 0x0400a540, 0x0400a314,
++	0x14000048, 0x01000304, 0x03001044, 0x00002044, 0x00003044, 0x00004044,
++	0x4d009e46, 0x44849458, 0x0124e04b, 0x04000314, 0xa100fe46, 0x808af758,
++	0x84b80f3a, 0x003c004a,
++};
++
++/* Measured on MT7916: neither the main detector of band 1 nor the dedicated
++ * one notices that band 0 and the shared MAC clock run at half speed. Pulse
++ * count, spacing and time base stay the same. A band with radar detection of
++ * its own has to stay at full clock, that was never measured.
++ */
++bool mt7915_half_radar(struct mt7915_phy *phy)
++{
++	struct mt7915_dev *dev = phy->dev;
++
++	return phy->mt76->cap.has_5ghz &&
++	       (dev->half_rdd_mask || dev->rdd2_phy || dev->bg_scan.dirty);
++}
++
++static struct mt7915_phy *mt7915_half_other(struct mt7915_phy *phy)
++{
++	return phy == &phy->dev->phy ? mt7915_ext_phy(phy->dev) :
++				       &phy->dev->phy;
++}
++
++static bool mt7915_half_guard_runs(struct mt7915_phy *phy)
++{
++	return mt76_rr(phy->dev, HALF_GUARD_TIMER(phy)) & HALF_GUARD_TIMER_ON;
++}
++
++/* Runs the setup routine once in the firmware: it is entered through the
++ * handler of a harmless query and goes on to the real handler afterwards.
++ */
++static int mt7915_half_guard_call(struct mt7915_phy *phy, u32 request)
++{
++	struct mt7915_dev *dev = phy->dev;
++	u32 box = HALF_GUARD_BOX(phy), val;
++	bool install = request == 1;
++	int ret;
++
++	if (test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++	    mt76_rr(dev, HALF_GUARD_HOOK) != HALF_GUARD_HOOK_ORIG)
++		return -EBUSY;
++
++	mt76_wr(dev, box + HALF_BOX_RESULT, ~0);
++	mt76_wr(dev, box + HALF_BOX_REQUEST, request);
++	mt76_wr(dev, HALF_GUARD_HOOK, HALF_GUARD_SETUP);
++	ret = mt7915_mcu_rf_regval(dev, 0, &val, false);
++	mt76_wr(dev, HALF_GUARD_HOOK, HALF_GUARD_HOOK_ORIG);
++	/* setup serves the first pending box, even on the next band's call. */
++	if (ret || mt76_rr(dev, box + HALF_BOX_REQUEST)) {
++		mt76_wr(dev, box + HALF_BOX_REQUEST, 0);
++		return ret ?: -EIO;
++	}
++
++	if (mt76_rr(dev, HALF_GUARD_HOOK) != HALF_GUARD_HOOK_ORIG ||
++	    mt76_rr(dev, box + HALF_BOX_RESULT) ||
++	    mt7915_half_guard_runs(phy) != install)
++		return -EIO;
++
++	return 0;
++}
++
++static int mt7915_half_guard_start(struct mt7915_phy *phy)
++{
++	struct mt7915_dev *dev = phy->dev;
++	u32 box = HALF_GUARD_BOX(phy), blocks;
++	int i;
++
++	if (!dev->half_wm_compatible ||
++	    mt76_rr(dev, HALF_GUARD_HOOK) != HALF_GUARD_HOOK_ORIG)
++		return -EOPNOTSUPP;
++
++	if (mt7915_half_guard_runs(phy))
++		return -EBUSY;
++
++	if (!dev->half_guard_loaded) {
++		/* The code and both mailboxes are shared. */
++		if (mt76_rr(dev, HALF_GUARD_TIMER(phy) ^ 0x10000) &
++		    HALF_GUARD_TIMER_ON)
++			return -EBUSY;
++
++		for (i = 0; i < ARRAY_SIZE(mt7915_half_guard); i++)
++			mt76_wr(dev, HALF_GUARD_CODE + i * 4,
++				mt7915_half_guard[i]);
++		for (i = 0; i < ARRAY_SIZE(mt7915_half_guard); i++)
++			if (mt76_rr(dev, HALF_GUARD_CODE + i * 4) !=
++			    mt7915_half_guard[i])
++				return -EIO;
++		for (i = 0; i < 2 * HALF_BOX_SIZE; i += 4)
++			mt76_wr(dev, 0x02227700 + i, 0);
++		dev->half_guard_loaded = true;
++	}
++
++	for (i = 0; i < HALF_BOX_SIZE; i += 4)
++		mt76_wr(dev, box + i, 0);
++	blocks = mt76_rr(dev, HALF_BLOCKS(phy)) & ~HALF_OPOST_MASK;
++	mt76_wr(dev, box + HALF_BOX_BAND, phy->mt76->band_idx);
++	mt76_wr(dev, box + HALF_BOX_TSF, HALF_GUARD_TSF);
++	mt76_wr(dev, box + HALF_BOX_PERIOD, HALF_GUARD_PERIOD);
++	mt76_wr(dev, box + HALF_BOX_STATE, HALF_STATE(phy));
++	mt76_wr(dev, box + HALF_BOX_BLOCKS, HALF_BLOCKS(phy));
++	mt76_wr(dev, box + HALF_BOX_BLOCKS_RESTART, blocks | HALF_OPOST_RESTART);
++	mt76_wr(dev, box + HALF_BOX_BLOCKS_ON, blocks | HALF_OPOST_ON);
++	mt76_wr(dev, box + HALF_BOX_TXSTRETCH, HALF_TXSTRETCH(phy));
++	mt76_wr(dev, box + HALF_BOX_TXSTRETCH_KEEP,
++		(u32)~HALF_TXSTRETCH_MASK);
++	mt76_wr(dev, box + HALF_BOX_USEC, HALF_USEC);
++
++	return mt7915_half_guard_call(phy, 1);
++}
++
++/* The MAC clock is shared, and the firmware writes it again when either band
++ * changes its channel.
++ */
++void mt7915_half_mac_clock(struct mt7915_phy *phy)
++{
++	struct mt7915_phy *other = mt7915_half_other(phy);
++	bool on = phy->half.on || (other && other->half.on);
++	struct mt7915_dev *dev = phy->dev;
++	u32 val, target;
++
++	if (!on && !dev->half_mac_clock)
++		return;
++
++	val = mt76_rr(dev, HALF_MAC_CLOCK);
++	if (val != HALF_MAC_CLOCK_10M)
++		dev->half_mac_saved = val;
++	target = on ? HALF_MAC_CLOCK_10M : dev->half_mac_saved;
++	if (val != target)
++		mt76_wr(dev, HALF_MAC_CLOCK, target);
++	dev->half_mac_clock = on;
++}
++
++static u32 mt7915_half_drift(u32 val, u32 mask)
++{
++	u32 n = FIELD_GET(mask, val);
++
++	/* Round ties to even, as in width.py. */
++	return (val & ~mask) | FIELD_PREP(mask, n / 2 + ((n & 3) == 3));
++}
++
++static void mt7915_half_write(struct mt7915_phy *phy, bool on)
++{
++	const struct mt7915_half *h = &phy->half;
++	struct mt7915_dev *dev = phy->dev;
++	int i;
++
++	/* The receiver only starts cleanly with the clock of both bands
++	 * stopped around the change.
++	 */
++	for (i = 0; i < 2; i++)
++		mt76_clear(dev, HALF_GATE(i), HALF_GATE_ON);
++	usleep_range(300, 400);
++
++	mt7915_half_mac_clock(phy);
++	mt7915_mac_set_timing(phy);
++	for (i = 0; i < ARRAY_SIZE(h->regs); i++)
++		mt76_wr(dev, h->regs[i].addr,
++			on ? h->regs[i].half : h->regs[i].full);
++
++	usleep_range(300, 400);
++	for (i = 0; i < 2; i++)
++		mt76_set(dev, HALF_GATE(i), HALF_GATE_ON);
++	usleep_range(4000, 5000);
++
++	mt76_rmw(dev, HALF_BLOCKS(phy), HALF_OPOST_MASK, HALF_OPOST_RESTART);
++	mt76_rmw(dev, HALF_BLOCKS(phy), HALF_OPOST_MASK, on ? HALF_OPOST_ON : 0);
++}
++
++static bool mt7915_half_check(struct mt7915_phy *phy)
++{
++	const struct mt7915_half *h = &phy->half;
++	struct mt7915_dev *dev = phy->dev;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(h->regs); i++) {
++		/* the guard looks after these */
++		if (h->regs[i].addr == HALF_TXSTRETCH(phy))
++			continue;
++		if (mt76_rr(dev, h->regs[i].addr) != h->regs[i].half)
++			return false;
++	}
++
++	return (mt76_rr(dev, HALF_BLOCKS(phy)) & HALF_OPOST_MASK) == HALF_OPOST_ON &&
++	       mt76_rr(dev, HALF_GUARD_BOX(phy) + HALF_BOX_ACTIVE) &&
++	       mt7915_half_guard_runs(phy);
++}
++
++/* At the end of a channel switch, the registers hold the 20 MHz values */
++int mt7915_half_start(struct mt7915_phy *phy)
++{
++	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
++	struct mt7915_half *h = &phy->half;
++	struct mt7915_dev *dev = phy->dev;
++	u32 val;
++	int ret, i = 0;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	if (!h->want || h->on || phy->mt76->offchannel ||
++	    !test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
++		return 0;
++
++	/* The radar detector was never tried at half clock */
++	if ((chandef->width != NL80211_CHAN_WIDTH_20 &&
++	     chandef->width != NL80211_CHAN_WIDTH_20_NOHT) ||
++	    chandef->chan->flags & IEEE80211_CHAN_RADAR ||
++	    chandef->chan->band == NL80211_BAND_6GHZ ||
++	    mt7915_half_radar(phy)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	/* Never take a second snapshot of an already slowed PHY. */
++	if (FIELD_GET(HALF_CTRL_BAND, mt76_rr(dev, HALF_CTRL(phy))) !=
++	    phy->mt76->band_idx ||
++	    mt76_rr(dev, HALF_RXCLK(phy)) & HALF_RXCLK_DIV ||
++	    mt76_rr(dev, HALF_BLOCKS(phy)) & HALF_OPOST_MASK) {
++		ret = -EIO;
++		goto out;
++	}
++
++	ret = mt7915_half_guard_start(phy);
++	if (ret)
++		goto out;
++
++#define HALF_REG(_addr, _half) do {					\
++		val = mt76_rr(dev, _addr);				\
++		h->regs[i].addr = _addr;				\
++		h->regs[i].full = val;					\
++		h->regs[i++].half = _half;				\
++	} while (0)
++
++	HALF_REG(HALF_CTRL(phy), (val & ~HALF_CTRL_BAND) |
++				 FIELD_PREP(HALF_CTRL_BAND, 4));
++	HALF_REG(HALF_TXSTRETCH(phy), val & ~HALF_TXSTRETCH_MASK);
++	HALF_REG(HALF_DRIFT(phy),
++		 mt7915_half_drift(mt7915_half_drift(val, GENMASK(27, 16)),
++				   GENMASK(11, 0)));
++	HALF_REG(HALF_RESAMPLE(phy),
++		 (val & ~HALF_RESAMPLE_STEP) |
++		 FIELD_PREP(HALF_RESAMPLE_STEP,
++			    FIELD_GET(HALF_RESAMPLE_STEP, val) / 2));
++	HALF_REG(HALF_SAMPLES(phy), HALF_SAMPLES_10M);
++	HALF_REG(HALF_RXCLK(phy), (val & ~HALF_RXCLK_DIV) | 1);
++#undef HALF_REG
++	BUILD_BUG_ON(ARRAY_SIZE(h->regs) != 6);
++
++	h->on = true;
++	mt7915_half_write(phy, true);
++	mt76_wr(dev, HALF_GUARD_BOX(phy) + HALF_BOX_ACTIVE, 1);
++	h->starts++;
++out:
++	if (ret)
++		dev_warn(dev->mt76.dev,
++			 "band %u stays at 20 MHz, half clock not possible (%d)\n",
++			 phy->mt76->band_idx, ret);
++	h->error = ret;
++
++	return ret;
++}
++
++/* Before a channel switch, a stop or anything else that needs 20 MHz */
++void mt7915_half_stop(struct mt7915_phy *phy)
++{
++	struct mt7915_half *h = &phy->half;
++
++	lockdep_assert_held(&phy->dev->mt76.mutex);
++
++	if (!h->on)
++		return;
++
++	mt76_wr(phy->dev, HALF_GUARD_BOX(phy) + HALF_BOX_ACTIVE, 0);
++	if (mt7915_half_guard_runs(phy) && mt7915_half_guard_call(phy, 2))
++		dev_warn(phy->dev->mt76.dev, "half clock timer stop failed\n");
++	h->on = false;
++	mt7915_half_write(phy, false);
++}
++
++/* A full reset: registers and firmware memory are fresh */
++void mt7915_half_forget(struct mt7915_dev *dev)
++{
++	struct mt7915_phy *phy2 = mt7915_ext_phy(dev);
++
++	dev->phy.half.on = false;
++	if (phy2)
++		phy2->half.on = false;
++	dev->half_guard_loaded = false;
++	dev->half_wm_compatible = false;
++	dev->half_mac_clock = false;
++	dev->half_rdd_mask = 0;
++}
++
++/* From mac_work, every 100 ms with dev->mt76.mutex held */
++void mt7915_half_tick(struct mt7915_phy *phy)
++{
++	struct mt7915_half *h = &phy->half;
++
++	if (!h->on || phy->mt76->offchannel ||
++	    test_bit(MT76_RESET, &phy->mt76->state) ||
++	    test_bit(MT76_MCU_RESET, &phy->dev->mphy.state))
++		return;
++
++	mt7915_half_mac_clock(phy);
++	if (mt7915_half_check(phy))
++		return;
++
++	/* something else wrote the registers, or a partial reset */
++	h->repairs++;
++	if (!mt7915_half_guard_runs(phy)) {
++		h->error = mt7915_half_guard_start(phy);
++		if (h->error) {
++			mt7915_half_stop(phy);
++			return;
++		}
++	}
++	mt7915_half_write(phy, true);
++	mt76_wr(phy->dev, HALF_GUARD_BOX(phy) + HALF_BOX_ACTIVE, 1);
++}
++
++int mt7915_half_get(struct mt7915_phy *phy, char *buf, int size)
++{
++	struct mt7915_half *h = &phy->half;
++	u32 box = HALF_GUARD_BOX(phy), ticks = 0, restarts = 0;
++
++	lockdep_assert_held(&phy->dev->mt76.mutex);
++
++	if (h->on) {
++		ticks = mt76_rr(phy->dev, box + HALF_BOX_TICKS);
++		restarts = mt76_rr(phy->dev, box + HALF_BOX_RESTARTS);
++	}
++
++	return scnprintf(buf, size,
++			 "%s %s starts=%u repairs=%u ticks=%u restarts=%u error=%d\n",
++			 h->want ? "on" : "off",
++			 h->on ? "active" : "idle", h->starts, h->repairs,
++			 ticks, restarts, h->error);
++}
++
++void mt7915_half_init(struct mt7915_phy *phy)
++{
++	phy->half.want = is_mt7916(&phy->dev->mt76) &&
++			 half_clock_bands & BIT(phy->mt76->band_idx);
++}
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/init.c b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+@@ -349,9 +349,9 @@ mt7915_regd_notifier(struct wiphy *wiphy,
+ 
+ 	cfg80211_hold_main_stop_v3(wiphy);
+ 
+-	if (READ_ONCE(dev->rdd2_phy))
+-		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
+ 	mutex_lock(&dev->mt76.mutex);
++	if (dev->rdd2_phy)
++		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
+ 	mt7915_bg_scan_stop(dev, -ECANCELED);
+ 	memcpy(dev->mt76.alpha2, request->alpha2, sizeof(dev->mt76.alpha2));
+ 	dev->mt76.region = request->dfs_region;
+@@ -710,6 +710,7 @@ mt7915_register_ext_phy(struct mt7915_dev *dev, struct mt7915_phy *phy)
+ 
+ 	INIT_DELAYED_WORK(&mphy->mac_work, mt7915_mac_work);
+ 	mt7915_align_init(phy);
++	mt7915_half_init(phy);
+ 
+ 	mt7915_eeprom_parse_hw_cap(dev, phy);
+ 
+@@ -1266,6 +1267,7 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	INIT_WORK(&dev->rc_work, mt7915_mac_sta_rc_work);
+ 	INIT_DELAYED_WORK(&dev->mphy.mac_work, mt7915_mac_work);
+ 	mt7915_align_init(&dev->phy);
++	mt7915_half_init(&dev->phy);
+ 	INIT_LIST_HEAD(&dev->sta_rc_list);
+ 	INIT_LIST_HEAD(&dev->twt_list);
+ 	dev->tmr_spe = -1;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -882,6 +882,17 @@ void mt7915_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
+ 
+ 	mt76_connac2_mac_write_txwi(dev, txwi, skb, wcid, key, pid, qid, changed);
+ 
++	/* no 11b at half clock, 6 Mbit/s instead */
++	if (READ_ONCE(((struct mt7915_phy *)mphy->priv)->half.want) &&
++	    txwi[2] & cpu_to_le32(MT_TXD2_FIX_RATE) &&
++	    FIELD_GET(MT_TX_RATE_MODE,
++		      le32_get_bits(txwi[6], MT_TXD6_TX_RATE)) ==
++	    MT_PHY_TYPE_CCK)
++		le32p_replace_bits(&txwi[6],
++				   FIELD_PREP(MT_TX_RATE_MODE,
++					      MT_PHY_TYPE_OFDM) | 0xb,
++				   MT_TXD6_TX_RATE);
++
+ 	if (mt76_testmode_enabled(mphy))
+ 		mt7915_mac_write_txwi_tm(mphy->priv, txwi, skb);
+ }
+@@ -974,6 +985,11 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			txd[2] |= cpu_to_le32(MT_TXD2_FIX_RATE);
+ 			txd[3] |= cpu_to_le32(MT_TXD3_BA_DISABLE);
+ 			u32 rate = READ_ONCE(dev->tmr_rate);
++			struct mt7915_vif *mvif = vif ? (void *)vif->drv_priv : NULL;
++
++			if (mvif && READ_ONCE(mvif->phy->half.want) &&
++			    !FIELD_GET(MT_TX_RATE_MODE, FIELD_GET(MT_TXD6_TX_RATE, rate)))
++				rate = 0;
+ 
+ 			if (rate) {
+ 				/* Optional fixed rate and channel width. */
+@@ -1408,11 +1424,17 @@ void mt7915_mac_set_timing(struct mt7915_phy *phy)
+ 		   FIELD_PREP(MT_TIMEOUT_VAL_CCA, 28);
+ 	u8 band = phy->mt76->band_idx;
+ 	int eifs_ofdm = 84, sifs = 10, offset;
++	bool half = phy->half.on;
+ 	bool a_band = !(phy->mt76->chandef.chan->band == NL80211_BAND_2GHZ);
+ 
+ 	if (!test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
+ 		return;
+ 
++	/* replies start later and their preamble lasts twice as long */
++	if (half)
++		ofdm = FIELD_PREP(MT_TIMEOUT_VAL_PLCP, 240) |
++		       FIELD_PREP(MT_TIMEOUT_VAL_CCA, 112);
++
+ 	if (ext_phy)
+ 		coverage_class = max_t(s16, dev->phy.coverage_class,
+ 				       ext_phy->coverage_class);
+@@ -1445,7 +1467,7 @@ void mt7915_mac_set_timing(struct mt7915_phy *phy)
+ 		FIELD_PREP(MT_IFS_SIFS, sifs) |
+ 		FIELD_PREP(MT_IFS_SLOT, phy->slottime));
+ 
+-	if (phy->slottime < 20 || a_band)
++	if (phy->slottime < 20 || a_band || half || phy->half.want)
+ 		val = MT7915_CFEND_RATE_DEFAULT;
+ 	else
+ 		val = MT7915_CFEND_RATE_11B;
+@@ -1612,6 +1634,8 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 	mt76_connac2_tx_token_put(&dev->mt76);
+ 	idr_init(&dev->mt76.token);
+ 
++	mt7915_half_forget(dev);
++
+ 	/* The new firmware runs neither radar detector. Without this, the
+ 	 * replay on the same channel finds the old state and starts none.
+ 	 */
+@@ -1769,7 +1793,7 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ /* system error recovery */
+ void mt7915_mac_reset_work(struct work_struct *work)
+ {
+-	struct mt7915_phy *phy2;
++	struct mt7915_phy *phy2, *rdd2;
+ 	struct mt76_phy *ext_phy;
+ 	struct mt7915_dev *dev;
+ 	int i;
+@@ -1783,11 +1807,14 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 	if (ext_phy)
+ 		cfg80211_hold_main_stop_v3(ext_phy->hw->wiphy);
+ 
+-	if (READ_ONCE(dev->rdd2_phy))
+-		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
++	rdd2 = READ_ONCE(dev->rdd2_phy);
++	if (rdd2)
++		cfg80211_background_cac_abort(rdd2->mt76->hw->wiphy);
+ 
+ 	/* A receiver retune interrupted by recovery needs a full reinit. */
+ 	mutex_lock(&dev->mt76.mutex);
++	if (!rdd2 && dev->rdd2_phy)
++		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
+ 	mt7915_hold_stop(dev);
+ 	if (mt7915_bg_scan_reset(dev))
+ 		dev->recovery.restart = true;
+@@ -1897,6 +1924,12 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 	napi_schedule(&dev->mt76.tx_napi);
+ 	local_bh_enable();
+ 
++	/* L1 can lose just the MAC timing without changing the PHY words. */
++	if (dev->phy.half.on)
++		mt7915_mac_set_timing(&dev->phy);
++	if (phy2 && phy2->half.on)
++		mt7915_mac_set_timing(phy2);
++
+ 	ieee80211_wake_queues(mt76_hw(dev));
+ 	if (ext_phy)
+ 		ieee80211_wake_queues(ext_phy->hw);
+@@ -2477,6 +2510,7 @@ void mt7915_mac_work(struct work_struct *work)
+ 	}
+ 	/* Guard/disable cleanup runs on every watchdog pass, including stock WM. */
+ 	mt7915_power_work(phy);
++	mt7915_half_tick(phy);
+ 	mt7915_streams_tick(phy);
+ 	mt7915_align_tick(phy);
+ 
+@@ -2496,7 +2530,8 @@ static void mt7915_dfs_stop_radar_detector(struct mt7915_phy *phy)
+ 	if (rdd_idx < 0)
+ 		return;
+ 
+-	mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_STOP, rdd_idx, 0, 0);
++	if (!mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_STOP, rdd_idx, 0, 0))
++		dev->half_rdd_mask &= ~BIT(rdd_idx);
+ }
+ 
+ static int mt7915_dfs_start_rdd(struct mt7915_dev *dev, int rdd_idx)
+@@ -2539,6 +2574,13 @@ static int mt7915_dfs_start_radar_detector(struct mt7915_phy *phy)
+ 	if (rdd_idx < 0)
+ 		return -EINVAL;
+ 
++	/* Radar detection has priority over half clock on its own band,
++	 * including starts from the regulatory notifier. Keep the exclusion
++	 * on error.
++	 */
++	mt7915_half_stop(phy);
++	dev->half_rdd_mask |= BIT(rdd_idx);
++
+ 	/* start CAC */
+ 	err = mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_CAC_START, rdd_idx, 0, 0);
+ 	if (err < 0)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -89,6 +89,7 @@ int mt7915_run(struct ieee80211_hw *hw)
+ 		goto out;
+ 
+ 	set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
++	mt7915_half_mac_clock(phy);
+ 
+ 	if (!mt76_testmode_enabled(phy->mt76))
+ 		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+@@ -138,6 +139,7 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 	if (dev->rdd2_phy == phy)
+ 		cfg80211_background_cac_abort(hw->wiphy);
+ 	cfg80211_hold_main_stop_v3(hw->wiphy);
++	mt7915_half_stop(phy);
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+ 	clear_bit(MT76_TXQ_RECONFIG, &phy->mt76->state);
+ 
+@@ -372,6 +374,7 @@ int mt7915_set_channel(struct mt76_phy *mphy)
+ 		cfg80211_hold_token_v2(mphy->hw->wiphy, &token);
+ 	int ret;
+ 
++	mt7915_half_stop(phy);
+ 	phy->streams_epoch++;
+ 	mt7915_align_invalidate(phy);
+ 	if (mphy->dfs_state != MT_DFS_STATE_ACTIVE || !mphy->radar_enabled)
+@@ -406,8 +409,12 @@ int mt7915_set_channel(struct mt76_phy *mphy)
+ 
+ 	mt7915_mac_reset_counters(phy);
+ 	phy->noise = 0;
++	if (!ret)
++		mt7915_half_start(phy);
+ 
+ out:
++	/* the firmware may have written it for the other band as well */
++	mt7915_half_mac_clock(phy);
+ 	if (ret && transfer) {
+ 		ieee80211_stop_queues(mphy->hw);
+ 		mt7915_mcu_set_mac(dev, mphy->band_idx, false, false);
+@@ -1318,6 +1325,18 @@ static void mt7915_sta_statistics(struct ieee80211_hw *hw,
+ 		}
+ 		sinfo->txrate.flags = txrate->flags;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
++
++		/* There is no name for HE at 10 MHz. The rates are reported
++		 * as if at 20 MHz, but routing protocols get half of a third
++		 * of it, a third is what they take of the rate otherwise.
++		 */
++		if (phy->half.on) {
++			sinfo->expected_throughput =
++				cfg80211_calculate_bitrate(&sinfo->txrate) *
++				100 / 6;
++			sinfo->filled |=
++				BIT_ULL(NL80211_STA_INFO_EXPECTED_THROUGHPUT);
++		}
+ 	}
+ 
+ 	/* offloading flows bypass networking stack, so driver counts and
+@@ -1411,6 +1430,105 @@ mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	return 0;
+ }
+ 
++static void mt7915_half_sta(void *data, struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (void *)sta->drv_priv;
++	struct ieee80211_vif *vif;
++	int *err = data;
++
++	if (!msta->wcid.sta || msta->wcid.sta_disabled)
++		return;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	msta->streams_reset = true;
++	if (mt7915_mcu_set_tx_paths(msta->vif->phy->dev, vif, sta, true))
++		*err = -EIO;
++}
++
++struct mt7915_half_beacons {
++	struct ieee80211_vif *vif[MT7915_MAX_INTERFACES];
++	unsigned int n;
++};
++
++static void mt7915_half_beacon(void *data, u8 *mac, struct ieee80211_vif *vif)
++{
++	struct mt7915_half_beacons *b = data;
++
++	if (vif->bss_conf.enable_beacon && b->n < ARRAY_SIZE(b->vif))
++		b->vif[b->n++] = vif;
++}
++
++/* Refresh the cached descriptors and peer rates at full speed. The wiphy
++ * mutex pins the interfaces. Only collect pointers in the atomic callback.
++ */
++static int mt7915_half_rates(struct mt7915_phy *phy)
++{
++	struct mt7915_half_beacons b = {};
++	struct ieee80211_hw *hw = phy->mt76->hw;
++	int err = 0;
++
++	if (!phy->mt76->cap.has_2ghz)
++		return 0;
++
++	ieee80211_iterate_stations_mtx(hw, mt7915_half_sta, &err);
++	ieee80211_iterate_active_interfaces_mtx(hw, 0, mt7915_half_beacon, &b);
++	while (b.n)
++		if (mt7915_mcu_add_beacon(hw, b.vif[--b.n], true, BSS_CHANGED_BEACON))
++			err = -EIO;
++	return err;
++}
++
++int mt7915_half_set(struct mt7915_phy *phy, bool on)
++{
++	struct ieee80211_hw *hw = phy->mt76->hw;
++	struct mt7915_dev *dev = phy->dev;
++	bool retune;
++	int ret = 0;
++
++	lockdep_assert_wiphy(hw->wiphy);
++
++	mutex_lock(&dev->mt76.mutex);
++	if (phy->half.want == on && phy->half.on == on)
++		goto out;
++	if ((on && mt7915_half_radar(phy)) ||
++	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++	    test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state)) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	WRITE_ONCE(phy->half.want, on);
++	phy->half.error = 0;
++	if (!test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
++		goto out;
++
++	if (on) {
++		ret = mt7915_half_rates(phy);
++		if (ret) {
++			WRITE_ONCE(phy->half.want, false);
++			mt7915_half_rates(phy);
++			goto out;
++		}
++	}
++	retune = on || phy->half.on;
++	mutex_unlock(&dev->mt76.mutex);
++
++	if (retune)
++		ret = mt76_update_channel(phy->mt76);
++
++	mutex_lock(&dev->mt76.mutex);
++	if (!on) {
++		int err = mt7915_half_rates(phy);
++
++		ret = ret ?: err;
++	} else if (!ret) {
++		ret = phy->half.error;
++	}
++out:
++	mutex_unlock(&dev->mt76.mutex);
++	return ret;
++}
++
+ static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
+ 				 struct ieee80211_vif *vif,
+ 				 struct ieee80211_sta *sta,
+@@ -1832,7 +1950,9 @@ mt7915_set_radar_background(struct ieee80211_hw *hw,
+ 			goto out;
+ 		}
+ 		/* Failed transitions remain latched until module reload. */
+-		if (dev->rx_probe_failed) {
++		if (dev->rx_probe_failed || phy->half.on ||
++		    dev->recovery.restart ||
++		    test_bit(MT76_MCU_RESET, &dev->mphy.state)) {
+ 			ret = -EBUSY;
+ 			goto out;
+ 		}
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1520,13 +1520,23 @@ static int mt7915_mcu_set_first_rate(struct mt7915_dev *dev,
+ 		__le16 len;
+ 		__le16 rate[8];
+ 	} __packed *req;
++	u8 idx = 0xb;
+ 	int i;
+ 
+-	/* bits 0 to 3 are the 11b rates, bit 4 is 6 Mbit/s */
+-	if (!is_mt7916(&dev->mt76) || band != NL80211_BAND_2GHZ ||
+-	    rates & GENMASK(3, 0) || !(rates & BIT(4)))
++	if (!is_mt7916(&dev->mt76) || band != NL80211_BAND_2GHZ)
+ 		return 0;
+ 
++	/* At half clock use the lowest common OFDM rate, or the same
++	 * 6 Mbit/s fallback as fixed descriptors for an empty legacy set.
++	 */
++	if (mvif->phy->half.want) {
++		rates &= GENMASK(11, 4);
++		if (rates)
++			idx = mt76_rates[__ffs(rates)].hw_value & MT_TX_RATE_IDX;
++	} else if (rates & GENMASK(3, 0) || !(rates & BIT(4))) {
++		return 0;
++	}
++
+ 	hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, &msta->wcid, WTBL_SET,
+ 					     NULL, &skb);
+ 	if (IS_ERR(hdr))
+@@ -1536,7 +1546,7 @@ static int mt7915_mcu_set_first_rate(struct mt7915_dev *dev,
+ 						     sizeof(*req), hdr, NULL);
+ 	for (i = 0; i < ARRAY_SIZE(req->rate); i++)
+ 		req->rate[i] = cpu_to_le16(FIELD_PREP(MT_TX_RATE_MODE,
+-						      MT_PHY_TYPE_OFDM) | 0xb);
++						      MT_PHY_TYPE_OFDM) | idx);
+ 
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_EXT_CMD(WTBL_UPDATE), true);
+@@ -1715,6 +1725,9 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
+ 	} else {
+ 		nrates = hweight32(mask->control[band].legacy);
+ 		phy.mcs = ffs(mask->control[band].legacy) - 1;
++		if (band == NL80211_BAND_2GHZ && mvif->phy->half.want &&
++		    phy.mcs < 4)
++			nrates = 0;
+ 	}
+ #undef __sta_phy_bitrate_mask_check
+ 
+@@ -1799,6 +1812,9 @@ mt7915_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7915_dev *dev,
+ 
+ 	if (supp_rate) {
+ 		supp_rate &= mask->control[band].legacy;
++		/* no 11b at half clock */
++		if (mvif->phy->half.want && band == NL80211_BAND_2GHZ)
++			supp_rate &= ~GENMASK(3, 0);
+ 		ra->rate_len = hweight32(supp_rate);
+ 
+ 		if (band == NL80211_BAND_2GHZ) {
+@@ -2359,7 +2375,7 @@ mt7915_firmware_state(struct mt7915_dev *dev, bool wa)
+ #define MT7916_WM_SPE_BUILD	"20240823172741"
+ #define MT7916_WM_SPE_HOOK	613458
+ 
+-static bool mt7915_wm_has_peer_spe(const struct firmware *fw)
++static bool mt7915_wm_has_peer_spe(const struct firmware *fw, bool *matched)
+ {
+ 	static const u8 hook[] = { 0x48, 0x00, 0x88, 0xc0 };
+ 	const struct mt76_connac2_fw_trailer *hdr;
+@@ -2369,18 +2385,20 @@ static bool mt7915_wm_has_peer_spe(const struct firmware *fw)
+ 		return false;
+ 
+ 	hdr = (const void *)(fw->data + fw->size - sizeof(*hdr));
+-	return !memcmp(hdr->build_date, MT7916_WM_SPE_BUILD,
+-		       sizeof(MT7916_WM_SPE_BUILD) - 1) &&
++	*matched = !memcmp(hdr->build_date, MT7916_WM_SPE_BUILD,
++		       sizeof(MT7916_WM_SPE_BUILD) - 1);
++	return *matched &&
+ 	       !memcmp(fw->data + MT7916_WM_SPE_HOOK, hook, sizeof(hook));
+ }
+ 
+ static int mt7915_load_firmware(struct mt7915_dev *dev)
+ {
+ 	const struct firmware *wm = NULL;
+-	bool peer_spe = false;
++	bool peer_spe = false, matched = false;
+ 	int ret;
+ 
+ 	dev->peer_spe = false;
++	dev->half_wm_compatible = false;
+ 
+ 	/* Release Semaphore if taken by previous failed attempt */
+ 	ret = mt76_connac_mcu_patch_sem_ctrl(&dev->mt76, false);
+@@ -2409,7 +2427,7 @@ static int mt7915_load_firmware(struct mt7915_dev *dev)
+ 	 */
+ 	if (is_mt7916(&dev->mt76) &&
+ 	    !request_firmware(&wm, fw_name_var(dev, FIRMWARE_WM), dev->mt76.dev))
+-		peer_spe = mt7915_wm_has_peer_spe(wm);
++		peer_spe = mt7915_wm_has_peer_spe(wm, &matched);
+ 
+ 	ret = mt76_connac2_load_ram(&dev->mt76, fw_name_var(dev, FIRMWARE_WM),
+ 				    fw_name(dev, FIRMWARE_WA));
+@@ -2417,6 +2435,7 @@ static int mt7915_load_firmware(struct mt7915_dev *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	dev->half_wm_compatible = matched;
+ 	dev->peer_spe = peer_spe;
+ 	if (peer_spe)
+ 		dev_info(dev->mt76.dev, "WM supports per-peer transmit paths\n");
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -305,6 +305,20 @@ struct mt7915_hif {
+ 	u32 index;
+ };
+ 
++/* 10 MHz at half clock (half.c), under mt76.mutex */
++struct mt7915_half {
++	struct {
++		u32 addr;
++		u32 full; /* value at 20 MHz */
++		u32 half;
++	} regs[6];
++	bool want; /* asked for */
++	bool on; /* the registers are set */
++	int error; /* why the last start failed */
++	u32 starts;
++	u32 repairs; /* registers found changed */
++};
++
+ struct mt7915_phy {
+ 	struct mt76_phy *mt76;
+ 	struct mt7915_dev *dev;
+@@ -357,6 +371,7 @@ struct mt7915_phy {
+ 	u32 streams_epoch;
+ 	bool streams_active; /* there may be peers put on joint by streams.c */
+ 	struct mt7915_align align;
++	struct mt7915_half half;
+ 	u16 power_cursor; /* round-robin WCID for bounded power transactions */
+ 	bool power_active; /* enabled previously, or automatic cleanup remains */
+ };
+@@ -440,6 +455,11 @@ struct mt7915_dev {
+ 	int rx_probe_error, rx_probe_restore_error;
+ 	struct mt7915_bg_scan bg_scan;
+ 	struct mt7915_hold_monitor hold;
++	bool half_wm_compatible;
++	u8 half_rdd_mask; /* main RDD may be running, until STOP or full reset */
++	u32 half_mac_saved;
++	bool half_guard_loaded; /* receiver guard in firmware memory */
++	bool half_mac_clock; /* shared MAC clock at half speed */
+ 
+ 	u16 chainmask;
+ 	u16 chainshift;
+@@ -702,6 +722,15 @@ void mt7915_align_invalidate(struct mt7915_phy *phy);
+ void mt7915_align_init(struct mt7915_phy *phy);
+ void mt7915_align_work(struct work_struct *work);
+ void mt7915_align_tick(struct mt7915_phy *phy);
++void mt7915_half_init(struct mt7915_phy *phy);
++int mt7915_half_start(struct mt7915_phy *phy);
++void mt7915_half_stop(struct mt7915_phy *phy);
++void mt7915_half_mac_clock(struct mt7915_phy *phy);
++void mt7915_half_tick(struct mt7915_phy *phy);
++void mt7915_half_forget(struct mt7915_dev *dev);
++int mt7915_half_get(struct mt7915_phy *phy, char *buf, int size);
++int mt7915_half_set(struct mt7915_phy *phy, bool on);
++bool mt7915_half_radar(struct mt7915_phy *phy);
+ void mt7915_mac_update_tx_mib(struct mt7915_phy *phy);
+ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, bool rebuild);

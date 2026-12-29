@@ -1,0 +1,95 @@
+Give packet numbers in every mode, also for the group key
+
+An access point has the same fault after a full reset as a mesh peer: a client
+that stays connected gets the old key with numbers from zero and drops every
+frame. The group key too. Number the frames to clients and the group frames of
+the interface in the driver. Management frames under the IGTK keep their own
+counter.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -916,15 +916,37 @@ static void mt7915_tmr_probe_txwi(__le32 *txd)
+ }
+ 
+ /* The hardware counts packet numbers itself, but a full reset sets its counter
+- * back to zero while the key stays. The peer then drops everything as replayed,
+- * and numbers are used twice with one key. So give the number with each frame.
+- * The counter belongs to the peer and never goes back, not for a new key
+- * either: frames numbered before the change may go out after it.
++ * back to zero while the key stays. The receiver then drops everything as
++ * replayed, and numbers are used twice with one key. So give the number with
++ * each frame. The counter belongs to the peer, or to the interface for its
++ * group key, and never goes back, not for a new key either: frames numbered
++ * before the change may go out after it.
+  */
+-static void mt7915_mac_set_pn(struct mt7915_sta *msta, __le32 *txd)
++static void mt7915_mac_set_pn(struct ieee80211_vif *vif,
++			      struct ieee80211_sta *sta, struct sk_buff *skb,
++			      __le32 *txd)
+ {
+-	u64 pn = atomic64_inc_return(&msta->tx_pn);
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct mt7915_sta *msta;
++	u64 pn;
++
++	if (sta) {
++		msta = (struct mt7915_sta *)sta->drv_priv;
++	} else {
++		/* most group management frames use another key */
++		if (!vif || (!(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
++			     !ieee80211_is_data(hdr->frame_control) &&
++			     !ieee80211_is_group_privacy_action(skb)))
++			return;
++
++		msta = &((struct mt7915_vif *)vif->drv_priv)->sta;
++	}
++
++	if (!READ_ONCE(msta->host_pn))
++		return;
+ 
++	pn = atomic64_inc_return(&msta->tx_pn);
+ 	txd[3] |= cpu_to_le32(MT_TXD3_PN_VALID);
+ 	txd[4] = cpu_to_le32(lower_32_bits(pn));
+ 	txd[5] |= cpu_to_le32(FIELD_PREP(MT_TXD5_PN_HIGH, pn >> 32));
+@@ -986,10 +1008,8 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 		mt7915_power_tx_prepare(dev, sta, tx_info->skb);
+ 	mt7915_mac_write_txwi(mdev, txwi_ptr, tx_info->skb, wcid, pid, key,
+ 			      qid, 0);
+-	if (key && sta &&
+-	    READ_ONCE(((struct mt7915_sta *)sta->drv_priv)->host_pn))
+-		mt7915_mac_set_pn((struct mt7915_sta *)sta->drv_priv,
+-				  (__le32 *)txwi_ptr);
++	if (key)
++		mt7915_mac_set_pn(vif, sta, tx_info->skb, (__le32 *)txwi_ptr);
+ 
+ 	/* Request a timing report for frames to the peer. */
+ 	if (tmr) {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -506,7 +506,8 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		goto out;
+ 	}
+ 
+-	if (sta && is_mt7916(&dev->mt76) && vif->type == NL80211_IFTYPE_MESH_POINT)
++	/* the key for management frames has a counter of its own */
++	if (is_mt7916(&dev->mt76) && wcid_keyidx == &wcid->hw_key_idx)
+ 		WRITE_ONCE(msta->host_pn, key->cipher == WLAN_CIPHER_SUITE_CCMP ||
+ 					  key->cipher == WLAN_CIPHER_SUITE_CCMP_256 ||
+ 					  key->cipher == WLAN_CIPHER_SUITE_GCMP ||
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -263,7 +263,9 @@ struct mt7915_sta {
+ 		struct mt7915_twt_flow flow[MT7915_MAX_STA_TWT_AGRT];
+ 	} twt;
+ 
+-	/* packet number of the peer's protected frames, given by the driver */
++	/* packet number of the protected frames to the peer, or of the group
++	 * frames of the interface, given by the driver
++	 */
+ 	atomic64_t tx_pn;
+ 	bool host_pn;
+ };

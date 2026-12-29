@@ -1,0 +1,168 @@
+Lock the station table window
+
+The station table of the card is read and written through a window that a
+register selects, 128 entries at a time. The poll of transmit counters runs
+beside the code that switches steering or rates of a peer, so one could move
+the window under the other. Take a lock from the selection to the last access.
+
+The access point side also asked the firmware to answer sounding with an
+identity matrix for two-antenna clients. The firmware applies that to every
+peer of the band. Mesh peers beside a hotspot need true reports, so leave it
+off on the 5 GHz band of the MT7916.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -564,6 +564,7 @@ struct mt7915_dev {
+ 	struct list_head sta_rc_list;
+ 	struct list_head twt_list;
+ 	spinlock_t reg_lock;
++	spinlock_t wtbl_lock; /* WDUCR group selection through last access */
+ 
+ 	u32 hw_pattern;
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mmio.c b/drivers/net/wireless/mediatek/mt76/mt7915/mmio.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mmio.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mmio.c
+@@ -747,6 +747,7 @@ static int mt7915_mmio_init(struct mt76_dev *mdev,
+ 	dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	mt76_mmio_init(&dev->mt76, mem_base);
+ 	spin_lock_init(&dev->reg_lock);
++	spin_lock_init(&dev->wtbl_lock);
+ 
+ 	switch (device_id) {
+ 	case 0x7915:
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -86,6 +86,7 @@ bool mt7915_mac_wtbl_update(struct mt7915_dev *dev, int idx, u32 mask)
+ 
+ u32 mt7915_mac_wtbl_lmac_addr(struct mt7915_dev *dev, u16 wcid, u8 dw)
+ {
++	lockdep_assert_held(&dev->wtbl_lock);
+ 	mt76_wr(dev, MT_WTBLON_TOP_WDUCR,
+ 		FIELD_PREP(MT_WTBLON_TOP_WDUCR_GROUP, (wcid >> 7)));
+ 
+@@ -133,6 +134,7 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 		idx = msta->wcid.idx;
+ 
+ 		/* refresh peer's airtime reporting */
++		spin_lock_bh(&dev->wtbl_lock);
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 20);
+ 
+ 		for (i = 0; i < IEEE80211_NUM_ACS; i++) {
+@@ -157,6 +159,7 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 
+ 			addr += 8;
+ 		}
++		spin_unlock_bh(&dev->wtbl_lock);
+ 
+ 		if (clear) {
+ 			mt7915_mac_wtbl_update(dev, idx,
+@@ -189,8 +192,10 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 		 * from per-sta counters directly.
+ 		 */
+ 		rate = &msta->wcid.rate;
++		spin_lock_bh(&dev->wtbl_lock);
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 7);
+ 		val = mt76_rr(dev, addr);
++		spin_unlock_bh(&dev->wtbl_lock);
+ 
+ 		switch (rate->bw) {
+ 		case RATE_INFO_BW_160:
+@@ -222,8 +227,10 @@ static void mt7915_mac_sta_poll(struct mt7915_dev *dev)
+ 		}
+ 
+ 		/* get signal strength of resp frames (CTS/BA/ACK) */
++		spin_lock_bh(&dev->wtbl_lock);
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 30);
+ 		val = mt76_rr(dev, addr);
++		spin_unlock_bh(&dev->wtbl_lock);
+ 
+ 		rssi[0] = to_rssi(GENMASK(7, 0), val);
+ 		rssi[1] = to_rssi(GENMASK(15, 8), val);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -1108,8 +1108,10 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 			WRITE_ONCE(msta->tx_paths, MT7915_TX_PATHS_FULL);
+ 		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_CONNECT, true);
+ 		if (!ret) {
++			spin_lock_bh(&dev->wtbl_lock);
+ 			addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
+ 			mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
++			spin_unlock_bh(&dev->wtbl_lock);
+ 
+ 			ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, false);
+ 		}
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1437,8 +1437,13 @@ mt7915_mcu_sta_bfee_tlv(struct mt7915_dev *dev, struct sk_buff *skb,
+ 	/* reply with identity matrix to avoid 2x2 BF negative gain. The
+ 	 * firmware switches that for every peer of the band. A mesh peer
+ 	 * measures its own gain and needs true reports.
++	 * A hotspot client can join before the mesh or before a reservation.
++	 * Do not set a band-wide override that survives the path change.
+ 	 */
+ 	bfee->fb_identity_matrix = vif->type != NL80211_IFTYPE_MESH_POINT &&
++				   !(vif->type == NL80211_IFTYPE_AP &&
++				     is_mt7916(&dev->mt76) &&
++				     phy->mt76->band_idx == MT_BAND1) &&
+ 				   nrow == 1 && tx_ant == 2;
+ }
+ 
+@@ -1610,10 +1615,12 @@ static void mt7915_mcu_set_steer(struct mt7915_dev *dev,
+ {
+ 	bool on = msta->tx_paths == MT7915_TX_PATHS_STEER;
+ 
++	spin_lock_bh(&dev->wtbl_lock);
+ 	mt76_rmw_field(dev,
+ 		       mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3),
+ 		       MT_WTBL_W3_PROFILE,
+ 		       on ? msta->steer_profile : MT_WTBL_NO_PROFILE);
++	spin_unlock_bh(&dev->wtbl_lock);
+ }
+ 
+ /* Apply the peer's tx_paths mode. The rate records built from the mode
+@@ -1829,11 +1836,13 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
+ 		 * account, so driver should update here to reflect the
+ 		 * actual txrate hardware sends out.
+ 		 */
++		spin_lock_bh(&dev->wtbl_lock);
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 7);
+ 		if (sta->deflink.he_cap.has_he)
+ 			mt76_rmw_field(dev, addr, GENMASK(31, 24), phy.sgi);
+ 		else
+ 			mt76_rmw_field(dev, addr, GENMASK(15, 12), phy.sgi);
++		spin_unlock_bh(&dev->wtbl_lock);
+ 
+ 		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy,
+ 						     RATE_PARAM_FIXED_GI);
+@@ -2039,10 +2048,14 @@ mt7915_mcu_add_group(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ static void mt7915_mcu_get_steer(struct mt7915_dev *dev,
+ 				 struct mt7915_sta *msta, bool steer)
+ {
+-	u32 addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3);
++	u32 addr;
++
++	spin_lock_bh(&dev->wtbl_lock);
++	addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3);
+ 
+ 	msta->steer_profile = !steer ? MT_WTBL_NO_PROFILE :
+ 			      mt76_get_field(dev, addr, MT_WTBL_W3_PROFILE);
++	spin_unlock_bh(&dev->wtbl_lock);
+ 	msta->can_steer = msta->steer_profile != MT_WTBL_NO_PROFILE;
+ }
+ 
+@@ -2062,8 +2075,10 @@ int mt7915_mcu_update_steer(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	 * keeps the old one in the station record, which must not be read back.
+ 	 */
+ 	mt7915_mcu_get_steer(dev, msta, false);
++	spin_lock_bh(&dev->wtbl_lock);
+ 	mt76_rmw_field(dev, mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3),
+ 		       MT_WTBL_W3_PROFILE, MT_WTBL_NO_PROFILE);
++	spin_unlock_bh(&dev->wtbl_lock);
+ 
+ 	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
+ 					    &msta->wcid);

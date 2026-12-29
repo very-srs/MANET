@@ -1,0 +1,27 @@
+Drop replayed frames that the hardware has converted
+
+mt76 marks a frame with an old packet number RX_FLAG_ONLY_MONITOR. mac80211
+looks at that only for 802.11 frames, not for frames converted to Ethernet, so
+replays were passed up. Drop them with all their subframes.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mac80211.c b/drivers/net/wireless/mediatek/mt76/mac80211.c
+--- a/drivers/net/wireless/mediatek/mt76/mac80211.c
++++ b/drivers/net/wireless/mediatek/mt76/mac80211.c
+@@ -1528,6 +1528,17 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+ 		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
+ 
+ 		mt76_check_ccmp_pn(skb);
++
++		/* mac80211 does not look at this flag in converted frames, so
++		 * drop replays here, with all subframes
++		 */
++		if ((((struct mt76_rx_status *)skb->cb)->flag &
++		     (RX_FLAG_8023 | RX_FLAG_ONLY_MONITOR)) ==
++		    (RX_FLAG_8023 | RX_FLAG_ONLY_MONITOR)) {
++			dev_kfree_skb_any(skb);
++			continue;
++		}
++
+ 		skb_shinfo(skb)->frag_list = NULL;
+ 		mt76_rx_convert(dev, skb, &hw, &sta);
+ 		ieee80211_rx_list(hw, sta, skb, &list);

@@ -1,0 +1,1112 @@
+Use the normal clock while the band is a station or access point
+
+At half clock the radio cannot join or serve an ordinary network. The setting
+half_clock_bands is now a wish. The band runs at 10 MHz while it has a mesh
+interface or neither a station nor an access point, and otherwise at the
+normal clock. It also does so if the firmware does not fit. The debugfs line
+shows "on idle" while the wish stands and the band runs at the normal clock.
+A change that meets a reset or fails half way is repeated once per second.
+
+Survive a full reset while a station is connected. Needs
+0023. No firmware commands go out for interfaces and peers
+that the driver does not know any more. If a second full reset comes during
+the restore of the first, the tables of a band are emptied before mac80211
+restores it again, and only the latest restore opens the transmit queues.
+Hold the device mutex from the check to the command.
+
+mac_work ends if the band is down. reach_auto can only be set at load time.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -853,6 +853,9 @@ mt7915_sta_hw_queue_read(void *data, struct ieee80211_sta *sta)
+ 	struct seq_file *s = data;
+ 	u8 ac;
+ 
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		return;
++
+ 	for (ac = 0; ac < 4; ac++) {
+ 		u32 qlen, ctrl, val;
+ 		u32 idx = msta->wcid.idx >> 5;
+@@ -1176,8 +1179,10 @@ mt7915_hw_queues_show(struct seq_file *file, void *data)
+ 			     &ple_queue_map[0]);
+ 
+ 	/* iterate per-sta ple queue */
++	mutex_lock(&dev->mt76.mutex);
+ 	ieee80211_iterate_stations_atomic(phy->mt76->hw,
+ 					  mt7915_sta_hw_queue_read, file);
++	mutex_unlock(&dev->mt76.mutex);
+ 	/* pse queue */
+ 	seq_puts(file, "PSE non-empty queue info:\n");
+ 	mt7915_hw_queue_read(file, ARRAY_SIZE(pse_queue_map),
+@@ -1423,11 +1428,11 @@ mt7915_twt_stats(struct seq_file *s, void *data)
+ 	struct mt7915_dev *dev = dev_get_drvdata(s->private);
+ 	struct mt7915_twt_flow *iter;
+ 
+-	rcu_read_lock();
++	guard(mutex)(&dev->mt76.mutex);
+ 
+ 	seq_puts(s, "     wcid |       id |    flags |      exp | mantissa");
+ 	seq_puts(s, " | duration |            tsf |\n");
+-	list_for_each_entry_rcu(iter, &dev->twt_list, list)
++	list_for_each_entry(iter, &dev->twt_list, list)
+ 		seq_printf(s,
+ 			"%9d | %8d | %5c%c%c%c | %8d | %8d | %8d | %14lld |\n",
+ 			iter->wcid, iter->id,
+@@ -1438,8 +1443,6 @@ mt7915_twt_stats(struct seq_file *s, void *data)
+ 			iter->exp, iter->mantissa,
+ 			iter->duration, iter->tsf);
+ 
+-	rcu_read_unlock();
+-
+ 	return 0;
+ }
+ 
+@@ -2055,6 +2058,8 @@ static ssize_t mt7915_sta_fixed_rate_set(struct file *file,
+ out:
+ 	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
+ 	guard(mutex)(&dev->mt76.mutex);
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		return -EAGAIN;
+ 	if (field == RATE_PARAM_FIXED && phy.type == MT_PHY_TYPE_CCK &&
+ 	    msta->vif->phy->half.want)
+ 		return -EINVAL;
+@@ -2076,7 +2081,9 @@ static int
+ mt7915_queues_show(struct seq_file *s, void *data)
+ {
+ 	struct ieee80211_sta *sta = s->private;
++	struct mt7915_sta *msta = (void *)sta->drv_priv;
+ 
++	guard(mutex)(&msta->vif->phy->dev->mt76.mutex);
+ 	mt7915_sta_hw_queue_read(s, sta);
+ 
+ 	return 0;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/half.c b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/half.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+@@ -18,6 +18,9 @@
+  * 10 MHz transmission for half as long as it is. A watchdog between MAC and
+  * PHY would cut the longer ones off, and the queue of the peer then stands
+  * still for good. It gets that much more patience.
++ *
++ * Ordinary networks do not understand these channels. A band with a station
++ * or an access point and no mesh interface runs at full speed.
+  */
+ #include "mt7915.h"
+ 
+@@ -136,8 +139,9 @@ static int mt7915_half_guard_call(struct mt7915_phy *phy, u32 request)
+ 	bool install = request == 1;
+ 	int ret;
+ 
+-	if (test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
+-	    mt76_rr(dev, HALF_GUARD_HOOK) != HALF_GUARD_HOOK_ORIG)
++	if (test_bit(MT76_MCU_RESET, &dev->mphy.state))
++		return -EAGAIN;
++	if (mt76_rr(dev, HALF_GUARD_HOOK) != HALF_GUARD_HOOK_ORIG)
+ 		return -EBUSY;
+ 
+ 	mt76_wr(dev, box + HALF_BOX_RESULT, ~0);
+@@ -375,8 +379,13 @@ void mt7915_half_forget(struct mt7915_dev *dev)
+ 	struct mt7915_phy *phy2 = mt7915_ext_phy(dev);
+ 
+ 	dev->phy.half.on = false;
+-	if (phy2)
++	dev->phy.half.rates_pending = false;
++	dev->phy.half.error = 0;
++	if (phy2) {
+ 		phy2->half.on = false;
++		phy2->half.rates_pending = false;
++		phy2->half.error = 0;
++	}
+ 	dev->half_guard_loaded = false;
+ 	dev->half_wm_compatible = false;
+ 	dev->half_rdd_mask = 0;
+@@ -387,11 +396,27 @@ void mt7915_half_tick(struct mt7915_phy *phy)
+ {
+ 	struct mt7915_half *h = &phy->half;
+ 
+-	if (!h->on || phy->mt76->offchannel ||
++	if (phy->mt76->offchannel ||
+ 	    test_bit(MT76_RESET, &phy->mt76->state) ||
++	    test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state) ||
+ 	    test_bit(MT76_MCU_RESET, &phy->dev->mphy.state))
+ 		return;
+ 
++	/* A change that met a reset, or a channel that was already set when the
++	 * first interface came: do it now. It needs the wiphy mutex.
++	 */
++	if ((h->rates_pending ||
++	     (h->on != (h->wish && mt7915_half_fits(phy)) &&
++	      (!h->error || h->error == -EAGAIN))) &&
++	    time_after_eq(jiffies, h->retry)) {
++		h->retry = jiffies + HZ;
++		wiphy_work_queue(phy->mt76->hw->wiphy, &h->work);
++		return;
++	}
++
++	if (!h->on)
++		return;
++
+ 	if (mt7915_half_check(phy)) {
+ 		/* A MAC-only repair need not stop both PHY clocks. */
+ 		if ((mt76_rr(phy->dev, HALF_WATCHDOG(phy)) &
+@@ -429,14 +454,26 @@ int mt7915_half_get(struct mt7915_phy *phy, char *buf, int size)
+ 	}
+ 
+ 	return scnprintf(buf, size,
+-			 "%s %s starts=%u repairs=%u ticks=%u restarts=%u error=%d\n",
+-			 h->want ? "on" : "off",
++			 "%s %s starts=%u repairs=%u ticks=%u restarts=%u error=%d late=%u\n",
++			 h->wish ? "on" : "off",
+ 			 h->on ? "active" : "idle", h->starts, h->repairs,
+-			 ticks, restarts, h->error);
++			 ticks, restarts, h->error, h->late);
++}
++
++/* Whether 10 MHz suits the firmware and the interfaces of the band. A monitor
++ * alone listens the way the band is set.
++ */
++bool mt7915_half_fits(struct mt7915_phy *phy)
++{
++	return phy->dev->half_wm_compatible &&
++	       (phy->half.mesh || !phy->half.plain);
+ }
+ 
+ void mt7915_half_init(struct mt7915_phy *phy)
+ {
+-	phy->half.want = is_mt7916(&phy->dev->mt76) &&
++	wiphy_work_init(&phy->half.work, mt7915_half_work);
++	phy->half.retry = jiffies;
++	phy->half.wish = is_mt7916(&phy->dev->mt76) &&
+ 			 half_clock_bands & BIT(phy->mt76->band_idx);
++	phy->half.want = phy->half.wish;
+ }
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -1657,7 +1657,9 @@ static void
+ mt7915_update_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
+ {
+ 	struct ieee80211_hw *hw = priv;
++	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 
++	guard(mutex)(&dev->mt76.mutex);
+ 	switch (vif->type) {
+ 	case NL80211_IFTYPE_MESH_POINT:
+ 	case NL80211_IFTYPE_ADHOC:
+@@ -1687,6 +1689,20 @@ mt7915_update_beacons(struct mt7915_dev *dev)
+ 		mt7915_update_vif_beacon, mphy_ext->hw);
+ }
+ 
++/* Half received A-MSDU point to stations which may be gone when the rest comes.
++ * With NAPI stopped.
++ */
++static void mt7915_rx_purge(struct mt76_phy *phy)
++{
++	int i;
++
++	for (i = 0; phy && i < ARRAY_SIZE(phy->rx_amsdu); i++) {
++		dev_kfree_skb(phy->rx_amsdu[i].head);
++		phy->rx_amsdu[i].head = NULL;
++		phy->rx_amsdu[i].tail = NULL;
++	}
++}
++
+ static int
+ mt7915_mac_restart(struct mt7915_dev *dev)
+ {
+@@ -1751,6 +1767,13 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 	WRITE_ONCE(dev->rdd2_phy, NULL);
+ 
+ 	mt7915_dma_reset(dev, true);
++	/* Drain .tx callbacks that passed the gate. Retire old WCIDs
++	 * before restarting RX or the shared scheduler.
++	 */
++	synchronize_net();
++	mt76_reset_device(mdev);
++	mt7915_rx_purge(&dev->mphy);
++	mt7915_rx_purge(ext_phy);
+ 
+ 	mt76_for_each_q_rx(mdev, i) {
+ 		if (mdev->q_rx[i].ndesc) {
+@@ -1894,16 +1917,24 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ 		mt7915_bg_scan_reset_done(dev);
+ 
+ 	dev->phy.omac_mask = 0;
+-	if (phy2)
++	dev->phy.half.mesh = 0;
++	dev->phy.half.plain = 0;
++	if (phy2) {
+ 		phy2->omac_mask = 0;
++		phy2->half.mesh = 0;
++		phy2->half.plain = 0;
++	}
+ 
+-	mt76_reset_device(&dev->mt76);
+-
+-	INIT_LIST_HEAD(&dev->sta_rc_list);
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	while (!list_empty(&dev->sta_rc_list))
++		list_del_init(dev->sta_rc_list.next);
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 	INIT_LIST_HEAD(&dev->twt_list);
++	memset(&dev->twt, 0, sizeof(dev->twt));
+ 
+ 	i = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+ 	dev->mt76.global_wcid.idx = i;
++	rcu_assign_pointer(dev->mt76.wcid[i], &dev->mt76.global_wcid);
+ 	dev->recovery.hw_full_reset = false;
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -2632,6 +2663,12 @@ void mt7915_mac_work(struct work_struct *work)
+ 
+ 	mutex_lock(&mphy->dev->mutex);
+ 
++	/* a reset can queue it again while the interface goes down */
++	if (!test_bit(MT76_STATE_RUNNING, &mphy->state)) {
++		mutex_unlock(&mphy->dev->mutex);
++		return;
++	}
++
+ 	mt76_update_survey(mphy);
+ 	if (++mphy->mac_work_count == 5) {
+ 		mphy->mac_work_count = 0;
+@@ -2960,6 +2997,9 @@ void mt7915_mac_add_twt_setup(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		goto unlock;
++
+ 	if (dev->twt.n_agrt == MT7915_MAX_TWT_AGRT)
+ 		goto unlock;
+ 
+@@ -3042,6 +3082,9 @@ void mt7915_mac_twt_teardown_flow(struct mt7915_dev *dev,
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
+ 
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		return;
++
+ 	if (flowid >= ARRAY_SIZE(msta->twt.flow))
+ 		return;
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -103,6 +103,65 @@ out:
+ 
+ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend);
+ 
++/* Two full resets in a row: the first restore may already have put interfaces
++ * and stations into the tables. Take them out before the second one begins. If
++ * that one fails, mac80211 frees them without telling the driver.
++ */
++static void mt7915_retire(struct mt7915_phy *phy)
++{
++	struct mt7915_dev *dev = phy->dev;
++	int i, tid;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct mt76_wcid *wcid;
++		struct mt7915_sta *msta;
++
++		wcid = rcu_dereference_protected(dev->mt76.wcid[i],
++						 lockdep_is_held(&dev->mt76.mutex));
++		if (!wcid || wcid == &dev->mt76.global_wcid ||
++		    wcid->phy_idx != phy->mt76->band_idx)
++			continue;
++
++		rcu_assign_pointer(dev->mt76.wcid[i], NULL);
++		wcid->gen = 0;
++		/* a reader may still put it on a list */
++		synchronize_net();
++
++		msta = container_of(wcid, struct mt7915_sta, wcid);
++		for (tid = 0; tid < ARRAY_SIZE(wcid->aggr); tid++)
++			mt76_rx_aggr_stop(&dev->mt76, wcid, tid);
++		if (msta->vif) {
++			for (tid = 0; tid < ARRAY_SIZE(msta->twt.flow); tid++)
++				if (msta->twt.flowid_mask & BIT(tid))
++					list_del_init(&msta->twt.flow[tid].list);
++			msta->twt.flowid_mask = 0;
++		} else {
++			struct mt7915_vif *mvif;
++
++			mvif = container_of(msta, struct mt7915_vif, sta);
++			dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
++		}
++
++		spin_lock_bh(&dev->mt76.sta_poll_lock);
++		wcid->sta = 0;
++		if (!list_empty(&wcid->poll_list))
++			list_del_init(&wcid->poll_list);
++		if (msta->vif && !list_empty(&msta->rc_list))
++			list_del_init(&msta->rc_list);
++		spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
++		mt76_wcid_cleanup(&dev->mt76, wcid);
++		mt76_wcid_mask_clear(dev->mt76.wcid_mask, i);
++	}
++
++	phy->omac_mask = 0;
++	phy->half.mesh = 0;
++	phy->half.plain = 0;
++	phy->mt76->num_sta = 0;
++}
++
+ static int mt7915_start(struct ieee80211_hw *hw)
+ {
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+@@ -111,6 +170,9 @@ static int mt7915_start(struct ieee80211_hw *hw)
+ 	flush_work(&dev->init_work);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt7915_hw_phy(hw)->replay_gen = dev->mt76.wcid_gen;
++	if (test_bit(MT76_TXQ_RECONFIG, &mt7915_hw_phy(hw)->mt76->state))
++		mt7915_retire(mt7915_hw_phy(hw));
+ 	ret = mt7915_run(hw);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -146,7 +208,10 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 	if (dev->rdd2_phy == phy)
+ 		cfg80211_background_cac_abort(hw->wiphy);
+ 	cfg80211_hold_main_stop_v3(hw->wiphy);
++	wiphy_work_cancel(hw->wiphy, &phy->half.work);
+ 	mt7915_half_stop(phy);
++	phy->half.rates_pending = false;
++	phy->half.error = 0;
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+ 	clear_bit(MT76_TXQ_RECONFIG, &phy->mt76->state);
+ 
+@@ -235,6 +300,42 @@ static void mt7915_init_bitrate_mask(struct ieee80211_vif *vif)
+ 	}
+ }
+ 
++static void mt7915_half_vif(struct mt7915_phy *phy, struct ieee80211_vif *vif,
++			    bool add);
++
++/* Give back the places of an interface, unless a full reset has done so */
++static bool mt7915_vif_release(struct mt7915_phy *phy, struct mt7915_vif *mvif)
++{
++	struct mt7915_dev *dev = phy->dev;
++	struct mt76_wcid *wcid = &mvif->sta.wcid;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	if (!mt76_wcid_known(&dev->mt76, wcid))
++		return false;
++
++	if (rcu_access_pointer(dev->mt76.wcid[wcid->idx]) == wcid)
++		rcu_assign_pointer(dev->mt76.wcid[wcid->idx], NULL);
++	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
++	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
++	mt76_wcid_mask_clear(dev->mt76.wcid_mask, wcid->idx);
++	wcid->gen = 0;
++
++	return true;
++}
++
++static void mt7915_vif_unlink(struct mt7915_dev *dev, struct mt7915_vif *mvif)
++{
++	struct mt76_wcid *wcid = &mvif->sta.wcid;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	if (!list_empty(&wcid->poll_list))
++		list_del_init(&wcid->poll_list);
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
++	mt76_wcid_cleanup(&dev->mt76, wcid);
++}
++
+ static int mt7915_add_interface(struct ieee80211_hw *hw,
+ 				struct ieee80211_vif *vif)
+ {
+@@ -249,6 +350,13 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
+ 
+ 	mt76_testmode_reset(phy->mt76, true);
+ 
++	/* restored a second time, after a reset during the first */
++	if (mt7915_vif_release(phy, mvif)) {
++		phy->half.mesh &= ~BIT_ULL(mvif->mt76.omac_idx);
++		phy->half.plain &= ~BIT_ULL(mvif->mt76.omac_idx);
++		mt7915_vif_unlink(dev, mvif);
++	}
++
+ 	if (vif->type == NL80211_IFTYPE_MONITOR &&
+ 	    is_zero_ether_addr(vif->addr))
+ 		phy->monitor_vif = vif;
+@@ -288,6 +396,7 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
+ 
+ 	INIT_LIST_HEAD(&mvif->sta.rc_list);
+ 	mvif->sta.wcid.idx = idx;
++	mvif->sta.wcid.gen = dev->mt76.wcid_gen;
+ 	mvif->sta.wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 	mt76_wcid_init(&mvif->sta.wcid, phy->mt76->band_idx);
+ 
+@@ -317,6 +426,8 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
+ 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, true);
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &mvif->sta.wcid);
+ 
++	mt7915_half_vif(phy, vif, true);
++
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return 0;
+@@ -337,43 +448,32 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
+ 				    struct ieee80211_vif *vif)
+ {
+ 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+-	struct mt7915_sta *msta = &mvif->sta;
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+-	int idx = msta->wcid.idx;
++	bool known;
+ 
+ 	if (dev->rdd2_phy == phy)
+ 		cfg80211_background_cac_abort(hw->wiphy);
+-	mt7915_mcu_add_bss_info(phy, vif, false);
+-	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+-
+ 	atomic_cmpxchg(&dev->tmr_probe_busy, 1, 2);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt7915_mcu_add_bss_info(phy, vif, false);
++	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+ 	if (dev->bg_scan.phy == phy)
+ 		mt7915_bg_scan_stop(dev, -ENODEV);
+ 	mt76_testmode_reset(phy->mt76, true);
+-	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	if (vif == phy->monitor_vif)
+ 		phy->monitor_vif = NULL;
+ 
+-	mt7915_mcu_add_dev_info(phy, vif, false);
+-
+-	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
++	if (mt76_wcid_known(&dev->mt76, &mvif->sta.wcid))
++		mt7915_mcu_add_dev_info(phy, vif, false);
+ 
+-	mutex_lock(&dev->mt76.mutex);
+-	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
+-	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
+-	mt76_wcid_mask_clear(dev->mt76.wcid_mask, mvif->sta.wcid.idx);
++	known = mt7915_vif_release(phy, mvif);
++	mt7915_vif_unlink(dev, mvif);
++	if (known)
++		mt7915_half_vif(phy, vif, false);
+ 	mutex_unlock(&dev->mt76.mutex);
+-
+-	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	if (!list_empty(&msta->wcid.poll_list))
+-		list_del_init(&msta->wcid.poll_list);
+-	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+-
+-	mt76_wcid_cleanup(&dev->mt76, &msta->wcid);
+ }
+ 
+ int mt7915_set_channel(struct mt76_phy *mphy)
+@@ -452,13 +552,6 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	int idx = key->keyidx;
+ 	int err = 0;
+ 
+-	if (sta && !wcid->sta) {
+-		if (cmd != SET_KEY)
+-			return 0;
+-
+-		return -EOPNOTSUPP;
+-	}
+-
+ 	/* The hardware does not support per-STA RX GTK, fallback
+ 	 * to software mode for these.
+ 	 */
+@@ -490,6 +583,11 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	if ((sta && !wcid->sta) || !mt76_wcid_known(&dev->mt76, wcid)) {
++		err = cmd == SET_KEY ? -EOPNOTSUPP : 0;
++		goto out;
++	}
++
+ 	if (cmd == SET_KEY && !sta && !mvif->mt76.cipher) {
+ 		mvif->mt76.cipher = mt76_connac_mcu_get_cipher(key->cipher);
+ 		mt7915_mcu_add_bss_info(phy, vif, true);
+@@ -703,10 +801,15 @@ static void mt7915_bss_info_changed(struct ieee80211_hw *hw,
+ {
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	int set_bss_info = -1, set_sta = -1;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	/* comes again once the interface is restored */
++	if (!mt76_wcid_known(&dev->mt76, &mvif->sta.wcid))
++		goto out;
++
+ 	/*
+ 	 * station mode uses BSSID to map the wlan entry to a peer,
+ 	 * and then peer references bss_info_rfch to set bandwidth cap.
+@@ -766,6 +869,7 @@ static void mt7915_bss_info_changed(struct ieee80211_hw *hw,
+ 	if (set_sta == 0)
+ 		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+ 
++out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+@@ -839,18 +943,28 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	bool ext_phy = mvif->phy != &dev->phy;
+-	int idx;
++	int idx, ret;
++
++	if (!mt76_wcid_known(mdev, &mvif->sta.wcid))
++		return -EAGAIN;
+ 
+ 	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+ 	if (idx < 0)
+ 		return -ENOSPC;
+ 
++	spin_lock_bh(&mdev->sta_poll_lock);
+ 	INIT_LIST_HEAD(&msta->rc_list);
++	msta->changed = 0;
++	msta->wcid.sta = 0;
++	msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 	INIT_LIST_HEAD(&msta->wcid.poll_list);
+ 	msta->vif = mvif;
++	msta->twt.flowid_mask = 0;
+ 	msta->wcid.sta_disabled = 1;
+ 	msta->wcid.idx = idx;
++	msta->wcid.gen = mdev->wcid_gen;
+ 	msta->wcid.phy_idx = ext_phy;
++	spin_unlock_bh(&mdev->sta_poll_lock);
+ 	msta->jiffies = jiffies;
+ 
+ 	ewma_avg_signal_init(&msta->avg_ack_signal);
+@@ -861,15 +975,20 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 
+ 	mt7915_mac_wtbl_update(dev, idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+-	mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, true);
++	ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, true);
++	if (ret) {
++		msta->wcid.gen = 0;
++		mt76_wcid_mask_clear(mdev->wcid_mask, idx);
++	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ struct drop_sta_iter {
+ 	struct mt7915_dev *dev;
+ 	struct ieee80211_hw *hw;
+ 	struct ieee80211_vif *vif;
++	struct mt76_wcid *source;
+ 	u8 sta_addr[ETH_ALEN];
+ };
+ 
+@@ -883,11 +1002,21 @@ __mt7915_drop_sta(void *ptr, u8 *mac, struct ieee80211_vif *vif)
+ 	if (vif == data->vif || vif->type != NL80211_IFTYPE_AP)
+ 		return;
+ 
++	/* iflist_mtx nests outside the device mutex (monitor removal). */
++	guard(mutex)(&data->dev->mt76.mutex);
++	if (!mt76_wcid_known(&data->dev->mt76, data->source))
++		return;
++
++	rcu_read_lock();
+ 	sta = ieee80211_find_sta_by_ifaddr(data->hw, data->sta_addr, mac);
++	rcu_read_unlock();
+ 	if (!sta)
+ 		return;
+ 
+ 	msta = (struct mt7915_sta *)sta->drv_priv;
++	if (!mt76_wcid_known(&data->dev->mt76, &msta->wcid))
++		return;
++
+ 	mt7915_mcu_add_sta(data->dev, vif, sta, CONN_STATE_DISCONNECT, false);
+ 	msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 	msta->wcid.sta_disabled = 1;
+@@ -903,6 +1032,7 @@ mt7915_drop_other_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		.dev = dev,
+ 		.hw = dev->mphy.hw,
+ 		.vif = vif,
++		.source = (void *)sta->drv_priv,
+ 	};
+ 
+ 	if (vif->type != NL80211_IFTYPE_AP)
+@@ -949,11 +1079,14 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	u32 addr;
+ 
+ 	switch (ev) {
+-	case MT76_STA_EVENT_ASSOC:
++	case MT76_STA_EVENT_ASSOC: {
+ 		/* peer_tx_paths writers hold this mutex: build the records and
+ 		 * reapply under it so they all see one transmit-path mode
+ 		 */
+-		mutex_lock(&dev->mt76.mutex);
++		guard(mutex)(&dev->mt76.mutex);
++		if (!mt76_wcid_known(mdev, &msta->wcid))
++			return -EAGAIN;
++
+ 		mt7915_power_init(dev, sta);
+ 		mt7915_streams_init(dev, msta);
+ 		mt7915_reach_init(dev, msta);
+@@ -972,19 +1105,19 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 			msta->wcid.sta = 1;
+ 			msta->wcid.sta_disabled = 0;
+ 		}
+-		mutex_unlock(&dev->mt76.mutex);
+ 		return ret;
+-
+-	case MT76_STA_EVENT_AUTHORIZE:
++	}
++	case MT76_STA_EVENT_AUTHORIZE: {
+ 		mt7915_drop_other_sta(dev, vif, sta);
+-		mutex_lock(&dev->mt76.mutex);
++		guard(mutex)(&dev->mt76.mutex);
++		if (!mt76_wcid_known(mdev, &msta->wcid))
++			return -EAGAIN;
++
+ 		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
+ 		if (!ret)
+ 			mt7915_sta_reapply(dev, vif, sta, true);
+-		mutex_unlock(&dev->mt76.mutex);
+-
+ 		return ret;
+-
++	}
+ 	case MT76_STA_EVENT_DISASSOC:
+ 		mutex_lock(&dev->mt76.mutex);
+ 		mt7915_align_invalidate(msta->vif->phy);
+@@ -1025,10 +1158,23 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
+-	mt7915_mac_wtbl_update(dev, msta->wcid.idx,
+-			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
++	if (mt76_wcid_known(mdev, &msta->wcid)) {
++		int i;
++
++		/* A failed TWT delete cannot leave a link in freed storage.
++		 * Keep the firmware slot reserved until the next reset.
++		 */
++		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
++			if (msta->twt.flowid_mask & BIT(i))
++				list_del_init(&msta->twt.flow[i].list);
++
++		mt7915_mac_wtbl_update(dev, msta->wcid.idx,
++				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
++	}
+ 
+ 	spin_lock_bh(&mdev->sta_poll_lock);
++	msta->wcid.sta = 0;
++	msta->wcid.sta_disabled = 1;
+ 	if (!list_empty(&msta->wcid.poll_list))
+ 		list_del_init(&msta->wcid.poll_list);
+ 	if (!list_empty(&msta->rc_list))
+@@ -1046,6 +1192,12 @@ static void mt7915_tx(struct ieee80211_hw *hw,
+ 	struct ieee80211_vif *vif = info->control.vif;
+ 	struct mt76_wcid *wcid = &dev->mt76.global_wcid;
+ 
++	/* The indices of stations and interfaces are void until restored. */
++	if (test_bit(MT76_TXQ_RECONFIG, &mphy->state)) {
++		ieee80211_free_txskb(hw, skb);
++		return;
++	}
++
+ 	if (control->sta) {
+ 		struct mt7915_sta *sta;
+ 
+@@ -1060,6 +1212,12 @@ static void mt7915_tx(struct ieee80211_hw *hw,
+ 		wcid = &mvif->sta.wcid;
+ 	}
+ 
++	/* A failed station replay leaves the old index in drv_priv. */
++	if (rcu_access_pointer(dev->mt76.wcid[wcid->idx]) != wcid) {
++		ieee80211_free_txskb(hw, skb);
++		return;
++	}
++
+ 	mt76_tx(mphy, control->sta, wcid, skb);
+ }
+ 
+@@ -1330,6 +1488,10 @@ static void mt7915_sta_statistics(struct ieee80211_hw *hw,
+ 	if (current == READ_ONCE(phy->dev->tmr_probe_task))
+ 		return;
+ 
++	guard(mutex)(&phy->dev->mt76.mutex);
++	if (!mt76_wcid_known(&phy->dev->mt76, &msta->wcid))
++		return;
++
+ 	if (!mt7915_mcu_get_rx_rate(phy, vif, sta, &rxrate)) {
+ 		sinfo->rxrate = rxrate;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+@@ -1403,9 +1565,14 @@ static void mt7915_sta_rc_work(void *data, struct ieee80211_sta *sta)
+ 	u32 *changed = data;
+ 
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	msta->changed |= *changed;
+-	if (list_empty(&msta->rc_list))
+-		list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	/* Reset and removal unpublish before draining this list.
++	 * The device mutex serializes the worker with both.
++	 */
++	if (rcu_access_pointer(dev->mt76.wcid[msta->wcid.idx]) == &msta->wcid) {
++		msta->changed |= *changed;
++		if (list_empty(&msta->rc_list))
++			list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	}
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+ 
+@@ -1497,39 +1664,28 @@ static int mt7915_half_rates(struct mt7915_phy *phy)
+ 	while (b.n)
+ 		if (mt7915_mcu_add_beacon(hw, b.vif[--b.n], true, BSS_CHANGED_BEACON))
+ 			err = -EIO;
++	phy->half.rates_pending = !!err;
+ 	return err;
+ }
+ 
+-int mt7915_half_set(struct mt7915_phy *phy, bool on)
++/* Called and left with dev->mt76.mutex held, released for the retune */
++static int mt7915_half_apply(struct mt7915_phy *phy, bool on)
+ {
+-	struct ieee80211_hw *hw = phy->mt76->hw;
+ 	struct mt7915_dev *dev = phy->dev;
+ 	bool retune;
+ 	int ret = 0;
+ 
+-	lockdep_assert_wiphy(hw->wiphy);
+-
+-	mutex_lock(&dev->mt76.mutex);
+-	if (phy->half.want == on && phy->half.on == on)
+-		goto out;
+-	if ((on && mt7915_half_radar(phy)) ||
+-	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
+-	    test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state)) {
+-		ret = -EBUSY;
+-		goto out;
+-	}
+-
+ 	WRITE_ONCE(phy->half.want, on);
+ 	phy->half.error = 0;
+ 	if (!test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
+-		goto out;
++		return 0;
+ 
+ 	if (on) {
+ 		ret = mt7915_half_rates(phy);
+ 		if (ret) {
+ 			WRITE_ONCE(phy->half.want, false);
+ 			mt7915_half_rates(phy);
+-			goto out;
++			return ret;
+ 		}
+ 	}
+ 	retune = on || phy->half.on;
+@@ -1539,6 +1695,9 @@ int mt7915_half_set(struct mt7915_phy *phy, bool on)
+ 		ret = mt76_update_channel(phy->mt76);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	/* A full reset in between: mac80211 sets everything up again. */
++	if (test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state))
++		return -EBUSY;
+ 	if (!on) {
+ 		int err = mt7915_half_rates(phy);
+ 
+@@ -1546,11 +1705,109 @@ int mt7915_half_set(struct mt7915_phy *phy, bool on)
+ 	} else if (!ret) {
+ 		ret = phy->half.error;
+ 	}
++	return ret;
++}
++
++int mt7915_half_set(struct mt7915_phy *phy, bool on)
++{
++	struct mt7915_half *h = &phy->half;
++	struct mt7915_dev *dev = phy->dev;
++	bool want;
++	int ret = 0;
++
++	lockdep_assert_wiphy(phy->mt76->hw->wiphy);
++
++	mutex_lock(&dev->mt76.mutex);
++	if (on && !dev->half_wm_compatible) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	want = on && mt7915_half_fits(phy);
++	if (h->want == want && h->on == want) {
++		h->wish = on;
++		goto out;
++	}
++	if ((want && mt7915_half_radar(phy)) ||
++	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++	    test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state)) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	h->wish = on;
++	ret = mt7915_half_apply(phy, want);
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	return ret;
+ }
+ 
++/* An interface has come or gone. The first one of a band finds the choice made
++ * when its channel is set, and so does every one after a full reset. Otherwise
++ * the band changes over here, or from the work if a reset is in the way. With
++ * dev->mt76.mutex held.
++ */
++static void mt7915_half_vif(struct mt7915_phy *phy, struct ieee80211_vif *vif,
++			    bool add)
++{
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	struct mt7915_half *h = &phy->half;
++	struct mt7915_dev *dev = phy->dev;
++	u64 bit = BIT_ULL(mvif->mt76.omac_idx);
++	bool want;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++	h->mesh &= ~bit;
++	h->plain &= ~bit;
++	if (add && vif->type == NL80211_IFTYPE_MESH_POINT)
++		h->mesh |= bit;
++	else if (add && (vif->type == NL80211_IFTYPE_STATION ||
++			 vif->type == NL80211_IFTYPE_AP))
++		h->plain |= bit;
++
++	want = h->wish && mt7915_half_fits(phy);
++	if (want == h->want)
++		return;
++
++	if (!(phy->omac_mask & ~bit) ||
++	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++	    test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state)) {
++		WRITE_ONCE(h->want, want);
++		h->rates_pending = (phy->omac_mask & ~bit) &&
++			!test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state);
++		h->error = 0;
++		return;
++	}
++
++	if (mt7915_half_apply(phy, want))
++		dev_warn(dev->mt76.dev, "band %u: change of the width failed\n",
++			 phy->mt76->band_idx);
++}
++
++/* From mt7915_half_tick() */
++void mt7915_half_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct mt7915_phy *phy = container_of(work, struct mt7915_phy, half.work);
++	struct mt7915_half *h = &phy->half;
++	struct mt7915_dev *dev = phy->dev;
++	bool want;
++
++	mutex_lock(&dev->mt76.mutex);
++	want = h->wish && mt7915_half_fits(phy);
++	if (!phy->mt76->offchannel &&
++	    test_bit(MT76_STATE_RUNNING, &phy->mt76->state) &&
++	    !test_bit(MT76_MCU_RESET, &dev->mphy.state) &&
++	    !test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state)) {
++		if (h->on != want && (!h->error || h->error == -EAGAIN)) {
++			h->late++;
++			mt7915_half_apply(phy, want);
++		} else if (h->rates_pending) {
++			h->late++;
++			mt7915_half_rates(phy);
++		}
++	}
++	mutex_unlock(&dev->mt76.mutex);
++}
++
+ static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
+ 				 struct ieee80211_vif *vif,
+ 				 struct ieee80211_sta *sta,
+@@ -1564,7 +1821,8 @@ static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
+ 	else
+ 		clear_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
+ 
+-	if (!msta->wcid.sta)
++	guard(mutex)(&dev->mt76.mutex);
++	if (!msta->wcid.sta || !mt76_wcid_known(&dev->mt76, &msta->wcid))
+ 		return;
+ 
+ 	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
+@@ -1583,7 +1841,8 @@ static void mt7915_sta_set_decap_offload(struct ieee80211_hw *hw,
+ 	else
+ 		clear_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
+ 
+-	if (!msta->wcid.sta)
++	guard(mutex)(&dev->mt76.mutex);
++	if (!msta->wcid.sta || !mt76_wcid_known(&dev->mt76, &msta->wcid))
+ 		return;
+ 
+ 	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
+@@ -1603,6 +1862,10 @@ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
+ 		txpower = 0;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid)) {
++		ret = -EAGAIN;
++		goto out;
++	}
+ 	/* A user limit owns the station; AUTO explicitly starts a new trial. */
+ 	mt7915_power_init(dev, sta);
+ 	msta->streams_reset = true;
+@@ -2097,6 +2360,11 @@ mt7915_reconfig_complete(struct ieee80211_hw *hw,
+ {
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 
++	/* Another full reset has come since, and mac80211 restores again. */
++	guard(mutex)(&phy->dev->mt76.mutex);
++	if (phy->replay_gen != phy->dev->mt76.wcid_gen)
++		return;
++
+ 	ieee80211_wake_queues(hw);
+ 	if (test_and_clear_bit(MT76_TXQ_RECONFIG, &phy->mt76->state))
+ 		mt76_worker_schedule(&phy->dev->mt76.tx_worker);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -740,6 +740,9 @@ int mt7915_mcu_add_bss_info(struct mt7915_phy *phy,
+ 	struct mt7915_dev *dev = phy->dev;
+ 	struct sk_buff *skb;
+ 
++	if (!mt76_wcid_known(&dev->mt76, &mvif->sta.wcid))
++		return 0;
++
+ 	if (mvif->mt76.omac_idx >= REPEATER_BSSID_START) {
+ 		mt7915_mcu_muar_config(phy, vif, false, enable);
+ 		mt7915_mcu_muar_config(phy, vif, true, enable);
+@@ -787,6 +790,9 @@ int mt7915_mcu_add_tx_ba(struct mt7915_dev *dev,
+ 	struct mt7915_vif *mvif = msta->vif;
+ 	int ret;
+ 
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		return 0;
++
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	if (enable && !params->amsdu)
+ 		msta->wcid.amsdu = false;
+@@ -805,6 +811,9 @@ int mt7915_mcu_add_rx_ba(struct mt7915_dev *dev,
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)params->sta->drv_priv;
+ 	struct mt7915_vif *mvif = msta->vif;
+ 
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		return 0;
++
+ 	return mt76_connac_mcu_sta_ba(&dev->mt76, &mvif->mt76, params,
+ 				      MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      enable, false);
+@@ -1675,6 +1684,8 @@ int mt7915_set_sta_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	int ret;
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		return -EAGAIN;
+ 
+ 	if (mode != MT7915_TX_PATHS_FULL && mode != MT7915_TX_PATHS_AUTO &&
+ 	    !dev->peer_spe)
+@@ -2086,6 +2097,10 @@ int mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	msta = sta ? (struct mt7915_sta *)sta->drv_priv : &mvif->sta;
+ 	link_sta = sta ? &sta->deflink : NULL;
+ 
++	/* gone with a full reset, the index may be somebody else's */
++	if (!mt76_wcid_known(&dev->mt76, &msta->wcid))
++		return 0;
++
+ 	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
+ 					    &msta->wcid);
+ 	if (IS_ERR(skb))
+@@ -2420,7 +2435,9 @@ int mt7915_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	int len = MT7915_MAX_BSS_OFFLOAD_SIZE;
+ 	bool ext_phy = phy != &dev->phy;
+ 
+-	if (vif->bss_conf.nontransmitted)
++	lockdep_assert_held(&dev->mt76.mutex);
++	if (vif->bss_conf.nontransmitted ||
++	    !mt76_wcid_known(&dev->mt76, &mvif->sta.wcid))
+ 		return 0;
+ 
+ 	rskb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -367,11 +367,18 @@ struct mt7915_half {
+ 	} regs[6];
+ 	u16 watchdog_full;
+ 	u16 watchdog_half;
+-	bool want; /* asked for */
++	struct wiphy_work work;
++	unsigned long retry;
++	u64 mesh; /* interfaces by omac_idx */
++	u64 plain; /* stations and access points */
++	bool wish; /* asked for */
++	bool want; /* wish, and it suits interfaces and firmware */
+ 	bool on; /* the registers are set */
++	bool rates_pending; /* home tune can finish before the rate refresh */
+ 	int error; /* why the last start failed */
+ 	u32 starts;
+ 	u32 repairs; /* registers found changed */
++	u32 late; /* changes made by the work */
+ };
+ 
+ struct mt7915_phy {
+@@ -382,6 +389,8 @@ struct mt7915_phy {
+ 
+ 	struct ieee80211_vif *monitor_vif;
+ 
++	u32 replay_gen; /* wcid_gen when mac80211 began to restore */
++
+ 	struct thermal_cooling_device *cdev;
+ 	u8 cdev_state;
+ 	u8 throttle_state;
+@@ -803,6 +812,8 @@ void mt7915_half_tick(struct mt7915_phy *phy);
+ void mt7915_half_forget(struct mt7915_dev *dev);
+ int mt7915_half_get(struct mt7915_phy *phy, char *buf, int size);
+ int mt7915_half_set(struct mt7915_phy *phy, bool on);
++bool mt7915_half_fits(struct mt7915_phy *phy);
++void mt7915_half_work(struct wiphy *wiphy, struct wiphy_work *work);
+ bool mt7915_half_radar(struct mt7915_phy *phy);
+ void mt7915_mac_update_tx_mib(struct mt7915_phy *phy);
+ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/reach.c b/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
+@@ -23,7 +23,7 @@
+ #define REACH_STEADY	(10 * HZ)
+ 
+ static bool reach_auto = true;
+-module_param(reach_auto, bool, 0644);
++module_param(reach_auto, bool, 0444);
+ MODULE_PARM_DESC(reach_auto,
+ 		 "Extended range for weak mesh peers on a band at half clock");
+ 
+@@ -71,7 +71,7 @@ static void mt7915_reach_word(__le32 *txwi, u16 rate, int len)
+ /* Any frame the core has given a fixed rate, on a band at half clock */
+ void mt7915_reach_fixed(__le32 *txwi, int len)
+ {
+-	if (READ_ONCE(reach_auto))
++	if (reach_auto)
+ 		mt7915_reach_word(txwi, REACH_RATE, len);
+ }
+ 
+@@ -187,7 +187,7 @@ u8 mt7915_reach_select(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 		return how;
+ 
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	if (!READ_ONCE(reach_auto) || !READ_ONCE(msta->vif->phy->half.want)) {
++	if (!reach_auto || !READ_ONCE(msta->vif->phy->half.want)) {
+ 		if (r->on)
+ 			mt7915_reach_off(msta);
+ 		r->pending = 0;

@@ -1,0 +1,189 @@
+Sound mesh peers only with the chains that transmit
+
+One of the three 5 GHz chains can be set aside for radar detection, also
+while peers are connected.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1251,7 +1251,7 @@ mt7915_mcu_sta_bfer_vht(struct ieee80211_sta *sta, struct mt7915_phy *phy,
+ static void
+ mt7915_mcu_sta_bfer_he(struct ieee80211_sta *sta,
+ 		       const struct ieee80211_sta_he_cap *vc,
+-		       struct sta_rec_bf *bf)
++		       struct sta_rec_bf *bf, u8 tx_ant)
+ {
+ 	struct ieee80211_sta_he_cap *pc = &sta->deflink.he_cap;
+ 	struct ieee80211_he_cap_elem *pe = &pc->he_cap_elem;
+@@ -1272,7 +1272,11 @@ mt7915_mcu_sta_bfer_he(struct ieee80211_sta *sta,
+ 			 ve->phy_cap_info[5]);
+ 	sts = HE_PHY(CAP4_BEAMFORMEE_MAX_STS_UNDER_80MHZ_MASK,
+ 		     pe->phy_cap_info[4]);
+-	bf->nrow = min_t(u8, snd_dim, sts);
++	/* The reports give every phase relative to the last antenna sounded. A
++	 * chain set aside for radar detection sends nothing, and the reference
++	 * would be noise that differs from tone to tone.
++	 */
++	bf->nrow = min3(snd_dim, sts, tx_ant);
+ 	bf->ncol = min_t(u8, nss_mcs, bf->nrow);
+ 	bf->ibf_ncol = bf->ncol;
+ 
+@@ -1304,7 +1308,7 @@ mt7915_mcu_sta_bfer_he(struct ieee80211_sta *sta,
+ 	sts = HE_PHY(CAP4_BEAMFORMEE_MAX_STS_ABOVE_80MHZ_MASK,
+ 		     pe->phy_cap_info[4]);
+ 
+-	bf->nrow_gt_bw80 = min_t(int, snd_dim, sts);
++	bf->nrow_gt_bw80 = min3(snd_dim, sts, tx_ant);
+ }
+ 
+ /* True if the record asks for a steering profile the driver may switch */
+@@ -1348,7 +1352,7 @@ mt7915_mcu_sta_bfer_tlv(struct mt7915_dev *dev, struct sk_buff *skb,
+ 	 * ht: iBF only, since mac80211 lacks of eBF support
+ 	 */
+ 	if (sta->deflink.he_cap.has_he && ebf)
+-		mt7915_mcu_sta_bfer_he(sta, vc, bf);
++		mt7915_mcu_sta_bfer_he(sta, vc, bf, tx_ant);
+ 	else if (sta->deflink.vht_cap.vht_supported)
+ 		mt7915_mcu_sta_bfer_vht(sta, phy, bf, ebf);
+ 	else if (sta->deflink.ht_cap.ht_supported)
+@@ -2016,6 +2020,59 @@ mt7915_mcu_add_group(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 				 sizeof(req), true);
+ }
+ 
++/* The firmware has given the steering record a profile, or none if they
++ * have run out, and named it in the station record. That alone would steer
++ * the peer in every mode. An update that failed may have been carried out
++ * or not: no steering then.
++ */
++static void mt7915_mcu_get_steer(struct mt7915_dev *dev,
++				 struct mt7915_sta *msta, bool steer)
++{
++	u32 addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3);
++
++	msta->steer_profile = !steer ? MT_WTBL_NO_PROFILE :
++			      mt76_get_field(dev, addr, MT_WTBL_W3_PROFILE);
++	msta->can_steer = msta->steer_profile != MT_WTBL_NO_PROFILE;
++}
++
++/* Renew only the steering record, after a change of the transmit chains */
++int mt7915_mcu_update_steer(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++			    struct ieee80211_sta *sta)
++{
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct sk_buff *skb;
++	int ret;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	/* The profile may change its number. If the firmware has none left it
++	 * keeps the old one in the station record, which must not be read back.
++	 */
++	mt7915_mcu_get_steer(dev, msta, false);
++	mt76_rmw_field(dev, mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3),
++		       MT_WTBL_W3_PROFILE, MT_WTBL_NO_PROFILE);
++
++	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
++					    &msta->wcid);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	if (!mt7915_mcu_sta_bfer_tlv(dev, skb, vif, sta)) {
++		dev_kfree_skb(skb);
++		return 0;
++	}
++
++	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				    MCU_EXT_CMD(STA_REC_UPDATE), true);
++	mt7915_mcu_get_steer(dev, msta, !ret);
++	mt7915_mcu_set_steer(dev, msta);
++	if (!ret && !msta->can_steer)
++		ret = -ENOSPC;
++
++	return ret;
++}
++
+ int mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		       struct ieee80211_sta *sta, int conn_state, bool newly)
+ {
+@@ -2088,19 +2145,7 @@ out:
+ 	if (!steer && !msta->can_steer)
+ 		return ret;
+ 
+-	/* The firmware has given the steering record a profile, or none if
+-	 * they have run out, and named it in the station record. That alone
+-	 * would steer the peer in every mode. An update that failed may have
+-	 * been carried out or not: no steering then.
+-	 */
+-	if (!ret && steer)
+-		msta->steer_profile =
+-			mt76_get_field(dev, mt7915_mac_wtbl_lmac_addr(dev,
+-							msta->wcid.idx, 3),
+-				       MT_WTBL_W3_PROFILE);
+-	else
+-		msta->steer_profile = MT_WTBL_NO_PROFILE;
+-	msta->can_steer = msta->steer_profile != MT_WTBL_NO_PROFILE;
++	mt7915_mcu_get_steer(dev, msta, !ret && steer);
+ 	if (ret || conn_state != CONN_STATE_DISCONNECT)
+ 		mt7915_mcu_set_steer(dev, msta);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -759,6 +759,8 @@ int mt7915_set_sta_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, u8 mode, bool manual);
+ int mt7915_set_peer_tx_paths(struct mt7915_phy *phy, const u8 *addr, u8 mode,
+ 			     bool manual);
++int mt7915_mcu_update_steer(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++			    struct ieee80211_sta *sta);
+ int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			struct ieee80211_sta *sta);
+ int mt7915_set_channel(struct mt76_phy *mphy);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc b/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc
+@@ -12,6 +12,22 @@ static void mt7915_rx_probe_vif(void *data, u8 *mac, struct ieee80211_vif *vif)
+ 		vifs->incompatible = true;
+ }
+ 
++/* A peer is sounded with every transmit chain, so its record depends on them */
++static void mt7915_rx_probe_sta(void *data, struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_phy *phy = data;
++	struct ieee80211_vif *vif;
++
++	if (!msta->wcid.sta || msta->wcid.sta_disabled || msta->vif->phy != phy)
++		return;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	if (mt7915_mcu_update_steer(phy->dev, vif, sta))
++		dev_warn(phy->dev->mt76.dev, "station %pM not steered\n",
++			 sta->addr);
++}
++
+ static int mt7915_rx_probe_transition(struct mt7915_phy *phy, bool reserve,
+ 				      bool cancel)
+ {
+@@ -65,8 +81,9 @@ static int mt7915_rx_probe_transition(struct mt7915_phy *phy, bool reserve,
+ 	if (vifs.incompatible)
+ 		return -EOPNOTSUPP;
+ 
+-	/* Keep two-NSS association/rate records unchanged. Mesh has no eBF,
+-	 * and iBF/AP/station modes are excluded above. Never upload EEPROM.
++	/* Keep two-NSS association/rate records unchanged. Only the steering
++	 * records of mesh peers follow the chains, iBF/AP/station modes are
++	 * excluded above. Never upload EEPROM.
+ 	 */
+ 	start = ktime_get_boottime_ns() / 1000;
+ 	ieee80211_stop_queues(mphy->hw);
+@@ -78,6 +95,9 @@ static int mt7915_rx_probe_transition(struct mt7915_phy *phy, bool reserve,
+ 	if (ret) {
+ 		mphy->chainmask = old;
+ 		restore = mt7915_mcu_set_chan_info(phy, MCU_EXT_CMD(SET_RX_PATH));
++	} else {
++		ieee80211_iterate_stations_mtx(mphy->hw, mt7915_rx_probe_sta,
++					       phy);
+ 	}
+ 	wake = mt7915_mcu_set_mac(dev, MT_BAND1, true, true);
+ 	dev->rx_probe_count++;

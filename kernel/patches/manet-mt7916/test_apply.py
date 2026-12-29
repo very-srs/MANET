@@ -63,8 +63,8 @@ class ApplyCases:
 
     def test_partial_stacks_rejected_without_writes(self):
         # Includes cfg80211 alone, an incomplete driver, and the old observer
-        # without its paired hold driver. No mixed private ABI may be blessed.
-        for prefix in (1, 3, 4, 10, 14, 15):
+        # without its paired hold driver. Also omit just the last mac80211 patch.
+        for prefix in (1, 3, 4, 10, 14, 15, len(PATCHES) - 1):
             with self.subTest(prefix=prefix), self.tree() as tree:
                 for patch in PATCHES[:prefix]:
                     run(tree, 'git', 'apply', patch)
@@ -108,7 +108,7 @@ class ApplyCases:
             helper.apply(tree)
             checks = [(HERE.parent / 'dfs-follow-ap/test_kernel.py', [tree])]
             checks += [(HERE / 'tests' / ('check_' + name + '.py'), [tree, tree])
-                       for name in ('hold', 'driver', 'monitor', 'timing', 'transition', 'command', 'transfer', 'csa', 'main', 'background', 'power')]
+                       for name in ('hold', 'driver', 'firmware', 'monitor', 'timing', 'transition', 'command', 'transfer', 'csa', 'main', 'background', 'power')]
             checks += [(HERE.parent / 'mt76-bgobs' / name, [tree / DRIVER, tree])
                        for name in ('check_reservation.py', 'check_initialization.py')]
             checks += [(HERE / 'tests/check_observer.py', [tree / DRIVER, tree])]

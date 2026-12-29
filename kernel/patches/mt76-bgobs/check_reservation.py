@@ -72,7 +72,8 @@ struct mt7915_dev {
     bool dbdc_support, flash_mode, background_rx_reserved;
     u8 chainshift, chainmask;
 };
-struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; };
+struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; unsigned streams_epoch; };
+static inline void mt7915_align_invalidate(struct mt7915_phy *p) {}
 static inline u8 mt7915_band_chainshift(struct mt7915_phy *phy) { struct mt7915_dev *dev = phy->dev; if (!dev->dbdc_support) return 0; return phy->mt76->band_idx * dev->chainshift; }
 static inline unsigned short mt7915_band_chainmask(struct mt7915_phy *phy) { return phy->mt76->chainmask >> mt7915_band_chainshift(phy); }
 struct wiphy { u32 available_antennas_tx; };
@@ -97,7 +98,7 @@ int main(void)
     struct mt7915_dev d = { .mt76 = { .eeprom.data = ee, .chip = 0x7906 },
                             .dbdc_support = true };
     struct mt76_phy band1 = { .band_idx = 1 };
-    struct mt7915_phy p0 = { &d, &d.mphy }, p1 = { &d, &band1 };
+    struct mt7915_phy p0 = { .dev=&d, .mt76=&d.mphy }, p1 = { .dev=&d, .mt76=&band1 };
     struct wiphy wiphy = { .available_antennas_tx = 3 };
     struct ieee80211_hw hw = { &wiphy, &p1 };
     memset(ee, 0xa5, sizeof(ee));

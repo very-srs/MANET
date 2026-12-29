@@ -22,7 +22,10 @@ struct ieee80211_hw { void *wiphy; };
 struct mt76_phy { void *priv; struct ieee80211_hw *hw; bool radar_enabled; int dfs_state, band_idx, mac_work; struct cfg80211_chan_def chandef; };
 struct mt7915_phy;
 struct mt7915_dev { struct mt7915_phy *rdd2_phy; struct cfg80211_chan_def rdd2_chandef; struct {struct mt7915_phy *phy;} bg_scan; bool cal; };
-struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; int noise; };
+struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; int noise; unsigned streams_epoch; };
+static void mt7915_half_stop(struct mt7915_phy *p) {}
+static void mt7915_half_start(struct mt7915_phy *p) {}
+static void mt7915_align_invalidate(struct mt7915_phy *p) {}
 static int sequence, retuned, started, transferred, aborted, quiet, channel_error, detector_error;
 static bool token_valid=true, transfer_valid=true;
 static bool cfg80211_chandef_identical(struct cfg80211_chan_def *a, struct cfg80211_chan_def *b) {return a->frequency==b->frequency;}

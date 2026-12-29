@@ -1,0 +1,329 @@
+Stop a peer that is gone from taking the band
+
+The MT7916 repeats block ack requests to a peer that does not answer (limit
+15 in MT_AGG_MRCR). Its frames stood still for at least 8 seconds in the
+test, extended range did not start, and on 2.4 GHz at 10 MHz the other peers
+lost half of their throughput. One request is enough: with dropouts of 20 to
+150 ms under full load, limits of 1, 2, 3 and 15 give the same throughput and
+the same number of missing frames on both bands. Set it again after a partial
+reset.
+
+A frame whose time ran out while it waited behind others is not a sign that
+its peer is out of reach. A report that only says so no longer switches to
+extended range, nor counts for the choice of rate, power and streams.
+
+One try of a full frame in extended range takes 7 ms. 15 tries of each frame
+for a peer that is gone left others 7 to 8 percent of their throughput. A
+peer now has to answer an extended range frame to get 15 tries, and loses
+them after four lost frames in a row. Until then a full frame has 2 tries, a
+short one up to 4, and one frame every half second 15. Others then keep about
+46 percent. At the edge of reach fewer large frames arrive than with 15 tries
+for every frame.
+
+A lost turn on a shared band starts the quiet period of the alignment.
+Refresh the beacon templates on 5 GHz when the width changes.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/align.c b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/align.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/align.c
+@@ -220,6 +220,8 @@ void mt7915_align_work(struct work_struct *work)
+ 		if (al->active && mt7915_align_ready(phy)) {
+ 			al->turned = !al->turned;
+ 			al->changes++;
++			if (al->shared)
++				al->quiet = jiffies + ALIGN_HOLD_SHARED;
+ 		}
+ 		goto out;
+ 	}
+@@ -280,7 +282,9 @@ out:
+ 	if (serial == al->serial && mt7915_align_ready(phy)) {
+ 		mt7915_align_turn(phy, al->turned);
+ 		spin_lock_bh(&phy->dev->mt76.sta_poll_lock);
+-		al->phase |= 1;
++		/* Losses must respect the same quiet time as comparisons. */
++		if (!al->shared || time_after_eq(jiffies, al->quiet))
++			al->phase |= 1;
+ 		spin_unlock_bh(&phy->dev->mt76.sta_poll_lock);
+ 	}
+ 	al->counting = false;
+@@ -317,7 +321,7 @@ void mt7915_align_tick(struct mt7915_phy *phy)
+ 		 on && al->turned ? ALIGN_TURN_HALF : 0);
+ 	al->active = on;
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	if (!scan.look)
++	if (!scan.look || (scan.steer && time_before(jiffies, al->quiet)))
+ 		al->phase += al->phase & 1;
+ 	else if (!al->lost)
+ 		al->phase |= 1;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/init.c b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+@@ -509,6 +509,20 @@ mt7915_init_wiphy(struct mt7915_phy *phy)
+ 	}
+ }
+ 
++/* Block ack requests to a peer that does not answer. With the default of 15
++ * the MT7916 repeats them for good: the frames behind them neither leave nor
++ * fail, and the peer takes half of the airtime of all others.
++ */
++void mt7915_mac_set_bar_limit(struct mt7915_dev *dev, u8 band)
++{
++	struct mt76_phy *phy = dev->mt76.phys[band];
++
++	if (!is_mt7916(&dev->mt76) || (phy && mt76_testmode_enabled(phy)))
++		return;
++
++	mt76_rmw_field(dev, MT_AGG_MRCR(band), MT_AGG_MRCR_BAR_CNT_LIMIT, 1);
++}
++
+ static void
+ mt7915_mac_init_band(struct mt7915_dev *dev, u8 band)
+ {
+@@ -541,6 +555,8 @@ mt7915_mac_init_band(struct mt7915_dev *dev, u8 band)
+ 	/* mt7915: disable rx rate report by default due to hw issues */
+ 	mt76_clear(dev, MT_DMA_DCR0(band), MT_DMA_DCR0_RXD_G5_EN);
+ 
++	mt7915_mac_set_bar_limit(dev, band);
++
+ 	/* clear estimated value of EIFS for Rx duration & OBSS time */
+ 	mt76_wr(dev, MT_WF_RMAC_RSVD0(band), MT_WF_RMAC_RSVD0_EIFS_CLR);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -977,7 +977,7 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 	int pid;
+ 	bool probe = tx_info->skb == READ_ONCE(dev->tmr_probe_skb);
+ 	bool tmr;
+-	u8 reach = MT7915_REACH_NO;
++	u8 reach = MT7915_REACH_NO, tries = 0;
+ 	u32 reach_cookie = 0;
+ 
+ 	if (unlikely(tx_info->skb->len <= ETH_HLEN))
+@@ -1001,7 +1001,8 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+ 			WRITE_ONCE(msta->jiffies, jiffies);
+ 		}
+-		reach = mt7915_reach_select(dev, sta, tx_info->skb, &reach_cookie);
++		reach = mt7915_reach_select(dev, sta, tx_info->skb,
++					     &reach_cookie, &tries);
+ 	}
+ 
+ 	t = (struct mt76_txwi_cache *)(txwi + mdev->drv->txwi_size);
+@@ -1027,7 +1028,7 @@ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 	if (reach)
+ 		mt7915_reach_txwi((struct mt7915_sta *)sta->drv_priv,
+ 				  (__le32 *)txwi_ptr, reach,
+-				  tx_info->skb->len);
++				  tx_info->skb->len, tries);
+ 	if (reach == MT7915_REACH_ON || reach == MT7915_REACH_PROBE)
+ 		mt7915_reach_lane(dev, sta, tx_info, txwi_ptr);
+ 	if (key)
+@@ -1322,8 +1323,9 @@ static void mt7915_mac_add_txs_skb(struct mt7915_dev *dev,
+ 	skb = mt76_tx_status_skb_get(mdev, wcid, pid, &list);
+ 	if (skb) {
+ 		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++		u32 errors = le32_to_cpu(txs_data[0]) & MT_TXS0_ACK_ERROR_MASK;
+ 
+-		if (!(le32_to_cpu(txs_data[0]) & MT_TXS0_ACK_ERROR_MASK))
++		if (!errors)
+ 			info->flags |= IEEE80211_TX_STAT_ACK;
+ 
+ 		info->status.ampdu_len = 1;
+@@ -1335,6 +1337,12 @@ static void mt7915_mac_add_txs_skb(struct mt7915_dev *dev,
+ 			struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
+ 			u8 reach = FIELD_GET(MT7915_TX_CB_REACH, cb->flags);
+ 
++			/* Expiry alone is inconclusive. Complete as failed but
++			 * skip adaptation. A pending probe can time out as usual.
++			 */
++			if (reach && errors == MT_TXS0_QUEUE_TIMEOUT)
++				goto done;
++
+ 			if (reach && wcid->sta)
+ 				mt7915_reach_status(dev, (void *)wcid, reach,
+ 						    info->flags &
+@@ -2023,7 +2031,10 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 	}
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+-	mt7915_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
++	if (mt7915_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE)) {
++		for (i = 0; i < 2; i++)
++			mt7915_mac_set_bar_limit(dev, i);
++	}
+ 
+ 	/* L1 can reset TWCR0 independently of the PHY. Even one long
+ 	 * transmission with the default allowance can stall a peer.
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -1490,10 +1490,9 @@ static int mt7915_half_rates(struct mt7915_phy *phy)
+ 	struct ieee80211_hw *hw = phy->mt76->hw;
+ 	int err = 0;
+ 
+-	if (!phy->mt76->cap.has_2ghz)
+-		return 0;
+-
+-	ieee80211_iterate_stations_mtx(hw, mt7915_half_sta, &err);
++	/* Only 2.4 GHz needs CCK updates. Both bands cache the ER rate. */
++	if (phy->mt76->cap.has_2ghz)
++		ieee80211_iterate_stations_mtx(hw, mt7915_half_sta, &err);
+ 	ieee80211_iterate_active_interfaces_mtx(hw, 0, mt7915_half_beacon, &b);
+ 	while (b.n)
+ 		if (mt7915_mcu_add_beacon(hw, b.vif[--b.n], true, BSS_CHANGED_BEACON))
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -243,6 +243,8 @@ struct mt7915_reach {
+ 	bool need_er; /* send data before risking another probe */
+ 	u32 pending; /* outstanding probe id, zero if none */
+ 	u8 good; /* answered probes in a row */
++	u8 misses; /* frames it may still lose before it gets fewer tries */
++	unsigned long full; /* last frame with the full number of tries */
+ 	unsigned long next; /* next probe */
+ 	unsigned long hold; /* from one failed probe to the next */
+ 	unsigned long since; /* last return to ordinary rates */
+@@ -779,8 +781,9 @@ void mt7915_reach_lane(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 		       struct mt76_tx_info *tx_info, __le32 *txwi);
+ void mt7915_reach_init(struct mt7915_dev *dev, struct mt7915_sta *msta);
+ u8 mt7915_reach_select(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+-		       struct sk_buff *skb, u32 *reach_cookie);
+-void mt7915_reach_txwi(struct mt7915_sta *msta, __le32 *txwi, u8 how, int len);
++		       struct sk_buff *skb, u32 *reach_cookie, u8 *tries);
++void mt7915_reach_txwi(struct mt7915_sta *msta, __le32 *txwi, u8 how,
++		       int len, u8 tries);
+ void mt7915_reach_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
+ 			 u8 how, bool acked, u32 cookie);
+ void mt7915_streams_init(struct mt7915_dev *dev, struct mt7915_sta *msta);
+@@ -895,6 +898,7 @@ void mt7915_memcpy_fromio(struct mt7915_dev *dev, void *buf, u32 offset,
+ 			  size_t len);
+ 
+ void mt7915_mac_init(struct mt7915_dev *dev);
++void mt7915_mac_set_bar_limit(struct mt7915_dev *dev, u8 band);
+ u32 mt7915_mac_wtbl_lmac_addr(struct mt7915_dev *dev, u16 wcid, u8 dw);
+ bool mt7915_mac_wtbl_update(struct mt7915_dev *dev, int idx, u32 mask);
+ void mt7915_mac_reset_counters(struct mt7915_phy *phy);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/reach.c b/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
+@@ -27,11 +27,21 @@ module_param(reach_auto, bool, 0644);
+ MODULE_PARM_DESC(reach_auto,
+ 		 "Extended range for weak mesh peers on a band at half clock");
+ 
+-/* A lost frame is reported when its time is up, in units of 32.8 ms. With 2 a
+- * busy channel alone made one frame in five late, with 6 none.
++/* Life of an ordinary frame in units of 32.8 ms. With 2 a busy channel alone
++ * made one frame in five late, with 6 none.
+  */
+ #define REACH_LIFE	6
+ 
++/* One try of a full frame takes 7 ms, 15 tries of a few frames for a peer that
++ * is gone stop everybody else for a second. A peer has to answer an extended
++ * range frame to get them, and loses them again after REACH_MISSES lost frames
++ * in a row. Without them one frame per REACH_REST has the full number, or a
++ * peer at the edge with little traffic would hardly ever answer.
++ */
++#define REACH_TRIES	15
++#define REACH_MISSES	4
++#define REACH_REST	(HZ / 2)
++
+ #define REACH_RATE	(FIELD_PREP_CONST(MT_TX_RATE_MODE, MT_PHY_TYPE_HE_EXT_SU) | \
+ 			 MT_TX_RATE_DCM)
+ #define REACH_PROBE_RATE (FIELD_PREP_CONST(MT_TX_RATE_MODE, MT_PHY_TYPE_HE_SU) | 1)
+@@ -76,6 +86,7 @@ static void mt7915_reach_off(struct mt7915_sta *msta)
+ 		if (msta->reach.refused & BIT(tid))
+ 			clear_bit(tid, &msta->wcid.ampdu_state);
+ 	msta->reach.refused = 0;
++	msta->reach.misses = 0;
+ 	WRITE_ONCE(msta->reach.on, false);
+ }
+ 
+@@ -156,7 +167,7 @@ void mt7915_reach_init(struct mt7915_dev *dev, struct mt7915_sta *msta)
+ 
+ /* How to send this frame. Asks for its status where the answer matters. */
+ u8 mt7915_reach_select(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+-		       struct sk_buff *skb, u32 *reach_cookie)
++		       struct sk_buff *skb, u32 *reach_cookie, u8 *tries)
+ {
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+@@ -192,6 +203,7 @@ u8 mt7915_reach_select(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 		}
+ 		if (due && !r->need_er) {
+ 			how = MT7915_REACH_PROBE;
++			*tries = 4;
+ 			r->next = jiffies + REACH_LOST;
+ 			r->probes = (r->probes + 1) ?: 1;
+ 			*reach_cookie = r->pending = r->probes;
+@@ -200,6 +212,13 @@ u8 mt7915_reach_select(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 		} else {
+ 			/* Even if the interpacket gap exceeds the hold. */
+ 			how = MT7915_REACH_ON;
++			if (r->misses || time_after_eq(jiffies, r->full + REACH_REST)) {
++				*tries = REACH_TRIES;
++				r->full = jiffies;
++			} else {
++				/* two for a full frame, short ones cost less */
++				*tries = clamp(3200 / (skb->len + 64), 2, 4);
++			}
+ 			*reach_cookie = msta->vif->phy->align.phase;
+ 			r->need_er = false;
+ 			info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+@@ -211,11 +230,10 @@ u8 mt7915_reach_select(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ }
+ 
+ void mt7915_reach_txwi(struct mt7915_sta *msta, __le32 *txwi, u8 how,
+-		       int len)
++		       int len, u8 tries)
+ {
+ 	if (how == MT7915_REACH_WATCH)
+-		txwi[2] |= cpu_to_le32(FIELD_PREP(MT_TXD2_MAX_TX_TIME,
+-						  REACH_LIFE));
++		le32p_replace_bits(&txwi[2], REACH_LIFE, MT_TXD2_MAX_TX_TIME);
+ 	if (how != MT7915_REACH_ON && how != MT7915_REACH_PROBE)
+ 		return;
+ 
+@@ -225,8 +243,7 @@ void mt7915_reach_txwi(struct mt7915_sta *msta, __le32 *txwi, u8 how,
+ 	txwi[7] &= ~cpu_to_le32(MT_TXD7_SPE_IDX);
+ 	txwi[7] |= cpu_to_le32(FIELD_PREP(MT_TXD7_SPE_IDX,
+ 					  24 + msta->vif->phy->mt76->band_idx));
+-	le32p_replace_bits(&txwi[3], how == MT7915_REACH_PROBE ? 4 : 15,
+-			   MT_TXD3_REM_TX_COUNT);
++	le32p_replace_bits(&txwi[3], tries, MT_TXD3_REM_TX_COUNT);
+ }
+ 
+ /* From the status of a frame sent as HOW */
+@@ -248,6 +265,9 @@ void mt7915_reach_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
+ 			if (!test_and_set_bit(5, &msta->wcid.ampdu_state))
+ 				r->refused |= BIT(5);
+ 			WRITE_ONCE(r->on, true);
++			/* A late WATCH ACK cannot earn more tries. */
++			r->misses = 0;
++			r->full = now;
+ 			r->need_er = true;
+ 			r->good = 0;
+ 			r->next = now + r->hold;
+@@ -262,6 +282,7 @@ void mt7915_reach_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
+ 					REACH_HOLD_MAX);
+ 			r->next = now + r->hold;
+ 		} else if (++r->good < REACH_PROBES) {
++			r->misses = REACH_MISSES;
+ 			r->need_er = false;
+ 			r->next = now;
+ 		} else {
+@@ -274,8 +295,13 @@ void mt7915_reach_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
+ 	}
+ 	if (how == MT7915_REACH_ON) {
+ 		r->lost += !acked;
+-		if (r->on)
++		if (r->on) {
++			if (acked)
++				r->misses = REACH_MISSES;
++			else if (r->misses)
++				r->misses--;
+ 			mt7915_align_reply(msta, cookie, acked);
++		}
+ 	}
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }

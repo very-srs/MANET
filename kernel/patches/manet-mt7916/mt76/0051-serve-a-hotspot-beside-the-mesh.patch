@@ -1,0 +1,90 @@
+Serve a phone hotspot beside the mesh on one band
+
+Three things stood in the way when an access point interface shares the band
+with the mesh:
+
+The third receive chain could not be set aside for radar checks while an
+access point was up. Allow it. The steering records of its clients then follow
+the chains as those of mesh peers do, and the firmware goes on steering them
+by itself.
+
+Any interface that left the band ended a running background radar check and
+gave up a finished one. A hotspot stops before the mesh moves to a radar
+channel, so the clearance was gone when the mesh needed it and the move was
+refused. End the check only when a mesh interface leaves. cfg80211 already
+ends a check whose own interface leaves.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -463,7 +463,10 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	bool known;
+ 
+-	if (dev->rdd2_phy == phy)
++	/* A hotspot may leave while the third chain checks a channel for the
++	 * mesh. cfg80211 ends a check whose own interface leaves.
++	 */
++	if (dev->rdd2_phy == phy && vif->type == NL80211_IFTYPE_MESH_POINT)
+ 		cfg80211_background_cac_abort(hw->wiphy);
+ 	atomic_cmpxchg(&dev->tmr_probe_busy, 1, 2);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -2053,7 +2053,8 @@ int mt7915_mcu_update_steer(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct sk_buff *skb;
+-	int ret;
++	bool steer;
++	int ret, len;
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
+ 
+@@ -2069,13 +2070,19 @@ int mt7915_mcu_update_steer(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	if (IS_ERR(skb))
+ 		return PTR_ERR(skb);
+ 
+-	if (!mt7915_mcu_sta_bfer_tlv(dev, skb, vif, sta)) {
++	len = skb->len;
++	steer = mt7915_mcu_sta_bfer_tlv(dev, skb, vif, sta);
++	if (!steer && (vif->type != NL80211_IFTYPE_AP || skb->len == len)) {
+ 		dev_kfree_skb(skb);
+ 		return 0;
+ 	}
+ 
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_EXT_CMD(STA_REC_UPDATE), true);
++	/* the firmware steers a hotspot client by itself from here */
++	if (!steer)
++		return ret;
++
+ 	mt7915_mcu_get_steer(dev, msta, !ret);
+ 	mt7915_mcu_set_steer(dev, msta);
+ 	if (!ret && !msta->can_steer)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc b/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/rxprobe.inc
+@@ -8,7 +8,9 @@ static void mt7915_rx_probe_vif(void *data, u8 *mac, struct ieee80211_vif *vif)
+ {
+ 	struct mt7915_rx_probe_vifs *vifs = data;
+ 
+-	if (vif->type != NL80211_IFTYPE_MESH_POINT)
++	/* a phone hotspot may share the radio with the mesh */
++	if (vif->type != NL80211_IFTYPE_MESH_POINT &&
++	    vif->type != NL80211_IFTYPE_AP)
+ 		vifs->incompatible = true;
+ }
+ 
+@@ -82,8 +84,8 @@ static int mt7915_rx_probe_transition(struct mt7915_phy *phy, bool reserve,
+ 		return -EOPNOTSUPP;
+ 
+ 	/* Keep two-NSS association/rate records unchanged. Only the steering
+-	 * records of mesh peers follow the chains, iBF/AP/station modes are
+-	 * excluded above. Never upload EEPROM.
++	 * records of mesh peers and hotspot clients follow the chains, iBF and
++	 * station modes are excluded above. Never upload EEPROM.
+ 	 */
+ 	start = ktime_get_boottime_ns() / 1000;
+ 	ieee80211_stop_queues(mphy->hw);

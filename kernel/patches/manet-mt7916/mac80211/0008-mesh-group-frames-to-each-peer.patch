@@ -1,0 +1,171 @@
+Send mesh group frames to each peer when there are few
+
+Broadcast and multicast frames of a mesh interface go out at a basic rate,
+unacknowledged and from no peer's best antennas. With few peers one unicast
+frame for each is faster and safer. The mesh header keeps the group address,
+so receivers need no change. Off unless a driver asks for it.
+
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -5151,6 +5151,18 @@ void ieee80211_cac_interrupt(struct ieee80211_hw *hw);
+  */
+ void ieee80211_forbid_dfs_offchannel_scan(struct ieee80211_hw *hw);
+ 
++/**
++ * ieee80211_set_mesh_group_unicast - send mesh group frames to each peer
++ * @hw: the hardware
++ * @max_peers: up to this many peers on an interface, 0 to never do it
++ *
++ * Group addressed data frames of a mesh interface then go out as one unicast
++ * frame per peer, still addressed to the group in the mesh header. With more
++ * peers they are sent once to all, as usual. May be called at any time.
++ */
++void ieee80211_set_mesh_group_unicast(struct ieee80211_hw *hw,
++				      unsigned int max_peers);
++
+ /**
+  * ieee80211_restart_hw - restart hardware completely
+  *
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1501,6 +1501,9 @@ struct ieee80211_local {
+ 	bool cac_blocked; /* full restart pending, even before restart_hw */
+ 	bool no_dfs_offchannel_scan;
+ 
++	/* group frames go to each mesh peer, if there are no more than this */
++	unsigned int mesh_group_unicast;
++
+ 	/* reconfiguration failed ... suppress some warnings etc. */
+ 	bool reconfig_failure;
+ 
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -550,6 +550,13 @@ void ieee80211_forbid_dfs_offchannel_scan(struct ieee80211_hw *hw)
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_forbid_dfs_offchannel_scan);
+ 
++void ieee80211_set_mesh_group_unicast(struct ieee80211_hw *hw,
++				      unsigned int max_peers)
++{
++	WRITE_ONCE(hw_to_local(hw)->mesh_group_unicast, max_peers);
++}
++EXPORT_SYMBOL_GPL(ieee80211_set_mesh_group_unicast);
++
+ void ieee80211_restart_hw(struct ieee80211_hw *hw)
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -2019,6 +2019,99 @@ static int ieee80211_skb_resize(struct ieee80211_sub_if_data *sdata,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_MAC80211_MESH
++/* A copy of a mesh group frame for one peer. The mesh destination stays the
++ * group address, and all copies share the mesh sequence number, so that a
++ * peer reached twice drops the second one.
++ */
++static struct sk_buff *
++ieee80211_mesh_group_copy(struct ieee80211_sub_if_data *sdata,
++			  struct sta_info *sta, struct sk_buff *skb)
++{
++	struct ieee80211_hdr_3addr old;
++	struct ieee80211_hdr *hdr;
++	struct sk_buff *copy;
++
++	copy = skb_copy_expand(skb, sdata->local->tx_headroom +
++				    IEEE80211_ENCRYPT_HEADROOM + ETH_ALEN,
++			       IEEE80211_ENCRYPT_TAILROOM, GFP_ATOMIC);
++	if (!copy)
++		return NULL;
++
++	memcpy(&old, copy->data, sizeof(old));
++	hdr = skb_push(copy, ETH_ALEN);
++	skb_reset_mac_header(copy);
++	memcpy(hdr, &old, sizeof(old));
++	hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_TODS);
++	/* RA TA DA SA */
++	memcpy(hdr->addr1, sta->sta.addr, ETH_ALEN);
++	memcpy(hdr->addr3, old.addr1, ETH_ALEN);
++	memcpy(hdr->addr4, old.addr3, ETH_ALEN);
++
++	return copy;
++}
++
++/* With few peers, a frame to each of them is faster and safer than one to
++ * all: it uses the rate and the antennas that suit the peer, and is sent
++ * again if it gets lost.
++ */
++static bool ieee80211_mesh_group_to_peers(struct ieee80211_sub_if_data *sdata,
++					  struct sk_buff *skb)
++{
++	struct ieee80211_local *local = sdata->local;
++	unsigned int max = READ_ONCE(local->mesh_group_unicast);
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct sk_buff_head queue;
++	struct sta_info *sta;
++	struct sk_buff *copy;
++
++	if (!max || !ieee80211_is_data_qos(hdr->frame_control) ||
++	    IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_INJECTED ||
++	    !is_multicast_ether_addr(hdr->addr1))
++		return false;
++
++	__skb_queue_head_init(&queue);
++
++	list_for_each_entry_rcu(sta, &local->sta_list, list) {
++		if (sta->sdata != sdata || !sta->mesh ||
++		    sta->mesh->plink_state != NL80211_PLINK_ESTAB)
++			continue;
++
++		if (skb_queue_len(&queue) == max || !sta->sta.wme ||
++		    !test_sta_flag(sta, WLAN_STA_AUTHORIZED))
++			goto group;
++
++		copy = ieee80211_mesh_group_copy(sdata, sta, skb);
++		if (!copy)
++			goto group;
++
++		ieee80211_mps_set_frame_flags(sdata, sta, (void *)copy->data);
++		__skb_queue_tail(&queue, copy);
++	}
++
++	if (skb_queue_empty(&queue))
++		return false;
++
++	while ((copy = __skb_dequeue(&queue))) {
++		ieee80211_set_qos_hdr(sdata, copy);
++		ieee80211_tx(sdata, NULL, copy, false);
++	}
++	consume_skb(skb);
++
++	return true;
++
++group:
++	__skb_queue_purge(&queue);
++	return false;
++}
++#else
++static bool ieee80211_mesh_group_to_peers(struct ieee80211_sub_if_data *sdata,
++					  struct sk_buff *skb)
++{
++	return false;
++}
++#endif
++
+ void ieee80211_xmit(struct ieee80211_sub_if_data *sdata,
+ 		    struct sta_info *sta, struct sk_buff *skb)
+ {
+@@ -2056,6 +2149,8 @@ void ieee80211_xmit(struct ieee80211_sub_if_data *sdata,
+ 			if (mesh_nexthop_resolve(sdata, skb))
+ 				return; /* skb queued: don't free */
+ 		} else {
++			if (ieee80211_mesh_group_to_peers(sdata, skb))
++				return;
+ 			ieee80211_mps_set_frame_flags(sdata, NULL, hdr);
+ 		}
+ 	}

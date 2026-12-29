@@ -1,0 +1,175 @@
+wifi: mt76: mt7915: add the one-stream transmit modes
+
+Add two modes to tx_paths: one stream from one antenna, and one stream from
+both antennas at once ("joint").
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -873,10 +873,11 @@ static const char * const mt7915_tx_paths_names[] = {
+ 	[MT7915_TX_PATHS_FULL] = "full",
+ 	[MT7915_TX_PATHS_DUAL] = "dual",
+ 	[MT7915_TX_PATHS_SINGLE] = "single",
++	[MT7915_TX_PATHS_JOINT] = "joint",
+ };
+ 
+-/* Write "<peer MAC> <full|dual|single|auto>". A mode set here is kept until
+- * "auto" hands the peer back to the policy.
++/* Write "<peer MAC> <full|dual|single|joint|auto>". A mode set here is kept
++ * until "auto" hands the peer back to the policy.
+  */
+ static ssize_t mt7915_peer_tx_paths_set(struct file *file,
+ 					const char __user *user_buf,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -2313,9 +2313,9 @@ static void mt7915_tx_paths_scan_sta(void *data, struct ieee80211_sta *sta)
+ 		return;
+ 
+ 	/* the policy only chooses full or dual */
+-	want = mode == MT7915_TX_PATHS_SINGLE ? MT7915_TX_PATHS_FULL : mode;
++	want = mt7915_tx_paths_one_stream(mode) ? MT7915_TX_PATHS_FULL : mode;
+ 
+-	/* an incomplete transaction, or a single peer, needs no new sample */
++	/* an incomplete transaction, or a one-stream peer, needs no new sample */
+ 	if (READ_ONCE(msta->tx_paths_failed) || want != mode)
+ 		goto queue;
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -55,19 +55,19 @@ mt7915_mcu_get_sta_nss(u16 mcs_map)
+ 	return nss ? nss - 1 : 0;
+ }
+ 
+-/* A peer limited to one transmit path gets one stream and no STBC */
+-static bool mt7915_mcu_sta_single_path(struct ieee80211_sta *sta)
++/* Peers in the single and joint modes get one stream and no STBC */
++static bool mt7915_mcu_sta_one_stream(struct ieee80211_sta *sta)
+ {
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
+-	return READ_ONCE(msta->tx_paths) == MT7915_TX_PATHS_SINGLE;
++	return mt7915_tx_paths_one_stream(READ_ONCE(msta->tx_paths));
+ }
+ 
+ static int mt7915_mcu_sta_max_nss(struct ieee80211_sta *sta)
+ {
+ 	int nss = min_t(int, sta->deflink.rx_nss, 4);
+ 
+-	return mt7915_mcu_sta_single_path(sta) ? min(nss, 1) : nss;
++	return mt7915_mcu_sta_one_stream(sta) ? min(nss, 1) : nss;
+ }
+ 
+ static void
+@@ -123,7 +123,7 @@ mt7915_mcu_set_sta_he_mcs(struct ieee80211_sta *sta, __le16 *he_mcs,
+ 	}
+ 
+ 	/* a per-peer stream limit leaves the higher streams unsupported */
+-	if (mt7915_mcu_sta_single_path(sta))
++	if (mt7915_mcu_sta_one_stream(sta))
+ 		for (nss = max_nss; nss < 8; nss++)
+ 			mcs_map |= IEEE80211_HE_MCS_NOT_SUPPORTED << (nss * 2);
+ 
+@@ -863,7 +863,7 @@ mt7915_mcu_sta_he_tlv(struct sk_buff *skb, struct ieee80211_sta *sta,
+ 
+ 	if ((elem->phy_cap_info[2] &
+ 	     IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ) &&
+-	    !mt7915_mcu_sta_single_path(sta))
++	    !mt7915_mcu_sta_one_stream(sta))
+ 		cap |= STA_REC_HE_CAP_LE_EQ_80M_RX_STBC;
+ 
+ 	if (elem->phy_cap_info[6] &
+@@ -884,7 +884,7 @@ mt7915_mcu_sta_he_tlv(struct sk_buff *skb, struct ieee80211_sta *sta,
+ 
+ 	if ((elem->phy_cap_info[7] &
+ 	     IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ) &&
+-	    !mt7915_mcu_sta_single_path(sta))
++	    !mt7915_mcu_sta_one_stream(sta))
+ 		cap |= STA_REC_HE_CAP_GT_80M_RX_STBC;
+ 
+ 	if (elem->phy_cap_info[8] &
+@@ -1563,11 +1563,15 @@ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 	/* SPE 0 maps each stream to its own band-local path: path 0 is
+ 	 * chip chain 2 on band 1, the chain ranging uses. The MANET WM stores
+ 	 * this as a tagged per-peer override for the transmit command; stock
+-	 * WM instead pins the peer to a fixed rate profile.
++	 * WM instead pins the peer to a fixed rate profile. SPE 24 and 25
++	 * spread the stream over every path of band 0 and band 1.
+ 	 */
+ 	if (!ret && msta->tx_paths != MT7915_TX_PATHS_FULL && dev->peer_spe) {
+ 		u8 spe = 0;
+ 
++		if (msta->tx_paths == MT7915_TX_PATHS_JOINT)
++			spe = 24 + msta->vif->phy->mt76->band_idx;
++
+ 		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &spe,
+ 						     RATE_PARAM_SPE_UPDATE);
+ 	}
+@@ -1590,7 +1594,7 @@ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ /* Set one station's mode. The caller holds dev->mt76.mutex, which
+  * mt76_sta_remove() takes before a station is freed, so sta stays valid.
+  * MT7915_TX_PATHS_AUTO hands a hand-set peer back to the policy, which
+- * only chooses full or dual: a single peer returns to full first.
++ * only chooses full or dual: a one-stream peer returns to full first.
+  */
+ int mt7915_set_sta_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, u8 mode, bool manual)
+@@ -1605,7 +1609,7 @@ int mt7915_set_sta_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 
+ 	WRITE_ONCE(msta->tx_paths_manual, manual);
+ 	if (mode == MT7915_TX_PATHS_AUTO) {
+-		if (msta->tx_paths != MT7915_TX_PATHS_SINGLE)
++		if (!mt7915_tx_paths_one_stream(msta->tx_paths))
+ 			return 0;
+ 		mode = MT7915_TX_PATHS_FULL;
+ 	}
+@@ -1811,7 +1815,7 @@ mt7915_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7915_dev *dev,
+ 		if (sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_TX_STBC)
+ 			cap |= STA_CAP_TX_STBC;
+ 		if ((sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_RX_STBC) &&
+-		    !mt7915_mcu_sta_single_path(sta))
++		    !mt7915_mcu_sta_one_stream(sta))
+ 			cap |= STA_CAP_RX_STBC;
+ 		if (mvif->cap.ht_ldpc &&
+ 		    (sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_LDPC_CODING))
+@@ -1838,7 +1842,7 @@ mt7915_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7915_dev *dev,
+ 		if (sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_TXSTBC)
+ 			cap |= STA_CAP_VHT_TX_STBC;
+ 		if ((sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_RXSTBC_1) &&
+-		    !mt7915_mcu_sta_single_path(sta))
++		    !mt7915_mcu_sta_one_stream(sta))
+ 			cap |= STA_CAP_VHT_RX_STBC;
+ 		if (mvif->cap.vht_ldpc &&
+ 		    (sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_RXLDPC))
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -145,9 +145,15 @@ enum mt7915_tx_paths {
+ 	MT7915_TX_PATHS_FULL,	/* firmware default */
+ 	MT7915_TX_PATHS_DUAL,	/* negotiated streams, no spatial expansion */
+ 	MT7915_TX_PATHS_SINGLE,	/* one stream on one path */
++	MT7915_TX_PATHS_JOINT,	/* one stream on every path; set by hand only */
+ 	MT7915_TX_PATHS_AUTO = 0xff,	/* setter only: hand the peer back to the policy */
+ };
+ 
++static inline bool mt7915_tx_paths_one_stream(u8 mode)
++{
++	return mode == MT7915_TX_PATHS_SINGLE || mode == MT7915_TX_PATHS_JOINT;
++}
++
+ /* All fields below are protected by mt76.sta_poll_lock. */
+ struct mt7915_peer_power {
+ 	u32 generation, sum_mcs;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/power.c b/drivers/net/wireless/mediatek/mt76/mt7915/power.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/power.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/power.c
+@@ -356,7 +356,7 @@ static s16 mt7915_power_target(struct mt7915_phy *phy, struct ieee80211_sta *sta
+ 	u16 freq = mphy->chandef.center_freq1;
+ 	bool enabled = READ_ONCE(mt7915_txpower_auto) && phy->dev->peer_spe &&
+ 		sta->deflink.he_cap.has_he && nss == 2 &&
+-		msta->tx_paths != MT7915_TX_PATHS_SINGLE;
++		!mt7915_tx_paths_one_stream(msta->tx_paths);
+ 	unsigned long stamp;
+ 	int signal;
+ 	s16 target;

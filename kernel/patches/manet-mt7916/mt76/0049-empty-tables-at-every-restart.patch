@@ -1,0 +1,41 @@
+Empty a band's tables at every restart of a running band
+
+A second full reset can come while the restore of the first waits for its
+turn. That restore then takes the number of the second reset, puts the peers
+back and opens the queues, and the restore of the second found nothing left to
+do and skipped the tables. If it failed, freed peers stayed in them. mac80211
+restarts without a stop, so a band that is running at its start always has
+tables to empty. Close the queues again first if the older restore opened them.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -165,14 +165,25 @@ static void mt7915_retire(struct mt7915_phy *phy)
+ static int mt7915_start(struct ieee80211_hw *hw)
+ {
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	int ret;
+ 
+ 	flush_work(&dev->init_work);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+-	mt7915_hw_phy(hw)->replay_gen = dev->mt76.wcid_gen;
+-	if (test_bit(MT76_TXQ_RECONFIG, &mt7915_hw_phy(hw)->mt76->state))
+-		mt7915_retire(mt7915_hw_phy(hw));
++	phy->replay_gen = dev->mt76.wcid_gen;
++	/* Restart calls start without stop. An earlier replay may have
++	 * sampled the same generation and already reopened TX.
++	 */
++	if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state)) {
++		if (!test_and_set_bit(MT76_TXQ_RECONFIG, &phy->mt76->state)) {
++			ieee80211_stop_queues(hw);
++			/* Drain the shared worker past its old gate check. */
++			mt76_worker_disable(&dev->mt76.tx_worker);
++			mt76_worker_enable(&dev->mt76.tx_worker);
++		}
++		mt7915_retire(phy);
++	}
+ 	ret = mt7915_run(hw);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 

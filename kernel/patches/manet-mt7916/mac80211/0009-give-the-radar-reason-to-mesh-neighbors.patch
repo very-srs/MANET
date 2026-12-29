@@ -1,0 +1,126 @@
+Tell mesh neighbors that a channel switch is because of radar
+
+A mesh that leaves a channel because of radar put the reason into the
+announcement, but not the flag that says a reason is given. Neighbors
+followed without marking the channel, and their own radar state stayed clean.
+Set the flag in the beacon and in the action frame.
+
+The action frame also lacked the elements by which a receiver recognizes its
+own mesh, so it was dropped. Add the rates, the mesh ID and the mesh
+configuration when the switch is because of radar, so that the first frame
+counts even if the last beacons are lost.
+
+A detector that has just restarted may announce with an older precedence
+value. Mark the radar before turning such an announcement down, on both ways
+it can arrive.
+
+diff --git a/net/mac80211/mesh.c b/net/mac80211/mesh.c
+--- a/net/mac80211/mesh.c
++++ b/net/mac80211/mesh.c
+@@ -1053,6 +1053,7 @@ ieee80211_mesh_build_beacon(struct ieee80211_if_mesh *ifmsh)
+ 		} else {
+ 			*pos++ = ifmsh->chsw_ttl;
+ 		}
++		*pos |= WLAN_EID_CHAN_SWITCH_PARAM_REASON;
+ 		*pos++ |= csa->settings.block_tx ?
+ 			  WLAN_EID_CHAN_SWITCH_PARAM_TX_RESTRICT : 0x00;
+ 		put_unaligned_le16(csa->settings.block_tx &&
+@@ -1351,6 +1352,15 @@ ieee80211_mesh_process_chnswitch(struct ieee80211_sub_if_data *sdata,
+ 	if (csa_ie.reason_code == WLAN_REASON_MESH_CHAN_REGULATORY)
+ 		ieee80211_mesh_csa_mark_radar(sdata);
+ 
++	/* A restarted initiator may have lower precedence. Report radar
++	 * before rejecting its target, as we already do for beacons.
++	 */
++	if (!beacon) {
++		if (ifmsh->pre_value >= csa_ie.pre_value)
++			return false;
++		ifmsh->pre_value = csa_ie.pre_value;
++	}
++
+ 	params.chandef = csa_ie.chanreq.oper;
+ 	params.count = csa_ie.count;
+ 
+@@ -1627,7 +1637,6 @@ static void mesh_rx_csa_frame(struct ieee80211_sub_if_data *sdata,
+ {
+ 	struct ieee80211_if_mesh *ifmsh = &sdata->u.mesh;
+ 	struct ieee802_11_elems *elems;
+-	u16 pre_value;
+ 	bool fwd_csa = true;
+ 	size_t baselen;
+ 	u8 *pos;
+@@ -1653,15 +1662,13 @@ static void mesh_rx_csa_frame(struct ieee80211_sub_if_data *sdata,
+ 	if (!--ifmsh->chsw_ttl)
+ 		fwd_csa = false;
+ 
+-	pre_value = le16_to_cpu(elems->mesh_chansw_params_ie->mesh_pre_value);
+-	if (ifmsh->pre_value >= pre_value)
+-		goto free;
+-
+-	ifmsh->pre_value = pre_value;
++	if (sdata->vif.bss_conf.csa_active) {
++		u16 pre = le16_to_cpu(elems->mesh_chansw_params_ie->mesh_pre_value);
+ 
+-	if (!sdata->vif.bss_conf.csa_active &&
+-	    !ieee80211_mesh_process_chnswitch(sdata, elems, false)) {
+-		mcsa_dbg(sdata, "Failed to process CSA action frame");
++		if (ifmsh->pre_value >= pre)
++			goto free;
++		ifmsh->pre_value = pre;
++	} else if (!ieee80211_mesh_process_chnswitch(sdata, elems, false)) {
+ 		goto free;
+ 	}
+ 
+diff --git a/net/mac80211/util.c b/net/mac80211/util.c
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -3770,7 +3770,10 @@ int ieee80211_send_action_csa(struct ieee80211_sub_if_data *sdata,
+ 			    5 + /* channel switch announcement element */
+ 			    3 + /* secondary channel offset element */
+ 			    5 + /* wide bandwidth channel switch announcement */
+-			    8); /* mesh channel switch parameters element */
++			    8 + /* mesh channel switch parameters element */
++			    4 + 32 + /* supported and extended rates */
++			    2 + IEEE80211_MAX_SSID_LEN +
++			    2 + sizeof(struct ieee80211_meshconf_ie));
+ 	if (!skb)
+ 		return -ENOMEM;
+ 
+@@ -3817,7 +3820,7 @@ int ieee80211_send_action_csa(struct ieee80211_sub_if_data *sdata,
+ 		*pos++ = WLAN_EID_CHAN_SWITCH_PARAM;		/* EID */
+ 		*pos++ = 6;					/* IE length */
+ 		*pos++ = sdata->u.mesh.mshcfg.dot11MeshTTL;	/* Mesh TTL */
+-		*pos = 0x00;	/* Mesh Flag: Tx Restrict, Initiator, Reason */
++		*pos = WLAN_EID_CHAN_SWITCH_PARAM_REASON;
+ 		*pos |= WLAN_EID_CHAN_SWITCH_PARAM_INITIATOR;
+ 		*pos++ |= csa_settings->block_tx ?
+ 			  WLAN_EID_CHAN_SWITCH_PARAM_TX_RESTRICT : 0x00;
+@@ -3836,6 +3839,28 @@ int ieee80211_send_action_csa(struct ieee80211_sub_if_data *sdata,
+ 		ieee80211_ie_build_wide_bw_cs(pos, &csa_settings->chandef);
+ 	}
+ 
++#ifdef CONFIG_MAC80211_MESH
++	/* mesh_rx_csa_frame() requires mesh_matches_local(). Let the first
++	 * regulatory action through even if the last few beacons are lost.
++	 */
++	if (ieee80211_vif_is_mesh(&sdata->vif) && csa_settings->block_tx &&
++	    (sdata->vif.bss_conf.chanreq.oper.chan->flags & IEEE80211_CHAN_RADAR)) {
++		struct ieee80211_supported_band *sband = ieee80211_get_sband(sdata);
++		u32 basic = sdata->vif.bss_conf.basic_rates;
++
++		if (!sband ||
++		    ieee80211_put_srates_elem(skb, sband, basic, 0,
++					      WLAN_EID_SUPP_RATES) ||
++		    ieee80211_put_srates_elem(skb, sband, basic, 0,
++					      WLAN_EID_EXT_SUPP_RATES) ||
++		    mesh_add_meshid_ie(sdata, skb) ||
++		    mesh_add_meshconf_ie(sdata, skb)) {
++			kfree_skb(skb);
++			return -EINVAL;
++		}
++	}
++#endif
++
+ 	ieee80211_tx_skb(sdata, skb);
+ 	return 0;
+ }

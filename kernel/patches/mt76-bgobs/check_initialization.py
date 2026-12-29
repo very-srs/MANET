@@ -104,6 +104,8 @@ static int uploads, upload_error, registered;
 #define mt76_unregister_phy(...) ((void)0)
 #define mt7915_thermal_init(...) 0
 #define mt7915_init_debugfs(...) ((void)0)
+#define mt7915_align_init(phy) ((void)(phy))
+#define mt7915_half_init(phy) ((void)(phy))
 #define mt7915_mac_init(...) ((void)0)
 #define mt7915_txbf_init(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
