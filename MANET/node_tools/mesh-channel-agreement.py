@@ -1473,6 +1473,14 @@ class Runtime:
                 changes.append((iface, freq))
         # Every participant initiates mesh CSA at the agreed time. Never
         # restart a supplicant to enter DFS: that destroys CAC ownership.
+        def announce(iface, freq):
+            """Start a mesh CSA that lasts well inside the landing wait."""
+            # 5 GHz beacons every 0.1 s, and a sleeping phone wakes about
+            # every 0.5 s. 2.4 GHz beacons once a second.
+            command(['iw', 'dev', iface, 'switch', 'freq', str(freq),
+                     'HT20', 'beacons', '10' if freq >= 5000 else '5'], timeout=2)
+
+        busy = set()
         for iface, freq in changes:
             command(['iw', 'dev', iface, 'set', 'bitrates'], timeout=2)
             try:
@@ -1482,12 +1490,15 @@ class Runtime:
                     pause_mesh_ap(iface)
                     dfs.switch_dfs(iface, freq)
                 else:
-                    # About 1 s: a sleeping phone wakes every 0.5 s or so.
-                    command(['iw', 'dev', iface, 'switch', 'freq', str(freq),
-                             'HT20', 'beacons', '10'], timeout=2)
-            except (OSError, subprocess.SubprocessError, ValueError):
+                    announce(iface, freq)
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
                 if freq in protocol.DFS_CHANNELS:
                     # A peer CSA may already be pending. Verify it below.
+                    continue
+                if '(-16)' in (getattr(error, 'stderr', None) or ''):
+                    # EBUSY: usually a peer that began this move a moment
+                    # earlier. Following it keeps the mesh and hotspot up.
+                    busy.add(iface)
                     continue
                 try:
                     from manet_ap_mesh import pause_mesh_ap
@@ -1506,11 +1517,20 @@ class Runtime:
             for attempt in range(20):
                 if landed():
                     break
+                if iface in busy:
+                    # A scan or a move elsewhere was in the way: ask again.
+                    try:
+                        announce(iface, freq)
+                        busy.discard(iface)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
                 time.sleep(.5)
             else:
                 if freq in protocol.DFS_CHANNELS:
                     command(['ip', 'link', 'set', 'dev', iface, 'down'], timeout=2)
                     raise ValueError('DFS CSA failed to land')
+                from manet_ap_mesh import pause_mesh_ap
+                pause_mesh_ap(iface)
                 command(['systemctl', 'restart', f'wpa_supplicant@{iface}.service'], timeout=15)
                 for attempt in range(20):
                     if landed():

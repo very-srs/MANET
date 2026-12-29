@@ -4,6 +4,8 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 import os
+import re
+import subprocess
 import time
 import unittest
 from unittest.mock import patch
@@ -205,7 +207,7 @@ class RuntimeTests(AcsHarness):
         self.assertEqual(self.runner.state['protocol']['phase'], 'attempted')
         self.assertFalse(self.runner.status(plan['activate_at'] + 1)['ready'])
         self.assertEqual(self.runner.state['hold_until'], self.elapsed + p.RECOVERY_SECONDS)
-        self.assertIn('iw dev wlan0 switch freq 2462 HT20 beacons 10', (self.root / 'commands').read_text())
+        self.assertIn('iw dev wlan0 switch freq 2462 HT20 beacons 5', (self.root / 'commands').read_text())
 
     def test_five_ghz_csa_preserves_mesh_width_settings(self):
         from manet_ap_mesh import Transition
@@ -219,6 +221,50 @@ class RuntimeTests(AcsHarness):
             'frequency=5805', 'frequency=5220'))
         self.assertIn('iw dev wlan1 switch freq 5220 HT20 beacons 10',
                       (self.root / 'commands').read_text())
+
+    def busy_move(self, answers):
+        """Move 5 GHz while iw answers EBUSY; return the commands run."""
+        self.configure(None, 5805)
+        calls, live, real = [], [5805], runtime.command
+
+        def command(args, timeout=5, input=None):
+            args = [str(arg) for arg in args]
+            calls.append(' '.join(args))
+            if args[-1:] == ['info']:
+                return re.sub(r'\(\d+ MHz\)', f'({live[0]} MHz)',
+                              real(args, timeout, input))
+            if args[3:4] == ['switch']:
+                landed, error = answers.pop(0) if answers else (None, None)
+                live[0] = landed or live[0]
+                if error:
+                    raise subprocess.CalledProcessError(240, args, stderr=error)
+                return ''
+            return real(args, timeout, input)
+        with patch.object(runtime, 'command', command), \
+                patch.object(runtime.time, 'sleep'), \
+                patch('manet_ap_mesh.pause_mesh_ap',
+                      lambda iface: calls.append('pause ' + iface)):
+            self.runner.apply({'5': 5220})
+        return calls
+
+    def test_busy_switch_follows_the_peer_that_moved_first(self):
+        """A pending peer CSA keeps the mesh and hotspot running."""
+        error = 'command failed: Device or resource busy (-16)'
+        calls = self.busy_move([(None, error), (5220, error)])
+        self.assertFalse([c for c in calls if c.startswith(('pause', 'wpa_cli', 'systemctl'))])
+
+    def test_busy_switch_is_repeated_when_no_peer_moves(self):
+        """A scan in the way delays the announced move, nothing more."""
+        error = 'command failed: Device or resource busy (-16)'
+        calls = self.busy_move([(None, error), (None, error), (5220, None)])
+        self.assertEqual(sum(' switch ' in c for c in calls), 3)
+        self.assertFalse([c for c in calls if c.startswith(('pause', 'wpa_cli', 'systemctl'))])
+
+    def test_refused_switch_still_rejoins(self):
+        """Other errors stop the hotspot and rejoin on the new channel."""
+        calls = self.busy_move([(5220, 'command failed: Invalid argument (-22)')])
+        self.assertIn('pause wlan1', calls)
+        self.assertIn('wpa_cli -i wlan1 reconfigure', calls)
 
     def test_preference_streak_survives_ticks_and_same_boot_reload(self):
         """Normal clock setup and idle ticks preserve consecutive rounds."""

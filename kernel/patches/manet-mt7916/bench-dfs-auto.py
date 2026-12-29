@@ -28,12 +28,12 @@ cfg=json.loads(P('/run/manet-dfs-auto/config.json').read_text())
 target, fallback=cfg['target'], cfg['fallback']
 original_score, original_status=a.Runtime.score, a.Runtime.status
 
-def status(self, now):
+def status(self, now, **options):
  if now < cfg['expires']:
   # Same local request the normal manager sends after a sweep. Radio stability,
   # clock, cooldown, busy/recovery timers and peer readiness still apply.
   a.private_json_write(self.request_path, dict(round=now//a.protocol.ROUND_SECONDS))
- result=original_status(self, now)
+ result=original_status(self, now, **options)
  if now < cfg['expires']:
   result['dfs_candidates']=[f for f in result['dfs_candidates'] if f == target]
  return result
