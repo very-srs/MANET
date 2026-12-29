@@ -194,7 +194,7 @@ function New-MeshRadioFiles {
             $san = [SubjectAlternativeNameBuilder]::new()
             $san.AddDnsName($OtsHost)
             $server.CertificateExtensions.Add($san.Build())
-            $serverCert = $server.Create($root, $now, $now.AddDays(365), (New-MeshSerial))
+            $serverCert = $server.Create($root, $now, $now.AddDays(825), (New-MeshSerial))
             $files['ots-host'] = "$OtsHost`n"
             $files['ots-bundle.sha256'] = "$($BundleHash.ToLowerInvariant())`n"
             $files['ots-server.pem'] = Format-MeshPem 'CERTIFICATE' $serverCert.RawData

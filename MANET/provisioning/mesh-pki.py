@@ -14,6 +14,8 @@ from uuid import uuid4
 
 ROOT_DAYS = 3650
 ISSUER_DAYS = 1095
+# The longest that Apple devices accept, and nothing renews it.
+SERVER_DAYS = 825
 ANCHOR = "# >>> MANET MESH PKI <<<"
 ROOT_EXTENSIONS = (
     "basicConstraints=critical,CA:TRUE,pathlen:1",
@@ -156,7 +158,7 @@ def issue(profile, password, ots_host="", ots_bundle_hash=""):
             "subjectKeyIdentifier=hash",
             "authorityKeyIdentifier=keyid",
             "subjectAltName=DNS:" + ots_host,
-        ), 365)
+        ), SERVER_DAYS)
         files.update({"ots-host": (ots_host + "\n").encode(),
                       "ots-bundle.sha256": (ots_bundle_hash.lower() + "\n").encode(),
                       "ots-server.pem": leaf, "ots-server.key": leaf_key})

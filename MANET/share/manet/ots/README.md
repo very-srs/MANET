@@ -133,6 +133,9 @@ container hostname to loopback to preserve fast local AMQP startup. The
 stack leaves OTS's optional MediaMTX and Mumble integrations disabled. TAK
 clients can use the existing MANET video and voice services independently.
 
+The server certificate for `tak.mesh.local` is valid for 825 days from the day
+the radio was flashed. Flash the radio again before it ends.
+
 Each radio issues ATAK client certificates with its own radio certificate.
 An OTS host adds its own issuer on startup. It uses Alfred identity
 fingerprints to find missing issuers and fetches their public certificates

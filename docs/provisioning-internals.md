@@ -57,7 +57,9 @@ intermediate to sign its phones' ATAK client certificates.
 
 With OpenTAKServer enabled, each radio also receives its own root-signed
 server certificate and key for `tak.mesh.local` and the SHA-256 digest of
-the OTS bundle it will install. The first-boot
+the OTS bundle it will install. The server certificate is valid for 825 days,
+the longest that Apple devices accept, and a radio's own certificate for three
+years. Nothing renews them: flash the radio again before then. The first-boot
 script stages those files with root-only access at `/etc/manet/tak-pki` and
 installs them before first-boot network work. If interrupted after installation but
 before clearing the script, a retry accepts only identical credentials.

@@ -225,6 +225,8 @@ foreach ($name in $radio.Keys) {
         self.assertEqual({path.name for path in from_linux.iterdir()}, OTS_FILES)
         run("openssl", "verify", "-CAfile", self.mesh / "root.pem", "-purpose", "sslserver",
             "-verify_hostname", "tak.mesh.example", from_linux / "ots-server.pem")
+        # Nothing renews this certificate, so a year would be too short.
+        run("openssl", "x509", "-in", from_linux / "ots-server.pem", "-noout", "-checkend", str(800 * 86400))
         pfx = (windows / "root.p12").read_bytes()
         rock, from_windows = self.firstboot("rock3a-provision.sh.template", "cross", mesh=windows,
                                            options=OTS_OPTIONS)
@@ -232,6 +234,8 @@ foreach ($name in $radio.Keys) {
         self.verify(from_windows, windows / "root.pem")
         run("openssl", "verify", "-CAfile", windows / "root.pem", "-purpose", "sslserver",
             "-verify_hostname", "tak.mesh.example", from_windows / "ots-server.pem")
+        # Nothing renews this certificate, so a year would be too short.
+        run("openssl", "x509", "-in", from_windows / "ots-server.pem", "-noout", "-checkend", str(800 * 86400))
         self.assertEqual({path.name for path in from_windows.iterdir()}, OTS_FILES)
         for profile in (self.mesh, windows):
             self.assertEqual({path.name for path in profile.iterdir()}, PROFILE_FILES)
