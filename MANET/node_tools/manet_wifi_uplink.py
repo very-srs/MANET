@@ -1446,8 +1446,10 @@ class WifiUplink:
         overlap = self.mesh_switching and self.mesh_target != freq
         self.mesh_switching, self.mesh_target = True, freq
         if (not overlap and count >= 2 and active_ap(self.run) == AP_VIF
+                # hostapd itself asks the kernel whether a radar channel is
+                # cleared, so an empty channel cache does not matter there.
                 and (freq in self.radio.csa_channels or
-                     freq in self.radio.radar_channels and self.radar_channel_ready(.05))
+                     5250 < freq < 5730 and self.radar_channel_ready(.05))
                 # Announce as long as the mesh does, for phones that sleep.
                 # The AP must not finish last, or it would hold back the mesh.
                 # Each call may take at most half a 100 TU beacon.

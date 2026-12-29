@@ -360,6 +360,8 @@ class MeshHotspotTests(UplinkHarness):
         self.uplink.store(self.model.run / 'manet-dfs-contract.json', {'operating': {
             'channels': {'5': 5260}, 'dfs': {'fallback': {'5': 5200}}}})
         # Onto the cleared channel: hostapd learns the backup channel first.
+        # The watcher has not read this radio's channels yet.
+        self.model.csa_channels = self.model.radar_channels = set()
         self.uplink.mesh_switch('wlan1', 5260, 10)
         calls = [c for c in self.radio.calls if 'chanlist' in c or 'chan_switch' in c]
         self.assertTrue(calls[0].endswith('set chanlist 40'))
@@ -368,6 +370,7 @@ class MeshHotspotTests(UplinkHarness):
         # hostapd must refuse when the clearance is gone, not check by itself.
         self.assertTrue(calls[1].endswith(' cleared'))
         # Away from it: data stops at once and both requests are accepted.
+        self.model.csa_channels = {5200}
         self.radio.calls.clear()
         self.uplink.mesh_switching = False
         for _ in range(2):

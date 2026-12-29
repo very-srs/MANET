@@ -114,6 +114,8 @@ class RadarEvents:
                         frequency=struct.unpack('I', fields[38])[0],
                         width=struct.unpack('I', fields[159])[0],
                         center=struct.unpack('I', fields[160])[0], block_tx=184 in fields,
+                        count=(struct.unpack('I', fields[183])[0]
+                               if len(fields.get(183, b'')) == 4 else 0),
                         started_boottime=time.clock_gettime(time.CLOCK_BOOTTIME))
                     handler = getattr(self, 'on_switch', None)
                     if handler:

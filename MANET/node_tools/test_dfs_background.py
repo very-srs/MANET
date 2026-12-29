@@ -232,13 +232,43 @@ class SnapshotResponseTests(AcsHarness):
 
 
 class PeerSwitchEvidenceTests(unittest.TestCase):
-    def message(self, *, blocked=True, frequency=5200, ifindex=7, width=1):
+    def message(self, *, blocked=True, frequency=5200, ifindex=7, width=1, count=None):
         body = struct.pack('BBH', 110, 1, 0) + b''.join(
             dfs.attr(k, struct.pack('I', v)) for k, v in
             ((3, ifindex), (38, frequency), (159, width), (160, frequency)))
         if blocked:
             body += dfs.attr(184, b'')
+        if count is not None:
+            body += dfs.attr(183, struct.pack('I', count))
         return struct.pack('IHHII', 16 + len(body), 42, 0, 0, 0) + body
+
+    def test_a_peer_that_moves_to_the_agreed_radar_channel_takes_the_hotspot_along(self):
+        from test_acs_dfs import dfs_plan
+        plan = dfs_plan()
+        entry = plan['channels']['5']
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            boot = run / 'boot'; boot.write_text('a'*32)
+            contract = run / 'manet-dfs-contract.json'
+            events = object.__new__(dfs.RadarEvents); events.family = 42
+            events.on_switch = lambda change: runtime.record_dfs_peer_switch(change, run)
+            with patch.dict(runtime.os.environ, MANET_BOOT_ID_FILE=str(boot)), \
+                    patch.object(dfs.socket, 'if_nametoindex', return_value=7), \
+                    patch.object(runtime, 'move_mesh_hotspot') as move:
+                for key, options, moved in (
+                        ('pending', {}, (9, False)), ('pending', dict(count=2), (2, False)),
+                        ('pending', dict(blocked=True), (9, True)),
+                        ('pending', dict(frequency=entry + 20), None), ('pending', dict(ifindex=8), None),
+                        ('pending', dict(width=3), None), ('operating', {}, None)):
+                    with self.subTest(key=key, options=options):
+                        contract.write_text(json.dumps({'boot': 'a'*32, 'own': min(plan['participants']),
+                                                        'iface': 'mesh5', key: plan}))
+                        move.reset_mock()
+                        events.wireless(self.message(**{'blocked': False, 'frequency': entry, 'count': 10, **options}))
+                        if moved:
+                            move.assert_called_once_with('mesh5', run, entry, beacons=moved[0], quiet=moved[1])
+                        else:
+                            move.assert_not_called()
 
     def test_kernel_switch_evidence_binds_contract_and_never_renews_deadline(self):
         from test_acs_dfs import dfs_plan

@@ -142,10 +142,14 @@ root. An absent script is a no-op, so the hook is compatible across releases.
 The 0.589 block runs `manet-migrate-0589.py`. Older releases recorded a mesh
 radio in `/var/lib/ap_interface` when no other radio could carry the hotspot,
 and kept it out of `mesh_if`. That file now names only a radio outside the mesh,
-so the recorded radio would never return. The helper clears the role, rewrites
-the radio's networkd file, enables its supplicant, and rejoins the mesh on the agreed channel. With an
-active Wi-Fi uplink on that radio, the uplink returns it when it ends. The same
-helper renames `operator_name` to `device_name`.
+so the recorded radio would never return. The helper rewrites the radio's
+networkd file and removes the `05-wlan1-hotspot.network` a moved hotspot left.
+It writes the mesh supplicant files that setup had left out, on the start
+channel, enables the supplicant, and only then clears the role. A power cut at
+any point leaves either the old state, which the next run repairs, or a radio
+that joins at the next start. Last, the radio rejoins the mesh on the agreed
+channel. With an active Wi-Fi uplink on that radio, the uplink returns it when
+it ends. The same helper renames `operator_name` to `device_name`.
 
 A CM4 kernel trial installs the release's `regulatory.db` before its restart,
 because the kernel reads the Wi-Fi rules once at boot.
@@ -2779,11 +2783,13 @@ event service (`manet_wifi_uplink.py watch`) owns its hostapd:
   to have left the old channel after 1.5 seconds, the guardian stops the
   hotspot.
 - The agreement takes the hotspot to a radar channel only after the mesh has
-  accepted its own move. When a peer began the move, the event service hears
-  it start and tells hostapd.
+  accepted its own move. When a peer began the move, the event service and the
+  radar guardian both hear it start and tell hostapd. The guardian does no
+  other uplink work, so it is never too busy for the one-second countdown.
 - The two interfaces share the hardware queues. A kernel patch (mac80211 0010)
   keeps them stopped until the last interface that announced a move without
-  data has finished or stopped.
+  data has finished or stopped. An uplink station that heard an unprotected
+  announcement lets go at the next beacon that no longer mentions a move.
 - The mesh and `manetap` share one channel context. The kernel completes the
   switch only when both have reserved the new channel. If one is missing, it
   stops the interface that is ready.

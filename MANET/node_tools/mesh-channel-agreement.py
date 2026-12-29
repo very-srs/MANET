@@ -369,6 +369,21 @@ def fence_mesh_hotspot(iface, run):
             print(f'Cannot fence mesh hotspot: {error}', file=sys.stderr)
 
 
+def follow_dfs_entry(contract, change, iface, run):
+    """Take the hotspot along when a peer begins the agreed move to a radar channel.
+
+    The countdown lasts about a second and the uplink watcher can be busy for
+    longer. A hotspot that stays behind would cost this radio its mesh.
+    hostapd accepts the same request again from the watcher or the agreement.
+    """
+    plan = contract.get('pending')
+    if (plan and change['frequency'] in protocol.DFS_CHANNELS
+            and plan['channels'].get('5') == change['frequency']
+            and change['width'] == 1 and change['center'] == change['frequency']):
+        move_mesh_hotspot(iface, run, change['frequency'],
+                          beacons=max(2, change['count'] - 1), quiet=change['block_tx'])
+
+
 def record_dfs_peer_switch(change, run):
     """Bind kernel-confirmed TX blocking to the armed fallback and interface.
 
@@ -380,6 +395,7 @@ def record_dfs_peer_switch(change, run):
     iface = contract.get('iface')
     if not iface or dfs.socket.if_nametoindex(iface) != change['ifindex']:
         return
+    follow_dfs_entry(contract, change, iface, run)
     path = run / 'manet-dfs-peer-csa.json'
     boot = Path(os.environ.get('MANET_BOOT_ID_FILE', '/proc/sys/kernel/random/boot_id')).read_text().strip().replace('-', '')
     plan = contract.get('operating') or contract.get('pending')
