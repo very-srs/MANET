@@ -734,6 +734,9 @@ class KernelTrial:
         uptime = float((self.root / 'proc/uptime').read_text().split()[0])
         if uptime >= 240:
             self.fail(info, 'Kernel confirmation deadline expired', reboot=True)
+        # The health check takes a while. Keep a line added in the meantime.
+        if config.read_text() not in (info['old_config'], info['trial_config']):
+            self.fail(info, 'Boot selector changed during the health check', reboot=True)
         info['phase'] = 'committing'
         self.save(info)
         self.write(config, data=info['trial_config'].encode())

@@ -167,6 +167,23 @@ class KernelUpdateTests(unittest.TestCase):
         self.assertEqual(self.updater.marker.read_text(), self.new_version)
         self.assertTrue((self.root / 'var/lib/manet-kernel/confirmed.json').exists())
 
+    def test_line_added_during_the_health_check_is_kept(self):
+        self.updater.update()
+        self.trial_boot()
+        config = self.boot / 'config.txt'
+        edited = config.read_text() + 'dtoverlay=disable-bt\n'
+
+        def run(args, **kwargs):
+            if str(args[0]) == str(self.root / kernel.HEALTH):
+                config.write_text(edited)
+            return self.run_fake(args, **kwargs)
+        self.run_patch.stop()
+        with patch.object(update, 'run_command', side_effect=run), \
+                self.assertRaisesRegex(kernel.KernelError, 'changed during the health check'):
+            self.updater.update(recover_only=True)
+        self.run_patch.start()
+        self.assertEqual(config.read_text(), edited)
+
     def test_early_recovery_never_mounts_boot_or_replaces_runtime(self):
         self.updater.update()
         self.calls.clear()
