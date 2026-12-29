@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 from manet_config_io import atomic_write
+import manet_static_channels as static_channels
 
 IFACE = re.compile(r'wlan\d+')
 SHARED = 'manetap'
@@ -61,9 +62,28 @@ class Migration:
     def network_file(self, iface):
         """Let networkd manage this mesh radio."""
         mac = (self.root / 'sys/class/net' / iface / 'address').read_text().strip()
-        atomic_write(self.root / f'etc/systemd/network/30-{iface}.network',
+        network = self.root / 'etc/systemd/network'
+        atomic_write(network / f'30-{iface}.network',
                      f'[Match]\nMACAddress={mac}\n\n[Network]\n\n[Link]\n'
                      'RequiredForOnline=no\nMTUBytes=1532\n', mode=0o644)
+        # An uplink on another radio had moved the hotspot here. This file
+        # sorts first and would keep the radio away from networkd.
+        (network / f'05-{iface}-hotspot.network').unlink(missing_ok=True)
+
+    def mesh_config(self, radio, iface, band):
+        """Write the mesh settings that setup left out for a hotspot radio.
+
+        Both copies must exist before the record of the hotspot goes, because
+        nothing else writes them after a power cut. They hold the start
+        channel, as after setup. Joining the mesh writes the current one.
+        """
+        config = radio.settings()
+        acs = config.get('acs', '').lower() in ('y', 'yes', 'true', '1')
+        plan = static_channels.DEFAULTS if acs else static_channels.load(radio.static_plan)
+        for suffix in ('-lobby', ''):
+            path = radio.wpa / f'wpa_supplicant-{iface}{suffix}.conf'
+            if not path.exists():
+                atomic_write(path, radio.render_config(config, plan[band]), mode=0o600)
 
     def roles_to_mesh(self):
         """Return a mesh radio that the hotspot had to itself."""
@@ -81,12 +101,17 @@ class Migration:
         radio.roles = self.roles
         if not self.live:
             radio.channel_lock = self.root / 'run/channel-election.lock'
+            radio.conf = self.root / 'etc/mesh.conf'
+            radio.wpa = self.root / 'etc/wpa_supplicant'
+            radio.static_plan = self.root / 'etc/manet/static-channels.json'
         uplink = WifiUplink(radio)
         # Stop outside the channel lock, which the hotspot's start also takes.
         self.run('systemctl', 'disable', '--now', 'hostapd.service')
         with locked(radio.channel_lock):
             for iface in taken:
                 self.network_file(iface)
+                if iface in BANDS:
+                    self.mesh_config(radio, iface, BANDS[iface])
             self.run('systemctl', 'daemon-reload')
             for iface in taken:
                 self.run('systemctl', 'enable', f'wpa_supplicant@{iface}.service')

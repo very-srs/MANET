@@ -22,7 +22,7 @@ class MigrationTests(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
-        for name in ('var/lib', 'run', 'etc/systemd/network',
+        for name in ('var/lib', 'run', 'etc/systemd/network', 'etc/wpa_supplicant',
                      'sys/class/net/wlan0', 'sys/class/net/wlan1'):
             (self.root / name).mkdir(parents=True)
         for iface, mac in (('wlan0', '02:00:00:00:00:00'), ('wlan1', '02:00:00:00:00:01')):
@@ -31,7 +31,11 @@ class MigrationTests(unittest.TestCase):
         self.migration.live = True
         self.migration.run = MagicMock(return_value='')
         self.uplink = MagicMock()
+        (self.root / 'etc/mesh.conf').write_text('mesh_ssid=mesh\nmesh_key=long-enough-key\nacs=y\n')
         env = patch.dict(os.environ, MANET_ACS_LOCK_FILE=str(self.root / 'run/channel.lock'),
+                         MANET_MESH_CONF=str(self.root / 'etc/mesh.conf'),
+                         MANET_WPA_DIR=str(self.root / 'etc/wpa_supplicant'),
+                         MANET_STATIC_CHANNELS=str(self.root / 'etc/manet/static-channels.json'),
                          MANET_ACS_RUN_DIR=str(self.root / 'run'))
         env.start()
         self.addCleanup(env.stop)
@@ -66,6 +70,50 @@ class MigrationTests(unittest.TestCase):
         self.assertIn('MACAddress=02:00:00:00:00:01\n', network)
         self.assertNotIn('Unmanaged', network)
         self.assertIn(('systemctl', 'enable', 'wpa_supplicant@wlan1.service'), self.commands())
+
+    def supplicant(self, suffix=''):
+        return self.root / f'etc/wpa_supplicant/wpa_supplicant-wlan1{suffix}.conf'
+
+    def test_mesh_settings_exist_before_the_hotspot_record_goes(self):
+        """Setup left them out, and nothing else writes them after a power cut."""
+        roles = dict(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', no_mesh_if='', halow_if='')
+        for live, owner in ((True, ''), (True, 'wlan1'), (False, '')):
+            with self.subTest(live=live, uplink=owner):
+                self.write(**roles, mesh_5_if='', wifi_uplink_if=owner)
+                self.migration.live = live
+
+                def cut(path, *args, **kwargs):
+                    if path.name == 'ap_interface':
+                        for suffix in ('', '-lobby'):
+                            text = self.supplicant(suffix).read_text()
+                            self.assertIn('    frequency=5180\n    beacon_int=100\n', text)
+                            self.assertEqual(self.supplicant(suffix).stat().st_mode & 0o777, 0o600)
+                        raise OSError('power cut')
+                    return real(path, *args, **kwargs)
+                real = manet_ap_mesh.atomic_write
+                with patch.object(helper, 'atomic_write', cut), self.assertRaisesRegex(OSError, 'power cut'):
+                    self.migration.roles_to_mesh()
+                for suffix in ('', '-lobby'):
+                    self.supplicant(suffix).unlink()
+
+    def test_mesh_settings_follow_the_fixed_plan_and_keep_what_is_there(self):
+        (self.root / 'etc/mesh.conf').write_text('mesh_ssid=mesh\nmesh_key=long-enough-key\nacs=n\n')
+        (self.root / 'etc/manet').mkdir()
+        (self.root / 'etc/manet/static-channels.json').write_text('{"2.4": 2412, "5": 5745}')
+        self.supplicant().write_text('kept')
+        self.write(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', no_mesh_if='', halow_if='')
+        self.migration.roles_to_mesh()
+        self.assertEqual(self.supplicant().read_text(), 'kept')
+        self.assertIn('frequency=5745\n', self.supplicant('-lobby').read_text())
+
+    def test_the_moved_hotspots_network_file_goes_before_networkd_reads_it(self):
+        old = self.root / 'etc/systemd/network/05-wlan1-hotspot.network'
+        old.write_text('[Match]\nName=wlan1\n[Link]\nUnmanaged=yes\n')
+        self.migration.run.side_effect = lambda *args: self.assertFalse(
+            args == ('networkctl', 'reload') and old.exists())
+        self.write(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', no_mesh_if='', halow_if='')
+        self.migration.roles_to_mesh()
+        self.assertFalse(old.exists())
 
     def test_a_second_run_changes_nothing(self):
         self.write(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', no_mesh_if='', halow_if='')
@@ -110,7 +158,7 @@ class MigrationTests(unittest.TestCase):
     def test_a_stop_after_any_write_is_repaired_by_the_next_run(self):
         """The recorded hotspot radio is cleared only once the mesh has it."""
         real = manet_ap_mesh.atomic_write
-        for stop in range(1, 6):
+        for stop in range(1, 8):
             with self.subTest(stop=stop):
                 self.write(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', mesh_24_if='wlan0',
                            mesh_5_if='', no_mesh_if='', halow_if='')
