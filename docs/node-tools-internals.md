@@ -2782,6 +2782,9 @@ event service (`manet_wifi_uplink.py watch`) owns its hostapd:
   and the new request does not. If hostapd refuses, or `manetap` is not known
   to have left the old channel after 1.5 seconds, the guardian stops the
   hotspot.
+- If the kernel refuses the mesh's own radar move because the hotspot has
+  announced another channel, the guardian stops the hotspot and asks once
+  more. The mesh then still moves with its peers.
 - The agreement takes the hotspot to a radar channel only after the mesh has
   accepted its own move. When a peer began the move, the event service and the
   radar guardian both hear it start and tell hostapd. The guardian does no

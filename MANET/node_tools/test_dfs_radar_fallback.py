@@ -122,6 +122,30 @@ class RadarFallbackTests(unittest.TestCase):
                 check(*args)
                 self.assertEqual(fence in self.calls, fenced)
 
+    def test_mesh_still_moves_when_the_hotspot_announced_another_channel(self):
+        from manet_ap_mesh import ACTIVE_AP, Transition
+        marker = self.runner.run_dir / ACTIVE_AP
+        marker.parent.mkdir()
+        marker.write_text('manetap')
+        fence = ['ip', 'link', 'set', 'dev', 'manetap', 'down']
+        self.lands_at = float('inf')
+        for released in (True, False):
+            def command(args, **kwargs):
+                self.calls.append(args)
+                if 'switch' in args and not (released and fence in self.calls):
+                    raise subprocess.CalledProcessError(240, args, stderr='Device or resource busy (-16)')
+                return 'channel 52 (5260 MHz)' if args[-1] == 'info' else 'OK'
+            self.calls.clear()
+            (self.runner.run_dir / 'manet-dfs-csa.json').unlink(missing_ok=True)
+            self.config.write_text('frequency=5260\n')
+            with self.subTest(released=released), \
+                    patch.object(Transition, 'mesh_parent', return_value='mesh5'), \
+                    patch.object(runtime, 'command', side_effect=command):
+                self.assertTrue(self.runner.vacate_dfs(self.plan))
+                self.assertEqual(len([c for c in self.calls if 'switch' in c]), 2)
+                self.assertEqual(['ip', 'link', 'set', 'dev', 'mesh5', 'down'] in self.calls, not released)
+                self.assertEqual('frequency=5200' in self.config.read_text(), released)
+
     def test_three_second_csa_keeps_mesh_bss_and_sae(self):
         self.pending()
         self.lands_at = 103.2

@@ -957,6 +957,19 @@ class Runtime:
             pass  # Unreadable evidence cannot postpone the fence.
         return None
 
+    def request_radar_move(self, plan, iface):
+        """Stop mesh data and begin the move to the agreed backup channel."""
+        frequency = plan['dfs']['fallback']['5']
+        requested_at = boot_time()
+        command(['iw', 'dev', iface, 'switch', 'freq', str(frequency),
+                 'HT20', 'beacons', str(RADAR_BEACONS), 'block-tx'], timeout=2)
+        acknowledged_at = boot_time()
+        # Persist only after the kernel accepted TX blocking and CSA.
+        private_json_write(self.run_dir / 'manet-dfs-csa.json',
+            dict(plan=protocol.digest(plan), boot=self.boot,
+                 frequency=frequency, requested_boottime=requested_at,
+                 acknowledged_boottime=acknowledged_at))
+
     def vacate_dfs(self, plan=None, *, check_current=False):
         """Stop local DFS TX before locks, persistence or network I/O."""
         interface = self.interfaces().get('5')
@@ -1007,17 +1020,9 @@ class Runtime:
         if on_dfs and plan:
             if self.peer_csa_started(plan, iface) is not None:
                 return True
+            frequency = plan['dfs']['fallback']['5']
             try:
-                frequency = plan['dfs']['fallback']['5']
-                requested_at = boot_time()
-                command(['iw', 'dev', iface, 'switch', 'freq', str(frequency),
-                         'HT20', 'beacons', str(RADAR_BEACONS), 'block-tx'], timeout=2)
-                acknowledged_at = boot_time()
-                # Persist only after the kernel accepted TX blocking and CSA.
-                private_json_write(self.run_dir / 'manet-dfs-csa.json',
-                    dict(plan=protocol.digest(plan), boot=self.boot,
-                         frequency=frequency, requested_boottime=requested_at,
-                         acknowledged_boottime=acknowledged_at))
+                self.request_radar_move(plan, iface)
                 move_mesh_hotspot(iface, self.run_dir, frequency)
                 write_frequency(interface[1], frequency)
                 return True
@@ -1032,6 +1037,18 @@ class Runtime:
                     pass
                 if self.peer_csa_started(plan, iface) is not None:
                     return True
+                # The kernel refuses the mesh a channel other than the one
+                # the hotspot has announced. That happens when hostapd heard
+                # of the radar while its backup was being changed. Without
+                # the hotspot the mesh still moves together with its peers.
+                try:
+                    if mesh_hotspot(iface, self.run_dir):
+                        fence_mesh_hotspot(iface, self.run_dir)
+                        self.request_radar_move(plan, iface)
+                        write_frequency(interface[1], frequency)
+                        return True
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
         if on_dfs:
             command(['ip', 'link', 'set', 'dev', iface, 'down'], timeout=2)
             fence_mesh_hotspot(iface, self.run_dir)
