@@ -126,6 +126,11 @@ def read_images(archive, scratch):
                         image["alpine"] = ".".join(stream.extractfile(member).read().decode().split(".")[:2])
                     elif path == "var/lib/dpkg/status":
                         image["dpkg"] = stream.extractfile(member).read().decode()
+                    elif re.search(r"/libSFCGAL\.so\.[0-9.]+$", path):
+                        # CGAL is a set of headers under the GPL. No package
+                        # list names it, but this library is built from it.
+                        image["cgal"] = re.search(rb"SFCGAL [0-9.]+, CGAL ([0-9.]+),",
+                                                  stream.extractfile(member).read())[1].decode()
                     elif path.endswith(".dist-info/METADATA"):
                         head = stream.extractfile(member).read().decode(errors="replace").split("\n\n")[0]
                         image["python"].append({key: "; ".join(re.findall(rf"^{key}: (.*)$", head, re.M))
@@ -139,6 +144,8 @@ def alpine_origins(image):
     for fields in paragraphs(image.get("apk", ""), r"^([A-Za-z]):(.*)$"):
         if fields.get("c") and fields.get("o") and COPYLEFT.search(fields.get("L", "")):
             yield fields["o"], fields["V"], fields["c"], image["alpine"]
+            if fields["o"] == "sfcgal":
+                yield "cgal", image["cgal"], fields["c"], image["alpine"]
 
 
 def collect_alpine(items, output, scratch):
@@ -180,6 +187,8 @@ def collect_alpine(items, output, scratch):
             name = source.split("::")[0] if "::" in source else source.rsplit("/", 1)[-1]
             if name not in sums:
                 raise ValueError(f"{origin} has no checksum for {name}")
+            if origin == "cgal" and version not in name:
+                raise ValueError(f"SFCGAL was built with CGAL {version}, not {name}")
             downloads.append((DISTFILES.format(release=release, name=name), folder / name, sums[name], "sha512"))
     return downloads
 

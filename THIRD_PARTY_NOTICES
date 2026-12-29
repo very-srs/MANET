@@ -706,8 +706,9 @@ Python 3.13.18 and Python packages
 
 PostgreSQL 18.6 and PostGIS 3.6.4
   PostgreSQL is under the PostgreSQL License, PostGIS under GPL-2.0-or-later.
-  The image also holds GEOS (LGPL-2.1), SFCGAL (LGPL-2.0-or-later),
-  libspatialite and librttopo, and gosu 1.19 (Apache-2.0).
+  The image also holds GEOS (LGPL-2.1), SFCGAL (LGPL-2.0-or-later) built with
+  CGAL 6.0.1 (GPL-3.0-or-later and LGPL-3.0-or-later), libspatialite and
+  librttopo, and gosu 1.19 (Apache-2.0).
 
 RabbitMQ 4.4.1
   License: MPL-2.0. It runs on Erlang/OTP, Apache-2.0.
