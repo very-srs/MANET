@@ -272,6 +272,15 @@ callsign. OTS creates an ordinary user with that callsign when the phone first
 connects, so phones given the same callsign share one user. Deactivate that
 user in the OTS web UI to cut the phone off.
 
+**Mesh certificate.** Below that row, and in the OpenTAKServer section of Node
+Config, **Download mesh certificate** gives a browser the mesh root, with
+install steps for each kind of device. It is for the OTS web page on
+`tak.mesh.local:8443`. ATAK gets the same root in its package. `GET
+/mesh-certificate.crt` needs no password, because the certificate is public,
+but answers only devices in this radio's DHCP pool. It is sent as
+`application/x-x509-ca-cert` without an attachment header, so iPhones and
+Firefox offer to install it.
+
 `POST /api/atak/package` accepts only `{"callsign": "..."}` and returns the
 Mission Package ZIP. The same DHCP-pool and same-origin JSON checks apply.
 Callsigns are 1 to 24 letters, digits, dots, dashes or underscores, starting

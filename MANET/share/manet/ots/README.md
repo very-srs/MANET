@@ -170,7 +170,9 @@ failover remain separate work.
 ## Web UI and federation
 
 The proxy serves the OTS web UI at `https://tak.mesh.local:8443/` from the
-active host. A browser needs no client certificate for the UI or `/api`.
+active host. A browser needs no client certificate for the UI or `/api`. It
+trusts the page once the device has the mesh root, which every radio offers as
+**Download mesh certificate** on its status page.
 Marti requests still need a verified mesh client certificate. Sign in as
 `administrator` with the mesh admin password: `manet-ots.service` writes it
 to `/run/manet-ots/admin-password` before each start, and OTS sets the

@@ -9,6 +9,7 @@ Access is restricted to localhost and this radio's EUD DHCP pool:
   /api/admin/* - Mesh config staging/apply, requires the same password
   /api/atak/controller - Local EUD controller choice, JSON POST, no password
   /api/atak/release - Controller releases the held point, JSON POST, no password
+  /mesh-certificate.crt - Mesh root certificate for browsers, no password
   /api/atak/package - ATAK connection package for a phone on this radio, JSON POST, no password
   /admin       - Redirects to /manage/
 
@@ -1710,7 +1711,7 @@ ATAK_PACKAGE_FORM = """  <form id="atak-package-form" class="radio-form">
       dashes or underscores, starting with a letter or digit. Not
       "administrator". Make a separate package for each phone.</span>
   </form>
-"""
+""" + tak_package.CERTIFICATE_HELP
 
 # Raw HTML keeps JavaScript escapes intact; rendering replaces tokens.
 # Polls skip hidden tabs and overlapping requests, abort at 45 s, and
@@ -1748,12 +1749,20 @@ STATUS_HTML = r"""<!DOCTYPE html>
 .form-help, .form-message { color:var(--muted); font-size:var(--small-text); }
 .form-help { flex-basis:100%; }
 .form-message[data-error="true"] { color:var(--bad); }
+.mesh-certificate { padding:12px 14px; background:var(--surface); border-bottom:1px solid var(--border2); font-size:var(--small-text); }
+.mesh-certificate a { display:inline-block; text-decoration:none; }
+.mesh-certificate p { margin:8px 0; color:var(--muted); }
+.mesh-certificate summary { padding:6px 0; cursor:pointer; }
+.mesh-certificate details details { padding-left:14px; }
+.mesh-certificate ol { margin:0 0 8px; padding-left:24px; line-height:1.5; }
 @media (max-width:768px) {
   .radio-form { padding:12px; gap:8px; }
   .radio-form label { flex-basis:100%; }
   .radio-form input { min-height:44px; font-size:16px; max-width:none; flex:1 1 120px; }
   .radio-form button { min-height:44px; font-size:14px; }
   .form-help, .form-message { font-size:14px; line-height:1.4; }
+  .mesh-certificate { padding:12px; font-size:14px; }
+  .mesh-certificate a, .mesh-certificate summary { min-height:44px; font-size:14px; line-height:30px; }
 }
 @media (orientation:landscape) and (max-height:600px) {
   .radio-form label { flex-basis:auto; }
@@ -3797,6 +3806,9 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
         if path in ('/', '/index.html'):
             self.send_html(render_status_page)
 
+        elif path == tak_package.CERTIFICATE_PATH:
+            self.send_mesh_certificate()
+
         elif path == '/api/data':
             try:
                 # Fixed keys share results for 5 s and cap concurrent
@@ -4019,6 +4031,24 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
             self.send_json({'error': 'Choose a present phone'}, status=400)
         except OSError:
             self.send_json({'error': 'ATAK choice could not be saved'}, status=503)
+
+    def send_mesh_certificate(self):
+        """Give a device the public certificate that this mesh's servers use."""
+        try:
+            if not tak_package.available():
+                raise FileNotFoundError('This mesh has no TAK server')
+            body = tak_package.mesh_certificate()
+        except (OSError, ValueError) as error:
+            print(f'Mesh certificate not available: {error}', file=sys.stderr)
+            self.send_json({'error': 'This radio has no mesh certificate'}, status=404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-x509-ca-cert')
+        self.send_header('Content-Length', str(len(body)))
+        # Radios of different meshes answer at the same address.
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
 
     def post_atak_package(self):
         """Issue an ATAK connection package to a phone on this radio's EUD pool."""

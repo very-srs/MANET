@@ -24,11 +24,58 @@ HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}')
 TRUSTSTORE = 'manet-mesh-root.p12'
 # The OTS administrator account signs in with the admin password only.
 RESERVED = {'administrator'}
+# The link has no download attribute and the response no attachment header, so
+# iPhones and Firefox open their own certificate installer.
+CERTIFICATE_PATH = '/mesh-certificate.crt'
+CERTIFICATE_HELP = f"""<div class="mesh-certificate">
+  <a class="perf-link-btn btn" id="mesh-certificate-download" href="{CERTIFICATE_PATH}">Download mesh certificate</a>
+  <p>For the TAK server's web page. Browsers warn about that page until your device trusts
+    this mesh. ATAK does not need it. Install it only for a mesh whose owner you trust.</p>
+  <details><summary>How to install it</summary>
+  <details><summary>Android</summary><ol>
+    <li>Download the certificate. If the browser warns about the file, keep it.</li>
+    <li>In the phone's Settings, search for <b>CA certificate</b>.</li>
+    <li>Choose <b>CA certificate</b>, <b>Install anyway</b>, then the downloaded file.</li>
+  </ol></details>
+  <details><summary>iPhone and iPad</summary><ol>
+    <li>Download the certificate with Safari and choose <b>Allow</b>.</li>
+    <li>In Settings, open <b>Profile Downloaded</b> and choose <b>Install</b>.</li>
+    <li>In Settings, open <b>General</b>, <b>About</b>, <b>Certificate Trust Settings</b> and
+      turn on the certificate whose name starts with <b>MANET Mesh</b>.</li>
+  </ol></details>
+  <details><summary>Windows</summary><ol>
+    <li>Download the certificate, open it and choose <b>Install Certificate</b>.</li>
+    <li>Choose <b>Current User</b>, then <b>Place all certificates in the following store</b>.</li>
+    <li>Browse to <b>Trusted Root Certification Authorities</b>, finish, and answer <b>Yes</b>.</li>
+    <li>Restart the browser.</li>
+  </ol></details>
+  <details><summary>Mac</summary><ol>
+    <li>Download the certificate and open it. Keychain Access adds it.</li>
+    <li>In Keychain Access, open the certificate whose name starts with <b>MANET Mesh</b>.</li>
+    <li>Under <b>Trust</b>, choose <b>Always Trust</b>, then close the window.</li>
+  </ol></details>
+  <details><summary>Linux, and Firefox on any computer</summary><ol>
+    <li>Download the certificate. Firefox may offer to trust it right away.</li>
+    <li>Otherwise open the browser's settings and search for <b>certificates</b>.</li>
+    <li>Under <b>Authorities</b>, import the file and trust it to identify websites.</li>
+  </ol></details>
+  </details>
+</div>
+"""
 
 
 def available(pki=PKI):
     """Return whether this mesh runs OTS, so a package has a server to name."""
     return (Path(pki) / 'ots-host').is_file()
+
+
+def mesh_certificate(pki=PKI):
+    """Return the mesh root certificate, which is public, as PEM."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding
+    root = x509.load_pem_x509_certificate((Path(pki) / 'root.pem').read_bytes())
+    # Written out again, so nothing else in the file can ever be served.
+    return root.public_bytes(Encoding.PEM)
 
 
 def check_callsign(callsign):

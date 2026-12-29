@@ -18,6 +18,7 @@ Watch the admin page while your radio starts or stops the TAK server. It shows h
 When a radio has internet, the TAK server can share with another team's TAK server. It keeps sharing after a move.
 
 If your team has set up ATAK, connect to your own radio to get the setup file.
+The TAK server also has a web page. Your radio gives you a certificate file so your browser trusts that page.
 The TAK server learns to recognize your radio on its own.
 
 ## User
@@ -99,15 +100,22 @@ their own.
 OpenTAKServer has its own web page at `https://tak.mesh.local:8443/`, served
 by whichever radio runs it. If your browser opens `tak.mesh.local:8443` with
 HTTP, the server redirects you to HTTPS. Sign in as `administrator` with the
-mesh admin password. The browser warns about the certificate unless your
-device trusts the mesh root. ATAK keeps using the same address with its own
+mesh admin password. ATAK keeps using the same address with its own
 certificate.
+
+The browser warns about this page until your device trusts the mesh. To stop
+the warning, open `http://manet.local/` and choose **Download mesh
+certificate**. **How to install it** below the button has the steps for
+Android, iPhone, Windows, Mac, and Linux. You do this once on each device, and
+it keeps working when the service moves to another radio. The same button is in **Node Config**, under
+**OpenTAKServer on this radio**. Install the certificate only for a mesh
+whose owner you trust.
 
 To share with another TAK server, open **Federation** on that page. Upload
 the other server's CA certificate, add it as a federate with the name on its
 server certificate and automatic group mapping, and add a connection to its
 address on port 9001 with the groups to share. Give its administrator the
-mesh root certificate, `/etc/manet/tak-pki/root.pem` on any radio, to trust.
+file from **Download mesh certificate** to trust.
 They grant your server the same groups and turn on federated group mapping. The other server must be reachable from the mesh,
 usually through a radio with internet. If the link drops, OpenTAKServer tries
 again after the connection's reconnect interval. Turn on unlimited retries so

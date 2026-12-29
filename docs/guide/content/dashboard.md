@@ -23,6 +23,8 @@ the vehicle or person carrying it. Type one in **Radio Device Name** and press
 If the mesh runs OpenTAKServer, the **ATAK Callsign** row below it makes an
 ATAK package for your phone. See
 [Set up an ATAK connection](services.md#user-set-up-an-atak-connection).
+**Download mesh certificate** is for the TAK server's web page. ATAK does not
+need it.
 
 ATAK phones share this radio's position. Under **ATAK PHONES**, choose which
 phone sets the group's location. You do not need the admin password.

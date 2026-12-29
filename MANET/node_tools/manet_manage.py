@@ -66,6 +66,7 @@ from manet_admin import AdminTransport, new_version
 import manet_ots_copy
 from manet_ots_peer import registry_destination
 import manet_ots_replica
+import manet_tak_package as tak_package
 from manet_radio import (
     HALOW_POWER_FIXED, get_halow_driver_info, get_iface_txpower_cap,
     halow_channel_options, is_halow_iface, txpower_choices_from_cap,
@@ -4005,6 +4006,13 @@ body { overflow-y: auto; }
 .ots-target-very-slow .ots-target-name { color: var(--bad); }
 .cfg-section-title { font-size: 12px; color: var(--text); font-weight: 800; letter-spacing: 0; text-transform: none;
                       padding: 0 0 8px 0; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.mesh-certificate { margin: 12px 0; }
+.mesh-certificate a { display: inline-block; text-decoration: none; }
+.mesh-certificate p, .mesh-certificate ol { color: var(--muted); }
+.mesh-certificate p { margin: 8px 0; }
+.mesh-certificate summary { padding: 6px 0; cursor: pointer; }
+.mesh-certificate details details { padding-left: 14px; }
+.mesh-certificate ol { margin: 0 0 8px; padding-left: 24px; line-height: 1.5; }
 .cfg-section-note a { color: inherit; font-weight: 700; text-decoration: underline; }
 #radio-wipe-orders { margin: 8px 0; padding-left: 20px; overflow-wrap: anywhere; }
 #radio-wipe-dialog { max-width: min(480px, calc(100vw - 32px)); color: var(--text);
@@ -4196,6 +4204,7 @@ CONFIG_TAB_HTML = r"""
         <div class="cfg-section-title">OpenTAKServer on this radio</div>
         <p id="ots-host-status"><span id="ots-host-state" role="status">Checking the OTS host…</span><span id="ots-host-elapsed"></span><span id="ots-host-detail"></span></p>
         <p class="cfg-section-note">OTS's own web UI, including federation, is at <a href="https://tak.mesh.local:8443/" target="_blank" rel="noopener noreferrer">tak.mesh.local:8443</a> over HTTPS on whichever radio serves it. Sign in as <code>administrator</code> with the mesh admin password.</p>
+        __MESH_CERTIFICATE__
         <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-confirm" data-action="confirm-ots-move" hidden>Ask the new host again</button>
         <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-resume" data-action="resume-ots-move" hidden>Resume OTS here</button>
         <div class="admin-actions">
@@ -5120,6 +5129,8 @@ def render_dashboard(nonce=None):
     hostname = html.escape(get_my_hostname())
     ip       = html.escape(get_my_ip())
     logo_v   = logo_asset_token()
+    config_tab = CONFIG_TAB_HTML.replace(
+        '__MESH_CERTIFICATE__', tak_package.CERTIFICATE_HELP if tak_package.available() else '')
     return f"""<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="UTF-8">
@@ -5410,7 +5421,7 @@ def render_dashboard(nonce=None):
   <!-- The old /admin page. Same staging/ACK/apply flow, now behind the same
        password as everything else here rather than open on port 80. -->
   <div id="tab-config" class="tab-pane" role="tabpanel" aria-labelledby="nav-config" tabindex="0" style="display:none">
-{CONFIG_TAB_HTML}
+{config_tab}
   </div>
 
   <div class="footer-actions">

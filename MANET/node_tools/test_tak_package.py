@@ -294,6 +294,46 @@ class StatusPageTests(ProvisionedRadio):
                 self.assertEqual('Generate ATAK package</button>' in page, shown)
                 self.assertNotIn('__ATAK_PACKAGE_FORM__', page)
 
+    def get_certificate(self, client=PHONE, available=True):
+        handler = object.__new__(self.web.MeshHandler)
+        handler.path = package.CERTIFICATE_PATH
+        handler.client_address = (client, 12345)
+        handler.headers = Message()
+        handler.wfile = BytesIO()
+        for method in ('send_json', 'send_403', 'send_response', 'send_header', 'end_headers'):
+            setattr(handler, method, Mock())
+        with patch.object(self.web.tak_package, 'available', lambda: available):
+            handler._do_GET()
+        return handler
+
+    def test_a_device_downloads_only_the_public_mesh_certificate(self):
+        import manet_manage
+        from cryptography import x509
+        root = (self.pki / 'root.pem').read_bytes()
+        real = package.mesh_certificate
+        with patch.object(package, 'mesh_certificate', lambda: real(self.pki)):
+            handler = self.get_certificate()
+        handler.send_response.assert_called_once_with(200)
+        headers = dict(call.args for call in handler.send_header.call_args_list)
+        self.assertEqual(headers['Content-Type'], 'application/x-x509-ca-cert')
+        # An attachment would keep an iPhone from offering to install it.
+        self.assertNotIn('Content-Disposition', headers)
+        served = handler.wfile.getvalue()
+        self.assertEqual(x509.load_pem_x509_certificate(served), x509.load_pem_x509_certificate(root))
+        # A key left in that file by mistake stays on the radio.
+        mixed = self.pki / 'mixed'
+        mixed.mkdir()
+        (mixed / 'root.pem').write_bytes(root + b'-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n')
+        self.assertNotIn(b'PRIVATE', real(mixed))
+        self.get_certificate(client='192.0.2.200').send_403.assert_called_once_with()
+        self.assertEqual(self.status(self.get_certificate(available=False)), 404)
+        for page in (self.web.render_status_page, manet_manage.render_dashboard):
+            for available in (True, False):
+                with patch.object(package, 'available', lambda: available):
+                    text = page()
+                self.assertEqual('href="/mesh-certificate.crt"' in text, available)
+                self.assertNotIn('__MESH_CERTIFICATE__', text)
+
     def test_the_page_shows_and_checks_the_same_callsign_rules_as_the_radio(self):
         import re
         form = self.web.ATAK_PACKAGE_FORM
