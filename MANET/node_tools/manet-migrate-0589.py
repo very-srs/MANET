@@ -27,9 +27,16 @@ class Migration:
     def __init__(self, root=Path('/')):
         self.root = Path(root)
         self.roles = self.root / 'var/lib'
+        # Repairing files under another root must not touch this host.
+        self.live = self.root == Path('/')
 
     def run(self, *args):
         """Run a bounded command and fail the update on errors."""
+        if not self.live:
+            if args[0] != 'systemctl' or args[1] not in ('enable', 'disable'):
+                return ''
+            args = ('systemctl', '--root', str(self.root),
+                    *(arg for arg in args[1:] if arg != '--now'))
         return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60).stdout
 
     def role(self, name):
@@ -68,23 +75,36 @@ class Migration:
                 self.run('systemctl', 'daemon-reload')
                 self.run('systemctl', 'try-restart', 'hostapd.service')
             return
-        from manet_ap_mesh import locked
+        from manet_ap_mesh import Transition, locked
         from manet_wifi_uplink import BANDS, WifiUplink
-        uplink = WifiUplink()
+        radio = Transition()
+        radio.roles = self.roles
+        if not self.live:
+            radio.channel_lock = self.root / 'run/channel-election.lock'
+        uplink = WifiUplink(radio)
         # Stop outside the channel lock, which the hotspot's start also takes.
         self.run('systemctl', 'disable', '--now', 'hostapd.service')
-        with locked(uplink.radio.channel_lock):
+        with locked(radio.channel_lock):
             for iface in taken:
                 self.network_file(iface)
             self.run('systemctl', 'daemon-reload')
             for iface in taken:
                 self.run('systemctl', 'enable', f'wpa_supplicant@{iface}.service')
             self.run('networkctl', 'reload')
-            # The guard keeps the mesh off the recorded hotspot radio.
+            # An uplink returns its radio to the mesh when it ends.
+            returned = [iface for iface in taken
+                        if iface in BANDS and iface != self.role('wifi_uplink_if')]
+            for iface in tuple(returned):
+                try:
+                    radio.set_roles(iface, BANDS[iface])
+                except ValueError as error:
+                    # Another radio has this band by now. Retrying cannot help.
+                    print(f'WARNING: {iface} stays out of the mesh: {error}')
+                    returned.remove(iface)
+            # The guard keeps the mesh off the recorded hotspot radio. This
+            # record also tells a repeated run what to do, so it goes last.
             atomic_write(self.roles / 'ap_interface', dedicated + '\n', mode=0o644)
-            for iface in taken:
-                if iface not in BANDS or iface == self.role('wifi_uplink_if'):
-                    continue  # The uplink returns it to the mesh when it ends.
+            for iface in returned if self.live else ():
                 try:
                     uplink.rejoin_mesh(iface)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -98,11 +118,12 @@ class Migration:
         conf = self.root / 'etc/mesh.conf'
         if not conf.exists():
             return
-        lines = conf.read_text().splitlines()
+        lines = conf.read_text().rstrip('\n').split('\n')
         if not any(line.startswith('operator_name=') for line in lines):
             return
         named = any(line.startswith('device_name=') for line in lines)
-        kept = [line.replace('operator_name=', 'device_name=', 1) for line in lines
+        kept = ['device_name=' + line.partition('=')[2] if line.startswith('operator_name=')
+                else line for line in lines
                 if not (named and line.startswith('operator_name='))]
         atomic_write(conf, '\n'.join(kept) + '\n', mode=0o600)
         print('manet-migrate-0589: kept the radio device name')

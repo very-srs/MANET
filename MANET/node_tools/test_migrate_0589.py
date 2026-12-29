@@ -2,6 +2,7 @@
 """Hotspot roles and settings of radios that were set up before 0.589."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -27,9 +28,13 @@ class MigrationTests(unittest.TestCase):
         for iface, mac in (('wlan0', '02:00:00:00:00:00'), ('wlan1', '02:00:00:00:00:01')):
             (self.root / 'sys/class/net' / iface / 'address').write_text(mac + '\n')
         self.migration = helper.Migration(self.root)
+        self.migration.live = True
         self.migration.run = MagicMock(return_value='')
         self.uplink = MagicMock()
-        self.uplink.radio.channel_lock = self.root / 'run/channel.lock'
+        env = patch.dict(os.environ, MANET_ACS_LOCK_FILE=str(self.root / 'run/channel.lock'),
+                         MANET_ACS_RUN_DIR=str(self.root / 'run'))
+        env.start()
+        self.addCleanup(env.stop)
         self.uplink.rejoin_mesh.side_effect = lambda iface: self.assertEqual(self.read('ap_interface'), self.dedicated)
         patcher = patch.object(manet_wifi_uplink, 'WifiUplink', return_value=self.uplink)
         patcher.start()
@@ -55,6 +60,7 @@ class MigrationTests(unittest.TestCase):
         self.migration.roles_to_mesh()
         self.assertEqual(self.rejoined(), ['wlan1'])
         self.assertEqual(self.read('ap_interface'), '')
+        self.assertEqual((self.read('mesh_if'), self.read('mesh_5_if')), ('wlan0\nwlan1', 'wlan1'))
         self.assertFalse((self.root / 'var/lib/ap_mesh_band').exists())
         network = (self.root / 'etc/systemd/network/30-wlan1.network').read_text()
         self.assertIn('MACAddress=02:00:00:00:00:01\n', network)
@@ -101,12 +107,53 @@ class MigrationTests(unittest.TestCase):
         self.migration.roles_to_mesh()
         self.assertEqual(self.read('ap_interface'), '')
 
+    def test_a_stop_after_any_write_is_repaired_by_the_next_run(self):
+        """The recorded hotspot radio is cleared only once the mesh has it."""
+        real = manet_ap_mesh.atomic_write
+        for stop in range(1, 6):
+            with self.subTest(stop=stop):
+                self.write(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', mesh_24_if='wlan0',
+                           mesh_5_if='', no_mesh_if='', halow_if='')
+                left = [stop]
+
+                def write(*args, **kwargs):
+                    left[0] -= 1
+                    if left[0] < 0:
+                        raise OSError('power cut')
+                    return real(*args, **kwargs)
+                with patch.object(manet_ap_mesh, 'atomic_write', write), \
+                        patch.object(helper, 'atomic_write', write):
+                    try:
+                        self.migration.roles_to_mesh()
+                    except OSError:
+                        self.assertEqual(self.read('ap_interface'), 'wlan1')
+                self.migration.roles_to_mesh()
+                self.assertEqual((self.read('ap_interface'), self.read('mesh_if'), self.read('mesh_5_if')),
+                                 ('', 'wlan0\nwlan1', 'wlan1'))
+
+    def test_another_root_never_reaches_this_host(self):
+        self.write(ap_interface='wlan1', ap_mesh_band='5', mesh_if='wlan0', mesh_5_if='',
+                   no_mesh_if='', halow_if='')
+        migration = helper.Migration(self.root)
+        with patch.object(helper.subprocess, 'run') as run:
+            migration.roles_to_mesh()
+            migration.roles_to_mesh()
+        self.assertTrue(run.call_args_list)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][:3], ('systemctl', '--root', str(self.root)))
+            self.assertIn(call.args[0][3], ('enable', 'disable'))
+            self.assertNotIn('--now', call.args[0])
+        self.assertEqual((self.read('ap_interface'), self.read('mesh_5_if'), self.rejoined()), ('', 'wlan1', []))
+
     def test_device_name_is_carried_over(self):
         conf = self.root / 'etc/mesh.conf'
         conf.write_text('acs=y\noperator_name=Truck 2\neud=auto\n')
         self.migration.device_name()
         self.assertEqual(conf.read_text(), 'acs=y\ndevice_name=Truck 2\neud=auto\n')
         self.assertEqual(conf.stat().st_mode & 0o777, 0o600)
+        conf.write_text('operator_name=A\nmesh_key=abcoperator_name=12\n')
+        self.migration.device_name()
+        self.assertEqual(conf.read_text(), 'device_name=A\nmesh_key=abcoperator_name=12\n')
         conf.write_text('operator_name=Old\ndevice_name=New\n')
         self.migration.device_name()
         self.assertEqual(conf.read_text(), 'device_name=New\n')
