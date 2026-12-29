@@ -151,6 +151,10 @@ helper renames `operator_name` to `device_name`.
 A CM4 kernel trial installs the release's `regulatory.db` before its restart,
 because the kernel reads the Wi-Fi rules once at boot.
 
+Lines added below the confirmed `config.txt`, by hand or by a later run of
+`radio-setup.sh`, are carried over to the next kernel. Any other change to that
+file after a confirmed kernel update stops the next one.
+
 #### Kernel payload and activation protocol
 
 Kernel field updates use a separate transaction before replacing runtime

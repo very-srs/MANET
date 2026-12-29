@@ -211,9 +211,10 @@ class KernelTrial:
         previous = self.u.destination('var/lib/manet-kernel/confirmed.json')
         if previous.exists():
             saved = json.loads(previous.read_text())
-            if sha256(config) != saved['config_sha256']:
-                raise KernelError('Boot config changed after kernel confirmation')
             base = saved['base_config']
+            added = self.appended(config.read_text(), saved['config_sha256'])
+            if added:
+                base = base.rstrip('\n') + '\n[all]\n' + added
             args = saved['base_cmdline']
         else:
             base, args = config.read_text(), cmdline.read_text()
@@ -221,6 +222,14 @@ class KernelTrial:
                         or hashlib.sha256(args.encode()).hexdigest() != profile['cmdline_sha256']):
             raise KernelError('Boot config or command line differs from validated profile')
         return base, args
+
+    def appended(self, text, confirmed):
+        """Return lines that setup or a person added below the confirmed config."""
+        lines = text.splitlines(keepends=True)
+        for count in range(len(lines), -1, -1):
+            if hashlib.sha256(''.join(lines[:count]).encode()).hexdigest() == confirmed:
+                return ''.join(lines[count:])
+        raise KernelError('Boot config changed after kernel confirmation')
 
     def config(self, base, slot, files):
         """Restrict the supported config dialect; preserve hardware settings."""

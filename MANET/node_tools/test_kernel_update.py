@@ -420,6 +420,23 @@ class KernelUpdateTests(unittest.TestCase):
             self.assertEqual((self.root / name).read_bytes(), b'new rules')
         self.assertEqual(self.calls[-1], ['reboot', '0 tryboot'])
 
+    def test_lines_added_after_confirmation_are_carried_over(self):
+        old = '[all]\nos_prefix=manet/old/\ndtoverlay=mm610x-spi\n[all]\nkernel=kernel8.img\n'
+        saved = self.root / 'var/lib/manet-kernel/confirmed.json'
+        saved.parent.mkdir(parents=True)
+        saved.write_text(json.dumps(dict(
+            config_sha256=hashlib.sha256(old.encode()).hexdigest(),
+            base_config='[cm4]\ndtoverlay=mm610x-spi\n', base_cmdline=self.args)))
+        trial = self.updater.kernel()
+        for text, base in ((old, '[cm4]\ndtoverlay=mm610x-spi\n'),
+                           (old + 'gpio=3=op,dh\n', '[cm4]\ndtoverlay=mm610x-spi\n[all]\ngpio=3=op,dh\n')):
+            (self.boot / 'config.txt').write_text(text)
+            self.assertEqual(trial.base(), (base, self.args))
+        for text in (old.replace('old', 'other'), old[:-1] + 'x\n', 'gpio=3=op,dh\n' + old):
+            (self.boot / 'config.txt').write_text(text)
+            with self.assertRaisesRegex(kernel.KernelError, 'changed after kernel confirmation'):
+                trial.base()
+
     def test_depmod_failure_never_arms_tryboot(self):
         staged = self.stage_only()
         def failed(args, **kwargs):
