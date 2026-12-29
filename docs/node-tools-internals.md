@@ -2499,7 +2499,12 @@ The streak survives service restarts within one boot. A new coordinator or
 boot starts fresh. Observing another coordinator during the proposal window
 clears local streaks. Peers ACK the frozen plan without re-scoring.
 Mesh CSA applies changes, with bounded frequency verification and a
-supplicant reconfigure/restart fallback on ordinary channels. Config-only
+supplicant reconfigure/restart fallback on ordinary channels. The announcement
+lasts 10 beacons on 5 GHz (about 1 s, so a sleeping phone on the shared
+hotspot hears it) and 5 on 2.4 GHz, where a beacon goes out once a second and
+the move must land within 10 s. `EBUSY` normally means that a peer's CSA for
+the same plan is already running: the radio follows it and repeats its own
+request while it waits, and the hotspot stays up. Config-only
 reconciliation never initiates another same-frequency CSA. The agreement and recovery sections describe activation.
 
 `ChannelScanResult` uses optional `busy_pct`, `foreign_pct`, `window_s`, and
