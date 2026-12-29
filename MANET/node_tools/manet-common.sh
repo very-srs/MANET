@@ -172,7 +172,8 @@ sync_alfred_command() {
     local run_dir="${MANET_RUN_DIR:-/var/run}" rollback_dir
     rollback_dir="${MANET_ROLLBACK_DIR:-/var/lib/manet-config-rollback}"
     if [ "$type" = 70 ]; then
-        if [ -f "$journal_dir/journal.json" ] ||
+        if [ "${3:-}" = eud-catch-up ] ||
+           [ -f "$journal_dir/journal.json" ] ||
            [ -f "$run_dir/mesh_pending_config.json" ] ||
            [ -f "$rollback_dir/state" ]; then
             resume=true
@@ -247,6 +248,27 @@ is_builtin_wifi_uplink_iface() {
     [ ! -r "$roles/wifi_uplink_if" ] || read -r owner < "$roles/wifi_uplink_if"
     # wlan0/wlan1 are the MT7916 bands, wlan3 the board's onboard Wi-Fi.
     case "$owner" in wlan0|wlan1|wlan3) [ "$1" = "$owner" ] ;; *) return 1 ;; esac
+}
+
+# Read runtime AP ownership separately from the dedicated provisioned role.
+active_eud_ap() {
+    cat "${MANET_ACS_RUN_DIR:-/run}/manet-eud-ap/interface" 2>/dev/null || true
+}
+
+borrowed_eud_ap() {
+    local iface=""
+    read -r iface _ 2>/dev/null < "${MANET_ACS_RUN_DIR:-/run}/manet-eud-ap/borrowed" || true
+    printf '%s\n' "$iface"
+}
+
+# Report the mesh interfaces in a role file, excluding this boot's AP borrow.
+active_mesh_role() {
+    local iface borrowed
+    borrowed=$(borrowed_eud_ap)
+    for iface in $(cat "$1" 2>/dev/null); do
+        [ "$iface" = "$borrowed" ] || printf '%s\n' "$iface"
+    done
+    return 0
 }
 
 # Try to enable a disabled unit without failing its caller.

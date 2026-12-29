@@ -91,14 +91,12 @@ LAST_ELECTION_RUN=""
 
 # Band roles come from radio-setup's role files, as in ACS mode. Position in
 # mesh_if is not a band: a node with a single 5 GHz mesh radio lists it first.
-# An empty role file means that band has no mesh radio (the 5 GHz radio may be
-# reserved for AP duty).
+# A band is absent while its mesh radio is borrowed for AP duty.
 load_mesh_wpa_confs() {
     local roles="${MANET_IFACE_STATE_DIR:-/var/lib}"
     local configs="${MANET_WPA_DIR:-/etc/wpa_supplicant}"
-    WPA_IFACE_2_4=""; WPA_IFACE_5_0=""
-    [ ! -r "$roles/mesh_24_if" ] || WPA_IFACE_2_4=$(<"$roles/mesh_24_if")
-    [ ! -r "$roles/mesh_5_if" ] || WPA_IFACE_5_0=$(<"$roles/mesh_5_if")
+    WPA_IFACE_2_4=$(active_mesh_role "$roles/mesh_24_if")
+    WPA_IFACE_5_0=$(active_mesh_role "$roles/mesh_5_if")
     is_builtin_wifi_uplink_iface "$WPA_IFACE_2_4" && WPA_IFACE_2_4=""
     is_builtin_wifi_uplink_iface "$WPA_IFACE_5_0" && WPA_IFACE_5_0=""
     WPA_CONF_2_4=""; WPA_CONF_5_0=""
@@ -190,6 +188,7 @@ log "Starting Mesh Node Manager (Static Channel Mode)."
 load_static_plan && log "Static channels: 2.4G=${STATIC_FREQ_2_4}, 5G=${STATIC_FREQ_5_0}"
 MY_MAC=$(cat "/sys/class/net/${CONTROL_IFACE}/address")
 log "Node MAC: ${MY_MAC}"
+RADIO_CERT_FP=$(radio_cert_fingerprint) || log "WARN: cannot fingerprint the radio certificate"
 
 # Apply static channels at startup.
 ensure_static_channels
@@ -211,9 +210,9 @@ while true; do
     sync_alfred_command "$RADIO_STATE_SYNC" 71 || true
 
     # === ALFRED CONFIG SYNC ===
-    # Same shape for mesh configuration: stage what the operator broadcast,
-    # publish an ACK, and apply once activate_at passes.
-    sync_alfred_command "$CONFIG_SYNC" 70 || true
+    # Stage and ACK shared configuration, then apply it once due. Check
+    # telemetry for an EUD Wi-Fi name even when no transaction is live.
+    sync_alfred_command "$CONFIG_SYNC" 70 eud-catch-up || true
 
     # Check locally whether a disruptive config change needs rollback.
     [ -x "$CONFIG_ROLLBACK" ] && "$CONFIG_ROLLBACK" check || true
@@ -270,6 +269,7 @@ while true; do
                 "--ipv4-chunk-size" "$(cat /var/run/my_ipv4_chunk_size 2>/dev/null || echo 0)"
             )
             [ -n "$MY_CHUNK" ] && [ -n "$CURRENT_IPV4" ] && IDENTITY_ARGS+=("--ipv4-address" "$CURRENT_IPV4")
+            [ -n "$RADIO_CERT_FP" ] && IDENTITY_ARGS+=("--radio-cert-fp" "$RADIO_CERT_FP")
 
             IDENTITY_PAYLOAD=$("$ENCODER_PATH" identity "${IDENTITY_ARGS[@]}" 2>/dev/null)
             if [ -n "$IDENTITY_PAYLOAD" ]; then
@@ -331,6 +331,7 @@ while true; do
         [ -n "$IS_NTP_FLAG" ] && ENCODER_ARGS+=("$IS_NTP_FLAG")
         [ -n "$IS_MEDIAMTX_FLAG" ] && ENCODER_ARGS+=("$IS_MEDIAMTX_FLAG")
         [ -n "$IS_MUMBLE_FLAG" ] && ENCODER_ARGS+=("$IS_MUMBLE_FLAG")
+        [ -s /run/manet-ots/vip ] && ENCODER_ARGS+=("--is-tak-server")
         UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
         [ -n "$UPTIME_SECS" ] && ENCODER_ARGS+=("--uptime-seconds" "$UPTIME_SECS")
         # The first loadavg field is the one-minute load, not CPU percent.

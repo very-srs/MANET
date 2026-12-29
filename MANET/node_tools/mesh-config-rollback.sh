@@ -107,12 +107,18 @@ do_restore() {
     # peer back. Otherwise the next check could discard an unfinished backup.
     touch "$STATE_DIR/restoring" || return 1
 
-    cp -a "$STATE_DIR/mesh.conf" "$MESH_CONF" 2>/dev/null || {
+    install -m 0600 "$STATE_DIR/mesh.conf" "$MESH_CONF" 2>/dev/null || {
         log "ERROR: cannot restore $MESH_CONF"; return 1; }
+    local destination
     for f in "$STATE_DIR"/wpa/wpa_supplicant-wlan*.conf; do
         [[ "$f" == *-uplink.conf ]] && continue
         [ -e "$f" ] || continue
-        cp -a "$f" "$WPA_DIR/$(basename "$f")" 2>/dev/null || {
+        destination="$WPA_DIR/${f##*/}"
+        if [[ "$f" == *-s1g.conf ]]; then
+            install -m 0600 "$f" "$destination"
+        else
+            cp -a "$f" "$destination"
+        fi 2>/dev/null || {
             log "ERROR: cannot restore $f; keeping snapshot for retry"; return 1; }
     done
 

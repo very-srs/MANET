@@ -16,13 +16,15 @@ import struct
 import tempfile
 import time
 
+from manet_dfs import attributes, netlink_messages, subscribe_wireless
+
 
 CONTROL_EVENTS = (
     'CTRL-EVENT-CONNECTED', 'CTRL-EVENT-DISCONNECTED',
     'CTRL-EVENT-CHANNEL-SWITCH', 'CTRL-EVENT-STARTED-CHANNEL-SWITCH',
     'CTRL-EVENT-REGDOM-CHANGE',
     'CTRL-EVENT-TERMINATING', 'INTERFACE-ENABLED', 'INTERFACE-DISABLED',
-    'AP-ENABLED', 'AP-DISABLED', 'AP-CSA-FINISHED', 'DFS-CAC-START',
+    'MESH-GROUP-STARTED', 'MESH-GROUP-REMOVED', 'AP-ENABLED', 'AP-DISABLED', 'AP-CSA-FINISHED', 'DFS-CAC-START',
     'DFS-CAC-COMPLETED', 'DFS-RADAR-DETECTED',
 )
 
@@ -43,6 +45,8 @@ class UplinkEvents:
         self.net = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW,
                                  socket.NETLINK_ROUTE)
         self.net.bind((0, 1 | 0x10))  # RTMGRP_LINK | RTMGRP_IPV4_IFADDR
+        self.mesh = ''
+        self.wireless = None
         self.net.setblocking(False)
         self.selector.register(self.net, selectors.EVENT_READ, 'net')
         uplink.events_dir.mkdir(parents=True, exist_ok=True)
@@ -63,6 +67,8 @@ class UplinkEvents:
     def __exit__(self, *args):
         for path in list(self.controls):
             self.drop_control(path)
+        if self.wireless:
+            self.wireless.close()
         self.net.close()
         os.close(self.fd)
         self.selector.close()
@@ -104,11 +110,22 @@ class UplinkEvents:
         """Subscribe before reconciliation, and resample after ATTACH ACK."""
         u = self.uplink
         self.iface = iface
+        self.mesh = u.radio.mesh_parent()
+        if self.mesh and not self.wireless:
+            self.wireless = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)
+            self.family = subscribe_wireless(self.wireless)
+            self.selector.register(self.wireless, selectors.EVENT_READ, 'wireless')
+        elif not self.mesh and self.wireless:
+            self.selector.unregister(self.wireless)
+            self.wireless.close()
+            self.wireless = None
         if probe:
             self.retry_after.clear()
         inputs = {u.config, u.radio.conf, u.repair_path, u.radio.gateway,
                   u.events_dir / 'client-event',
                   u.events_dir / 'ap-event'}
+        inputs.update((u.radio.ap_file, u.radio.borrow_file, u.saved,
+                       u.radio.radio_state))
         inputs.update(u.roles / name for name in
                       ('mesh_if', 'mesh_24_if', 'mesh_5_if', 'ap_interface'))
         inputs = {self.canonical(path) for path in inputs}
@@ -117,6 +134,8 @@ class UplinkEvents:
                 self.files[path] = self.fingerprint(path)
         targets = ({u.run / 'wpa_supplicant' / iface,
                     u.run / 'hostapd' / 'manetap'} if iface else set())
+        if self.mesh:
+            targets.update((u.run / 'wpa_supplicant' / self.mesh, u.run / 'hostapd' / 'manetap'))
         targets = {self.canonical(path) for path in targets}
         self.watch_directories(inputs | targets)
         for path in list(self.controls):
@@ -198,7 +217,7 @@ class UplinkEvents:
                         'client-event', 'ap-event'):
                     self.files[path] = value
                     changed.add('change')
-            if path.name in ('hostapd', 'wpa_supplicant', self.iface, 'manetap'):
+            if path.name in ('hostapd', 'wpa_supplicant', self.iface, self.mesh, 'manetap'):
                 self.retry_after.pop(path, None)
                 if path in self.controls and mask & (0x80 | 0x100 | 0x200):
                     self.drop_control(path)
@@ -213,6 +232,10 @@ class UplinkEvents:
         event = message.partition('>')[2].split(' ', 1)[0]
         if event not in CONTROL_EVENTS:
             return set()
+        if event == 'CTRL-EVENT-REGDOM-CHANGE':
+            self.uplink.radio.csa_channels.clear()
+        if event == 'MESH-GROUP-STARTED' and path.name == self.mesh:
+            return {'change', 'mesh-joined'}
         if event == 'CTRL-EVENT-TERMINATING':
             self.drop_control(path)
         if event == 'CTRL-EVENT-DISCONNECTED' and path.name == self.iface:
@@ -222,6 +245,36 @@ class UplinkEvents:
         if event == 'CTRL-EVENT-CHANNEL-SWITCH' and path.name == self.iface:
             return {'change', 'csa-complete'}
         return {'change'}
+
+    def mesh_events(self, data):
+        """Reply to mesh CSA immediately, before any policy or lock waits."""
+        changed = set()
+        for kind, _, body in netlink_messages(data):
+            if not self.mesh or kind != self.family or not body:
+                continue
+            if body[0] == 94:  # CAC or radar event
+                changed.add('change')
+            if body[0] not in (110, 88):  # CH_SWITCH_STARTED_NOTIFY, CH_SWITCH_NOTIFY
+                continue
+            fields = dict(attributes(body[4:]))
+            if any(len(fields.get(k, b'')) != 4 for k in (3, 38)):
+                continue
+            try:
+                index = socket.if_nametoindex(self.mesh)
+            except OSError:
+                continue
+            if index != struct.unpack('I', fields[3])[0]:
+                continue
+            if body[0] == 110:
+                count = fields.get(183, b'')  # CH_SWITCH_COUNT
+                self.uplink.mesh_switch(
+                    self.mesh, struct.unpack('I', fields[38])[0],
+                    struct.unpack('I', count)[0] if len(count) == 4 else 0,
+                    quiet=184 in fields)
+                changed.add('mesh-switch')
+            else:
+                changed.add('mesh-landed')
+        return changed
 
     def net_events(self, data):
         changed = set()
@@ -242,7 +295,7 @@ class UplinkEvents:
                     attrs[key] = body[pos + 4:pos + length]
                     pos += (length + 3) & ~3
                 name = attrs.get(3, b'').rstrip(b'\0').decode(errors='replace')
-                if name not in (self.iface, 'manetap', 'end0'):
+                if name not in (self.iface, self.mesh, 'manetap', 'end0'):
                     continue
                 state = kind, flags, attrs.get(10), attrs.get(16)  # master/operstate
                 if self.links.get(index) != state:
@@ -260,17 +313,23 @@ class UplinkEvents:
 
     def wait(self, timeout):
         """Block until a relevant event or the caller's recovery deadline."""
-        until = time.monotonic() + timeout
+        until = time.monotonic() + timeout if timeout is not None else float("inf")
         while True:
             now = time.monotonic()
             deadlines = [e['deadline'] for e in self.controls.values()
                          if e['deadline'] is not None]
             delay = max(0, min([until, *deadlines]) - now)
+            if delay == float("inf"):
+                delay = None
             ready = self.selector.select(0 if self.pending else delay)
             result, self.pending = self.pending, set()
             for key, _ in ready:
                 try:
-                    if key.data == 'files':
+                    if key.data == 'wireless':
+                        data, address = self.wireless.recvfrom(65536)
+                        if address[0] == 0:
+                            result.update(self.mesh_events(data))
+                    elif key.data == 'files':
                         result.update(self.file_events(os.read(self.fd, 65536)))
                     elif key.data == 'net':
                         result.update(self.net_events(self.net.recv(65536)))

@@ -11,6 +11,15 @@ choose another radio for this job, that radio takes over and the job continues.
 
 You may need to reconnect when the job moves or you move too far away from your friends.
 
+The TAK server can keep a spare copy on another radio. Your team can move the server to that radio.
+
+Watch the admin page while your radio starts or stops the TAK server. It shows how long you have been waiting.
+
+When a radio has internet, the TAK server can share with another team's TAK server. It keeps sharing after a move.
+
+If your team has set up ATAK, connect to your own radio to get the setup file.
+The TAK server learns to recognize your radio on its own.
+
 ## User
 
 ### What is available
@@ -26,6 +35,85 @@ The [physical PTT voice system](voice.md) is a separate service from Mumble.
 Installing a Mumble client is not required to use the radio's headset/PTT.
 Likewise, a MediaMTX server does not create a camera feed on its own.
 
+### Set up an ATAK connection
+
+If the mesh profile prepared the radios for OpenTAKServer, connect your phone
+directly to your radio by Ethernet or its EUD Wi-Fi. Open `http://manet.local/`
+in the phone's browser. Enter your callsign in **ATAK Callsign** and choose
+**Generate ATAK package**. Callsigns use up to 24 letters, digits, dots, dashes and
+underscores, and cannot be `administrator`. Open the downloaded ZIP with ATAK, or import it from ATAK's Import
+Manager. ATAK then connects to the mesh's OpenTAKServer under that callsign,
+whichever radio hosts it.
+
+Make a separate package for each phone. Several people can take packages from
+one radio, such as a vehicle's, and its Radio Device Name stays the same. The ZIP holds the key that identifies
+the phone to the server, so delete it once ATAK has imported it. ATAK may
+need to retry its first connection while the server learns your radio's
+certificate. The server
+knows each phone by its callsign, so phones given the same callsign share one
+user. To cut a phone off, deactivate the user with its callsign in the
+OpenTAKServer web page.
+
+### Choose the OpenTAKServer host
+
+If the mesh profile prepared the radios for OpenTAKServer, sign in to the
+chosen radio's web admin page. In **Node Config**, select **Start on this
+radio** under **OpenTAKServer on this radio**. The panel shows the host
+announced on the mesh, including on radios without a local OTS installation.
+Other radios disable **Start on this radio** while they see the active host.
+
+While you wait for a start or stop, the panel shows how much time has passed.
+The first start takes about three minutes. As the server starts, you can see
+which parts are ready and which are still waiting. If it fails to start, the
+panel shows any known parts that were not ready and gives you a command to
+check the radio's log.
+
+On the active host, **Copies of this service** lists known radios by the
+BATMAN V path estimate in Mbit/s. Unknown paths appear last. The panel warns
+when a slower path may lengthen the copy. Select a radio and choose **Check
+selected radio**. The active host asks that radio over the mesh, and the row
+shows **Ready for a copy** or **Not ready**. The list under it gives each
+result, such as a different OTS package, too little free space, or OTS data of
+its own that a copy would replace. A check changes nothing on either radio.
+
+On a ready radio, choose **Copy service here**. The row shows the copy's
+progress, then **Streaming live updates** with a blinking marker while the
+host sends it each change over the mesh. A copy that has caught up shows
+**Current copy** with a green radio button. You can keep copies on several
+radios. **Stop copying** ends a copy.
+
+To move the service, select a current copy and choose **Move service here**.
+The host stops serving, hands its last changes and files to the copy, and
+stays stopped. The copy starts OTS and takes over `tak.mesh.local`. TAK
+clients reconnect to the same name with their existing certificates. On the
+bench a move took a little over a minute. To move it back later, copy the
+service to the old host from the new one, then move it there.
+
+If the move cannot finish, the panel says why. **Resume OTS here** or **Ask
+the new host again** appears when it needs your choice. Radios with a copy
+and the former host show that role in this panel and cannot be started on
+their own.
+
+### Use the OpenTAKServer web page
+
+OpenTAKServer has its own web page at `https://tak.mesh.local:8443/`, served
+by whichever radio runs it. If your browser opens `tak.mesh.local:8443` with
+HTTP, the server redirects you to HTTPS. Sign in as `administrator` with the
+mesh admin password. The browser warns about the certificate unless your
+device trusts the mesh root. ATAK keeps using the same address with its own
+certificate.
+
+To share with another TAK server, open **Federation** on that page. Upload
+the other server's CA certificate, add it as a federate with the name on its
+server certificate and automatic group mapping, and add a connection to its
+address on port 9001 with the groups to share. Give its administrator the
+mesh root certificate, `/etc/manet/tak-pki/root.pem` on any radio, to trust.
+They grant your server the same groups and turn on federated group mapping. The other server must be reachable from the mesh,
+usually through a radio with internet. If the link drops, OpenTAKServer tries
+again after the connection's reconnect interval. Turn on unlimited retries so
+it never gives up. A move keeps the link, because the new host presents the
+same identity.
+
 ### Find the current host and address
 
 Expand nodes on the [dashboard](dashboard.md) to see which services they
@@ -34,9 +122,10 @@ can keep the same destination when another radio takes over. The host
 radio's own mesh address and the shared service address have different jobs.
 
 With the example mesh range `10.30.0.0/24`, MediaMTX uses `10.30.0.2` and
-Mumble uses `10.30.0.3`. Use the addresses derived from your actual configured
-range. A MediaMTX RTSP client also needs the stream's path. Knowing the server
-address does not tell it which stream to play.
+Mumble uses `10.30.0.3`. OpenTAKServer uses the fourth usable address
+(`10.30.0.4` in this example). Each radio publishes `tak.mesh.local` to its
+attached devices through DNS and mDNS. Use addresses derived from your
+configured range. A MediaMTX RTSP client also needs the stream's path.
 
 ### What happens when radios move or leave
 
@@ -66,6 +155,37 @@ other over the mesh or a shared local network, never through Syncthing's public
 servers, even when they have internet.
 
 ## Developer
+
+### ATAK connection packages
+
+The status page's `POST /api/atak/package` builds the package on the radio the
+phone is attached to. The same DHCP-pool and same-origin JSON checks apply as
+for the other password-free writes. `manet_tak_package.py` creates an RSA 2048
+key and a client certificate named by the callsign, with organizational unit
+`MANET EUD`. The radio's intermediate signs
+it, and it takes the intermediate's validity period, so a radio whose clock is
+not yet set still issues usable certificates. The Mission Package holds the
+key, the certificate and the intermediate in a legacy PKCS #12 file that
+Android reads. It also holds the mesh root as the truststore, a `cot_streams`
+entry for `tak.mesh.local:8089:ssl`, and `locationCallsign`. The radio keeps no
+record of the package.
+
+TLS checks the chain to the mesh root. For phones that send only their client
+certificate, the active OTS host learns the radio issuer from the mesh. It
+looks for missing fingerprints in Alfred type 67 and fetches issuers from
+active radios inside the configured mesh subnet. A signed hello on TCP 8190
+proves each radio's certificate. CoT looks up learned issuers in the OpenSSL
+hash directory and nginx reloads its verification bundle for Marti. The
+trust files move with the service.
+
+MANET's OTS patch 0001 then
+accepts only a client certificate with the `MANET EUD` unit, so the radios'
+replication and service certificates cannot sign in as users. It finds or
+creates an ordinary OTS user named by the certificate. It refuses a user with
+the administrator role, which keeps the OTS administrator behind the admin
+password, and the radio refuses the callsign `administrator`. A deactivated
+user is refused at the phone's next connection. Certificates are not revoked.
+[Status page routes](../../../MANET/node_tools/README.md#web-interface)
 
 ### Ranking and stable ownership
 
@@ -120,6 +240,59 @@ the service address moves. Client stream paths and publisher behavior belong
 to the application's configuration.
 Moving the listener address does not move a TCP socket, encoder, or pending
 media buffer. Documentation and applications must handle reconnection.
+
+### OpenTAKServer copies and moves
+
+The active OTS host checks another radio through TCP 8190 on that radio's mesh
+address. Radios with OTS installed listen there through a socket unit bound to
+`br0`, and each connection starts one short-lived process. Both radios sign
+statements with the radio certificate issued when they were flashed, and each
+statement covers a nonce from both sides. The shared admin password encrypts
+the request and the reply. The registry entry only locates the radio: the
+check fails unless the radio at that address proves the selected bridge MAC.
+The destination compares its own OTS package, server certificate, free space,
+PostgreSQL cluster and files with the host's description. It refuses a copy
+over a separate OTS database or uploads. A cluster with the
+host's system identifier counts as an earlier copy only when it was stopped
+cleanly and its last checkpoint lies within the host's timeline history. A
+former host that kept writing after its copy was promoted fails this check.
+
+A copy runs a PostgreSQL standby that streams through a relay on TCP 8191.
+Each end accepts only the other's certificate fingerprint, exchanged over the
+authenticated request. The host reads each copy's progress and delay from
+its own replication statistics. During a move the host stops OTS, waits for
+the copy to hold the final files, shuts PostgreSQL down cleanly and writes a
+fence before it asks the copy to promote. The copy promotes only after it has
+replayed the host's last checkpoint. Tokens and federation use a signing
+identity that belongs to the service and moves with its files. [OTS deployment guide](../../../MANET/share/manet/ots/README.md#copies-and-moving-the-service)
+
+### OpenTAKServer network and web page
+
+When you open **Node Config**, the OTS panel checks the radio every five
+seconds. It uses the radio's elapsed time for starts and stops, then counts up
+in your browser between checks. During a start, it reads container readiness
+for each check. [Start and stop progress](../../node-tools-internals.md#opentakserver-start-and-stop-progress)
+
+The OTS containers share one network namespace on a Docker bridge. Every OTS
+listener binds to loopback inside it, and host sockets on `br0` relay ATAK's
+8089 and 8443. The bridge gives OTS outbound access through the container NAT
+that every radio installs: to the mesh, and through a gateway radio's uplink
+to the internet. Docker leaves the radio's firewall and forwarding alone.
+
+The proxy on 8443 serves the OTS web UI and its API to browsers. It redirects
+plain HTTP on that port to HTTPS at the same address and path. Marti
+requests still need a verified mesh client certificate. OTS sets its
+`administrator` account to the mesh admin password each time it starts.
+The federation API requires that administrator.
+Each federation connection runs in its own process, which OTS 1.8.4 lets exit
+for good when its peer is unreachable. MANET's patch restarts it after the
+connection's reconnect interval, within its retry settings, until an
+administrator disables or deletes it. Another patch opens one event stream at
+connect, which TAK Server needs to register OTS as a federate. A third keeps
+an administrator's group mappings when the other server sends its groups
+again. The image
+carries OTS's icon sets, which OTS otherwise downloads on first start, so an
+offline mesh has them too. [OTS deployment guide](../../../MANET/share/manet/ots/README.md#web-ui-and-federation)
 
 ### Mumble state transfer and Syncthing
 

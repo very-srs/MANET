@@ -93,6 +93,16 @@ the next identity publish without opening a PAM session. Once a chunk is held,
 failed or empty primary-address lookups defer identity publication and retain
 the previous publication timer for retry. A Syncthing lookup error also defers
 publication; a missing first-boot certificate is still a valid empty result.
+Both managers fingerprint `/etc/manet/tak-pki/issuer.pem` at startup and
+include the first 16 bytes of its DER SHA-256 in the Alfred type 67 identity
+record. The registry exposes it as `RADIO_CERT_FP` in lowercase hex. Radios
+with no issuer certificate omit the field.
+Alfred type 68 telemetry carries up to eight `radio_wipe` orders (field 60)
+and their `radio_wiped` receipts (field 61). Each entry is 48 bytes and the
+registry decodes them as lowercase hex in `RADIO_WIPE` and `RADIO_WIPED`.
+The wipe executor uses an Alfred type 80 `NodeTelemetry` record with its own
+order and receipt, so it can publish before erasing the disk without replacing
+normal telemetry. The registry refresh verifies both channels.
 MediaMTX and Mumble rank current candidates and check live VIPs, unit state,
 and required wildcard listeners every election pass. Settled owners and
 non-owners skip shell reconciliation without starting Python. Waiting
@@ -116,7 +126,7 @@ from the Node config tab restarts `node-manager`, which switches it.
 
 **mesh-status.py**
 
-The node's only web server, on port 80. It serves an open status page and,
+The node status web server listens on port 80. It serves an open status page and,
 behind the admin password, the management UI. Sized for a phone in the field,
 so nothing here needs SSH.
 
@@ -174,8 +184,8 @@ Failed logins are limited to five per client address and thirty per node in
 sixty seconds. Throttled requests return HTTP 429 with `Retry-After`;
 existing sessions remain usable.
 
-Public writes are limited to this radio's operator label and the ATAK phone
-choices described below. They require a client address in this radio's DHCP
+Public writes are limited to this radio's Radio Device Name, the ATAK phone
+choices and the ATAK connection packages described below. They require a client address in this radio's DHCP
 pool and bounded same-origin JSON. Configuration and radio controls require
 the admin session.
 
@@ -189,11 +199,12 @@ only to the same origin.
 
 Access control has two layers:
 
-- **Application.** Every route is restricted to localhost and the mesh/EUD
-  subnet (`ipv4_network`), and management routes additionally require the
-  cookie.
-- **Kernel.** `manet-ui-firewall.sh` limits port 80 to localhost and this
-  node's DHCP address pool. This is an intentional convenience boundary for
+- **Application.** Every route is restricted to localhost and this node's
+  DHCP address pool, read on each request, and management routes
+  additionally require the cookie. A node without a pool answers only
+  localhost.
+- **Kernel.** `manet-ui-firewall.sh` limits port 80 to the same pool as soon
+  as the node claims it. This is an intentional convenience boundary for
   the trusted team; management actions still require the admin password.
 
 The server accepts at most eight concurrent connections, with a ten-second
@@ -234,22 +245,46 @@ What the page reads:
 Peers are never queried over HTTP. Everything shown about another node comes
 from the registry, which is built from Alfred.
 
-**Operator names.** Connect to this radio and enter an optional name or callsign
-in **Your operator name** on the public status page, then press **Save**. No
+**Radio Device Name.** Connect to this radio and enter an optional name in
+**Radio Device Name** on the public status page, then press **Save**. No
 admin password is needed. The public node list and management topology show it
-alongside the hostname. Clear the field and save again to remove the label.
-Anyone connected to this radio can replace the name when it changes hands.
-Names are limited to 32 UTF-8 bytes and apply
+alongside the hostname. Clear the field and save again to remove the name.
+Anyone connected to this radio can change it. The configuration key is
+`device_name`. Names are limited to 32 UTF-8 bytes and apply
 locally without a mesh ACK or restart. Both static and ACS modes share the
 name in their next telemetry publication, including ACS discovery. Peer pages
-update after receiving that publication. This label does not change ATAK phone
+update after receiving that publication. This name does not change ATAK phone
 callsigns or which phone controls location.
 
-`POST /api/operator-name` accepts only `{"operator_name": "..."}` and writes
+`POST /api/device-name` accepts only `{"device_name": "..."}` and writes
 that local key atomically. It shares the management write lock and invalidates
 the status cache. It cannot target a peer or change other settings. The local
 DHCP-pool and same-origin JSON checks apply even without an admin password
 configured or ATAK enabled. The browser keeps unsaved edits during polling.
+
+**ATAK connection packages.** On a mesh flashed with OpenTAKServer, the status
+page adds an **ATAK Callsign** row below **Radio Device Name**, with the
+callsign rules shown under it. A phone connected to this radio enters a
+callsign, chooses **Generate ATAK package**, and opens the downloaded ZIP in
+ATAK. The Radio Device Name stays as it is, so several people can take
+packages from one radio, such as a vehicle's. ATAK then connects to `tak.mesh.local` over TLS and uses that
+callsign. OTS creates an ordinary user with that callsign when the phone first
+connects, so phones given the same callsign share one user. Deactivate that
+user in the OTS web UI to cut the phone off.
+
+`POST /api/atak/package` accepts only `{"callsign": "..."}` and returns the
+Mission Package ZIP. The same DHCP-pool and same-origin JSON checks apply.
+Callsigns are 1 to 24 letters, digits, dots, dashes or underscores, starting
+with a letter or digit. `administrator` in any case is refused: OTS never signs
+a certificate in as an administrator. The radio creates an RSA key and a
+client certificate named by the callsign, with organizational unit
+`MANET EUD`. Its own intermediate signs the certificate,
+which stays valid as long as that intermediate. The ZIP carries the key, the
+certificate and the intermediate, the mesh root as ATAK's truststore, and one
+stream to `tak.mesh.local:8089:ssl`. The radio discards the phone key after
+building the ZIP. The active OTS host fetches radio issuers advertised in
+the Alfred identity records. The radio makes one package at a time and answers
+503 while busy. A radio whose mesh has no OTS answers 409.
 
 **manet_manage.py**
 
@@ -918,10 +953,9 @@ Ethernet EUD disables the AP because wired takes priority, and a wireless EUD
 enables the AP.
 
 With automatic channels (`acs=y`), auto mode serves the AP only on a gateway.
-The AP radio is normally the 5 GHz mesh radio. While it serves the AP, the
-gateway meshes on its other radios and HaLow, follows agreed channel moves, and
-keeps the AP radio's mesh configuration on the agreed channel. When the last
-uplink is unplugged, the radio returns to the mesh on the agreed channel. Gateways never act as tourguide.
+Without a dedicated hotspot radio, the gateway keeps its 5 GHz mesh link and
+shares that channel with the hotspot. Losing the last uplink stops the hotspot.
+Gateways never act as tourguide.
 
 ---
 
@@ -1468,19 +1502,25 @@ Promotion, demotion, and renewal never toggle that persistent policy.
 **prepare-ap-iface.sh**
 
 Runs before every hostapd start or restart, including starts from uplink and
-Ethernet auto-detection. It stops the AP radio's mesh supplicant, detaches the
-radio from its old bridge/mesh master, and prepares managed mode. A failed
-preparation prevents hostapd startup. Concurrent preparation requests are
-serialized, and a standalone request leaves an already-running AP untouched.
-The shared `manet_ap_mesh.py` helper removes active mesh roles on AP entry and
-restores the original provisioned band on mesh return. It rebuilds supplicant
-files from current credentials and the saved/authenticated channel plan,
-checks the resulting radio channel, and rolls back failed transitions. Fresh
-registry observations validate that channel without authorizing a plan change.
-AP-only hardware stays out of the mesh; disabled mesh radios remain down.
+Ethernet auto-detection. Setup records the dedicated non-mesh radio in
+`/var/lib/ap_interface`. Without one, hostapd uses `manetap` on the live
+5 GHz mesh channel. Both interfaces use 20 MHz and a 100 TU beacon interval.
+The mesh stays attached to bat0. The Wi-Fi event service answers nl80211
+channel switch announcements and checks the result. A fresh supplicant join
+stops hostapd first. The hotspot waits for the mesh to return and for any
+required radar clearance. The journal records why it stays off.
+
+Only a node without either radio borrows its first mesh interface.
+The mover records the
+borrow under `/run`. Mesh services skip the borrowed radio while keeping its
+configured mesh assignments. When EUD policy no longer needs the AP, the
+mover stops hostapd and restores mesh operation on the saved or authenticated
+channel plan. It checks the resulting channel and retries a failed return.
+Fresh registry observations validate the channel without authorizing a plan
+change. Disabled mesh radios remain down on return.
 
 AP preparation runs through hostapd, and its post-start helper applies the
-5 dBm cap only to the active AP role. The old independently enabled AP boot
+5 dBm cap only to an unshared AP radio. The old independently enabled AP boot
 units and the conventional mesh lab-power unit are retired. Mesh radios request
 30 dBm per PHY through `manet-mesh-power.sh`, leaving the limit to the driver
 and firmware; mesh return clears the AP cap. The AP setter verifies the cap
@@ -1573,7 +1613,9 @@ A fresh explicit connection can save it again after association.
 Saved networks are never automatically selected just because they are nearby.
 
 The watcher listens for the saved network before it starts the client at boot,
-after the client exits, and after a completed connection loses association.
+after the client exits, and after a completed connection loses association and
+does not return by itself within 15 seconds. That wait covers a reset of the
+Wi-Fi card. A hotspot sharing the radio stops before the wait.
 It runs one passive scan of the reserved band, 250 ms per channel, and
 transmits nothing. brcmfmac ignores that dwell and listens 120 ms per
 channel, so the onboard Wi-Fi scans its saved network's band twice. A refused scan is retried once, and a radio that still
@@ -1596,9 +1638,9 @@ does not save a password that was forgotten earlier.
 | --- | --- | --- |
 | Wired | wlan0, 2.4 GHz | HaLow and 5 GHz mesh |
 | Wired | wlan1, 5 GHz | HaLow and 2.4 GHz mesh |
-| Wi-Fi | wlan0, 2.4 GHz | HaLow mesh, existing 5 GHz EUD AP |
-| Wi-Fi | wlan1, 5 GHz | HaLow and 2.4 GHz mesh, shared EUD AP with DFS follower support |
-| Any | wlan3, onboard | Every mesh radio. A hotspot on wlan3 moves to wlan1 or stays off |
+| Wi-Fi | wlan0, 2.4 GHz | HaLow and 5 GHz mesh. The hotspot uses the dedicated radio or shares 5 GHz |
+| Wi-Fi | wlan1, 5 GHz | HaLow and 2.4 GHz mesh. Where 5 GHz is the hotspot candidate, a shared EUD AP can follow the client with DFS follower support |
+| Any | wlan3, onboard | A hotspot on wlan3 can move to the 5 GHz mesh radio while needed or stay off |
 
 The onboard Wi-Fi is never a mesh radio. radio-setup lists brcmfmac first
 among non-mesh radios and pins it to wlan3, with or without an MT7916 card.
@@ -1607,14 +1649,14 @@ request carries `hotspot`:
 
 | `hotspot` | While connected |
 | --- | --- |
-| `move` | hostapd runs on wlan1 (channel 36, or the first 5 GHz channel without radar or no-IR), `ap_interface=wlan1`, `ap_mesh_band=5`. wlan1 leaves the mesh while it serves. Offered when an MT7916 wlan1 is present. Connecting also needs another active mesh radio. |
-| `off` | `ap_interface` is empty and hostapd is disabled. Always offered. |
+| `move` | When EUD policy needs an AP, hostapd shares the live 5 GHz mesh channel. |
+| `off` | The hotspot stays off while the onboard radio serves the uplink. Always offered. |
 | `share` | AP VIF on the onboard PHY following the station's channel by restart. Hidden behind `ONBOARD_SHARE` until a hardware test passes. |
 
 Every onboard uplink drops wlan3 from `no_mesh_if` so Avahi does not serve
-the house network, and starts the client only after Avahi has dropped it. Disconnect restores the recorded roles and hostapd file,
-keeping the live SSID, password and PMF, and returns wlan1 to the mesh after
-a move.
+the house network, and starts the client only after Avahi has dropped it.
+Disconnect restores the non-mesh list and regenerates the hotspot configuration
+for the dedicated radio using the current credentials and PMF setting.
 
 Disconnect a built-in uplink before changing the configured EUD mode.
 Auto mode retains its wired-EUD preference. A reserved uplink PHY returns to
@@ -1635,7 +1677,7 @@ channel, or the agreed/static channel if live information was unavailable.
 Restore failures leave results usable and show a separate warning while the
 watcher retries. The dispatcher shares the AP role lock with scans and the
 channel follower. Shared `manetap` startup belongs to the follower after
-station association, so the dispatcher cannot start it early between watcher
+station association or mesh join, so the dispatcher cannot start it early between watcher
 passes. A busy scan does not mark the client connection as failed.
 The CLI uses `scan-plan wlan1` for the interruption check and requires
 `scan wlan1 --allow-ap-stop` when the serving AP must stop.
@@ -1652,7 +1694,7 @@ gateway marker is `/run/manet-uplink/mesh-gateway.state`. The watcher creates
 missing input and control-socket directories and watches them directly, so
 unrelated `/run` writes do not wake it.
 
-A disabled profile leaves no watcher process after cleanup. A systemd path
+With a disabled profile, the watcher stays only for mesh hotspot events. A systemd path
 unit wakes it for profile changes or pending scan restoration, and the boot
 service restores enabled profiles. While enabled, a 120-second safety check
 covers lost notifications and silent control failures. Recovery from a missed
@@ -1702,7 +1744,8 @@ when ACS is disabled. It does not initiate a new agreement round.
 
 **mesh-hosts-update.sh**
 
-Populates `/etc/hosts` from the registry, so peer hostnames resolve without DNS.
+Populates `/etc/hosts` with the reserved `tak.mesh.local` address and peer
+hostnames from the registry, so they resolve without DNS.
 Only single-label DNS names with usable IPv4 addresses inside `ipv4_network`
 are accepted. Localhost and aliases outside the managed block are reserved. Names are compared without case. Conflicting addresses
 for one name are omitted, while identical claims collapse to one mapping.
@@ -1710,7 +1753,8 @@ The two-minute refresh compares mappings in memory and leaves the file untouched
 when they are unchanged. Changed mappings replace only the marked mesh block,
 preserving other entries, ownership, and permissions. Publication uses a temporary
 file beside `/etc/hosts`, followed by file/directory syncs and an atomic rename.
-Missing/empty registry snapshots and malformed block markers leave hosts intact.
+Missing or empty registry snapshots preserve the existing peer entries.
+Malformed block markers leave the file intact.
 The shell entry point runs `manet_hosts.py`, which reads registry assignments as
 data rather than sourcing them as shell commands.
 
@@ -1930,19 +1974,24 @@ transaction. A deliberate retry after rollback requires a new staged edit.
 
 ### When each setting takes effect
 
-- **Operator name.** `operator_name` is stored only on this radio. **Save**
+- **Radio Device Name.** `device_name` is stored only on this radio. **Save**
   on the public status page saves or clears it immediately, without a password.
   It is shared as a telemetry label, never
   as a setting that overwrites another radio's name.
-- **Per-node.** `eud` and `lan_ap_key` apply only on this radio. The AP password
-  remains editable. `lan_ap_ssid` and `max_euds_per_node` are fixed at flash
-  time. Node config shows the full broadcast AP name, including its four-digit
-  suffix, without editing it. These local fields never go over Alfred. Keeping
-  the same hotspot prefix across a mesh lets the uplink picker exclude its own
-  hotspots. AP-name edits through the API, local activation, config writer, or
-  setup reruns are refused before other settings change.
-- **Safe.** `admin_password`, `mtx`, `mumble`, and `auto_update` apply mesh-wide
-  straight away.
+- **Per-node.** `eud` and `lan_ap_key` apply on this radio during staging.
+  Wireless and Auto require an applied mesh EUD Wi-Fi name and a valid
+  password for this radio. These local fields never go over Alfred.
+  `max_euds_per_node` is fixed at flash time. Changing the EUD mode takes
+  effect through runtime AP policy. The hostapd configuration is written
+  when both the shared name and this radio's password are available.
+- **Safe.** `admin_password`, `mtx`, `mumble`, `auto_update`, and `lan_ap_ssid`
+  apply mesh-wide at activation. Each radio adds its four-digit suffix to the
+  EUD Wi-Fi name. Node config shows the full broadcast name. A rename restarts
+  a running AP without changing mesh links. Reconnect phones using the new
+  name. The uplink picker uses the new prefix to exclude mesh hotspots.
+  Radios that miss an update learn the name from authenticated telemetry when
+  they join the mesh and share its admin password. Each announcing radio
+  sends its own random salt with the authentication tag.
 - **Deferred.** `regulatory_domain` is written now, together with every radio
   file that carries the country (`manet-region.py`): the cfg80211 and Morse
   module options, crda, hostapd, and each supplicant. The radios use it from

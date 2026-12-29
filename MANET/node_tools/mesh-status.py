@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Serve mesh status and topology on port 8080 by default.
 
-Access is restricted to localhost and EUD/mesh clients, excluding uplink/LAN:
+Access is restricted to localhost and this radio's EUD DHCP pool:
   /            - Status page, no password
   /api/data    - JSON data endpoint, no password
   /manage/*    - Management UI, requires the provisioned admin password
@@ -9,6 +9,7 @@ Access is restricted to localhost and EUD/mesh clients, excluding uplink/LAN:
   /api/admin/* - Mesh config staging/apply, requires the same password
   /api/atak/controller - Local EUD controller choice, JSON POST, no password
   /api/atak/release - Controller releases the held point, JSON POST, no password
+  /api/atak/package - ATAK connection package for a phone on this radio, JSON POST, no password
   /admin       - Redirects to /manage/
 
 Reads:
@@ -39,6 +40,7 @@ import ipaddress
 import socket
 import time
 import html
+import threading
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -58,12 +60,16 @@ from manet_node_ipv4 import primary_ipv4
 from manet_registry import node_state, observed_age, parse_registry
 from manet_web_sessions import SessionStore, LoginThrottled
 from manet_web_limits import BoundedHTTPServer, RequestLimits, STATUS_CACHE, MANAGEMENT_WRITE, Busy
-from mesh_config import (local_changes, mesh_changes, strip_local_keys,
-                         validate_config, submitted_changes,
+from mesh_config import (LOCAL_KEYS, local_changes, strip_local_keys,
+                         validate_config, validate_eud_mode, submitted_changes,
                          apply_local_to_conf)
-from manet_eud_ap import apply_local as apply_local_settings, configured_ssid, display_ssid
+from manet_eud_ap import EudSsid, apply_local as apply_local_settings, configured_ssid, display_ssid
 from manet_config_journal import config_application_status
-from manet_admin import AdminTransport, CONFIG_ACK_TYPE, new_version, private_json_write, require_clock
+from manet_admin import (AdminError, AdminTransport, CONFIG_ACK_TYPE, new_version,
+                         private_json_write, require_clock)
+import manet_tak_package as tak_package
+import manet_ots_trust
+from manet_radio_wipe import WipeState
 from manet_radio import (
     get_halow_driver_info, txpower_choices_from_cap, get_iface_txpower_cap,
 )
@@ -85,6 +91,8 @@ PORT            = 8080
 ATAK_RUNTIME = Path('/run/manet-atak')
 ATAK_DHCP_CONF = Path('/etc/dnsmasq.d/mesh-eud.conf')
 ATAK_BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+# Making a package generates an RSA key. Make one at a time.
+TAK_PACKAGE_BUILD = threading.Lock()
 REFRESH_MS      = 15000   # Status page polling interval (ms)
 # Status and management routes share one node-local session cookie.
 PERF_AUTH_COOKIE = 'manet_perf_auth'
@@ -150,12 +158,14 @@ def atak_overview(conf):
                        for peer in snapshot['phones']]}
 
 
-def atak_local_eud(client_ip):
-    """Mirror manet_ui's local DHCP pool boundary for this password-free write.
+def local_eud(client_ip):
+    """Check that a client address is in this radio's EUD DHCP pool.
 
-    The firewall allows loopback for local tools; this browser action requires
-    an EUD address from this radio's pool. This is source-address admission on
-    the trusted team network, not proof against a peer spoofing that address.
+    manet-ui-firewall.sh applies the same boundary to port 80, but only after
+    the pool is claimed. Reading the pool on every request also covers the
+    time before that rule exists and after the pool moves. This is
+    source-address admission on the trusted team network, not proof against a
+    peer spoofing that address.
     """
     try:
         address = ipaddress.IPv4Address(client_ip)
@@ -1088,19 +1098,9 @@ def assemble_peer_data(peer_ip):
 
 # Access Control
 
-def is_allowed_ip(client_ip, conf):
-    """Allow loopback and the configured mesh subnet; deny invalid input."""
-    if client_ip in ('127.0.0.1', '::1'):
-        return True
-    try:
-        # Use the configured CIDR, or the default mesh /24. Mask host bits
-        # in configuration before testing membership; no lease lookup.
-        network = ipaddress.ip_network(conf.get('ipv4_network', '10.30.2.0/24'), strict=False)
-        if ipaddress.ip_address(client_ip) in network:
-            return True
-    except Exception:
-        pass
-    return False
+def is_allowed_ip(client_ip):
+    """Allow loopback and this radio's EUD pool; other radios get 403."""
+    return client_ip in ('127.0.0.1', '::1') or local_eud(client_ip)
 
 
 # Data Assembly
@@ -1208,8 +1208,8 @@ def assemble_status_data():
         node_list.append({
             'id':           nid,
             'hostname':     hostname,
-            'operator':     (conf.get('operator_name', '') if is_me
-                             else ndata.get('ATAK_USER', '')),
+            'device_name':  (conf.get('device_name', '') if is_me
+                             else ndata.get('DEVICE_NAME', '')),
             'mac':          raw_mac,
             'ip':           ndata.get('IPV4_ADDRESS', ''),
             'mbps':         mbps,
@@ -1242,7 +1242,7 @@ def assemble_status_data():
         node_list.insert(0, {
             'id': 'self',
             'hostname': my_host,
-            'operator': conf.get('operator_name', ''),
+            'device_name': conf.get('device_name', ''),
             'mac': my_mac or '',
             'ip': (state.get('CURRENT_IPV4') or ''),
             'mbps': None, 'is_me': True, 'is_direct': True,
@@ -1686,15 +1686,30 @@ body {
   #topo-panel { position:sticky; top:10px; height:clamp(180px,calc(100svh - 170px),340px); min-height:180px; }
   #side-panel { order:2; }
   #drag-handle { display:none; }
-  #operator-form label { flex-basis:auto; }
-  #operator-name { min-height:44px; font-size:16px; max-width:300px; }
-  #operator-save { font-size:14px; }
+  .radio-form label { flex-basis:auto; }
+  .radio-form input { min-height:44px; font-size:16px; max-width:300px; }
+  .radio-form button { font-size:14px; }
   .node-name { font-size:16px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior:auto; }
   *, *::before, *::after { transition:none!important; }
 }
+"""
+
+# Shown only when the mesh runs OpenTAKServer. The help repeats the rules
+# manet_tak_package.check_callsign applies.
+ATAK_PACKAGE_FORM = """  <form id="atak-package-form" class="radio-form">
+    <label for="atak-callsign">ATAK Callsign</label>
+    <input id="atak-callsign" type="text" maxlength="24" autocomplete="off"
+           autocapitalize="off" spellcheck="false" required
+           pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,23}" aria-describedby="atak-package-help">
+    <button id="atak-package-generate" class="perf-link-btn" type="submit">Generate ATAK package</button>
+    <span id="atak-package-message" class="form-message" role="status" aria-live="polite"></span>
+    <span id="atak-package-help" class="form-help">Up to 24 letters, digits, dots,
+      dashes or underscores, starting with a letter or digit. Not
+      "administrator". Make a separate package for each phone.</span>
+  </form>
 """
 
 # Raw HTML keeps JavaScript escapes intact; rendering replaces tokens.
@@ -1716,32 +1731,33 @@ STATUS_HTML = r"""<!DOCTYPE html>
 #power-banner.crit { background:#b42318; color:#fff; }
 #power-banner.warn { background:var(--warn); color:#000; }
 #status-message { padding:12px 14px; background:var(--panel); color:var(--warn-text); font-size:var(--small-text); border-bottom:1px solid var(--border); }
-#operator-form {
+.radio-form {
   display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px;
   padding:12px 14px; background:var(--surface);
   border-bottom:1px solid var(--border2);
 }
-#operator-form label { font-weight:700; }
-#operator-name {
+/* One label width keeps the two rows' fields aligned. */
+.radio-form label { font-weight:700; min-width:10em; }
+.radio-form input {
   flex:1 1 160px; min-width:0; max-width:300px; padding:8px;
   border:1px solid var(--border); border-radius:6px;
   background:var(--panel); color:var(--text); font:inherit;
 }
-#operator-save { padding:8px 16px; }
-#operator-form :disabled { opacity:.6; cursor:wait; }
-#operator-help, #operator-message { color:var(--muted); font-size:var(--small-text); }
-#operator-help { flex-basis:100%; }
-#operator-message[data-error="true"] { color:var(--bad); }
+.radio-form button { padding:8px 16px; }
+.radio-form :disabled { opacity:.6; cursor:wait; }
+.form-help, .form-message { color:var(--muted); font-size:var(--small-text); }
+.form-help { flex-basis:100%; }
+.form-message[data-error="true"] { color:var(--bad); }
 @media (max-width:768px) {
-  #operator-form { padding:12px; gap:8px; }
-  #operator-form label { flex-basis:100%; }
-  #operator-name { min-height:44px; font-size:16px; max-width:none; flex:1 1 120px; }
-  #operator-save { min-height:44px; font-size:14px; }
-  #operator-help, #operator-message { font-size:14px; line-height:1.4; }
+  .radio-form { padding:12px; gap:8px; }
+  .radio-form label { flex-basis:100%; }
+  .radio-form input { min-height:44px; font-size:16px; max-width:none; flex:1 1 120px; }
+  .radio-form button { min-height:44px; font-size:14px; }
+  .form-help, .form-message { font-size:14px; line-height:1.4; }
 }
 @media (orientation:landscape) and (max-height:600px) {
-  #operator-form label { flex-basis:auto; }
-  #operator-name { flex:1 1 120px; max-width:300px; }
+  .radio-form label { flex-basis:auto; }
+  .radio-form input { flex:1 1 120px; max-width:300px; }
 }
 </style>
 </head>
@@ -1774,17 +1790,17 @@ STATUS_HTML = r"""<!DOCTYPE html>
   </div>
   <div id="power-banner" style="display:none"></div>
   <div id="status-message" role="status" hidden></div>
-  <form id="operator-form">
-    <label for="operator-name">Your operator name</label>
-    <input id="operator-name" type="text" maxlength="32" autocomplete="off"
-           aria-describedby="operator-help" disabled>
-    <button id="operator-save" class="perf-link-btn" type="submit"
+  <form id="device-name-form" class="radio-form">
+    <label for="device-name">Radio Device Name</label>
+    <input id="device-name" type="text" maxlength="32" autocomplete="off"
+           aria-describedby="device-name-help" disabled>
+    <button id="device-name-save" class="perf-link-btn" type="submit"
             disabled>Save</button>
-    <span id="operator-message" role="status" aria-live="polite"></span>
-    <span id="operator-help">Name or callsign for this radio. Shared with the
-      mesh. No admin password needed. Leave blank and save to clear.</span>
+    <span id="device-name-message" class="form-message" role="status" aria-live="polite"></span>
+    <span id="device-name-help" class="form-help">A name for this radio, shown to
+      the whole mesh. No admin password needed. Leave blank and save to clear.</span>
   </form>
-  <div id="main">
+__ATAK_PACKAGE_FORM__  <div id="main">
     <div id="topo-panel">
       <canvas id="topo" role="img" aria-label="Mesh topology. Node details are available in the Mesh nodes list below."></canvas>
       <div id="loading">LOADING TOPOLOGY…</div>
@@ -1821,38 +1837,38 @@ let PEER_DETAIL_CACHE = {};
 let PEER_LOADING_IDS = new Set();
 let localBusy = false, dataBusy = false;
 let webRetryAt = 0;
-let operatorDirty = false, operatorSaving = false, operatorRevision = 0;
-const operatorForm = document.getElementById('operator-form');
-const operatorInput = document.getElementById('operator-name');
-const operatorSave = document.getElementById('operator-save');
-const operatorMessage = document.getElementById('operator-message');
-operatorInput.addEventListener('input', () => {
-  operatorDirty = true;
-  operatorMessage.textContent = '';
+let deviceNameDirty = false, deviceNameSaving = false, deviceNameRevision = 0;
+const deviceNameForm = document.getElementById('device-name-form');
+const deviceNameInput = document.getElementById('device-name');
+const deviceNameSave = document.getElementById('device-name-save');
+const deviceNameMessage = document.getElementById('device-name-message');
+deviceNameInput.addEventListener('input', () => {
+  deviceNameDirty = true;
+  deviceNameMessage.textContent = '';
 });
-operatorForm.addEventListener('submit', saveOperatorName);
+deviceNameForm.addEventListener('submit', saveDeviceName);
 
-function updateOperatorForm() {
+function updateDeviceNameForm() {
   const self = DATA && DATA.nodes.find(n => n.is_me);
-  operatorInput.disabled = operatorSave.disabled = !self || operatorSaving;
-  if (self && !operatorDirty && !operatorSaving) {
-    operatorInput.value = self.operator || '';
+  deviceNameInput.disabled = deviceNameSave.disabled = !self || deviceNameSaving;
+  if (self && !deviceNameDirty && !deviceNameSaving) {
+    deviceNameInput.value = self.device_name || '';
   }
 }
 
-async function saveOperatorName(event) {
+async function saveDeviceName(event) {
   event.preventDefault();
-  if (operatorSaving || operatorSave.disabled) return;
-  operatorSaving = true;
-  operatorRevision++;
-  updateOperatorForm();
-  operatorMessage.dataset.error = 'false';
-  operatorMessage.textContent = 'Saving…';
+  if (deviceNameSaving || deviceNameSave.disabled) return;
+  deviceNameSaving = true;
+  deviceNameRevision++;
+  updateDeviceNameForm();
+  deviceNameMessage.dataset.error = 'false';
+  deviceNameMessage.textContent = 'Saving…';
   try {
-    const response = await fetch('/api/operator-name', {
+    const response = await fetch('/api/device-name', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({operator_name: operatorInput.value.trim()}),
+      body: JSON.stringify({device_name: deviceNameInput.value.trim()}),
       signal: AbortSignal.timeout(15000),
     });
     const result = await response.json();
@@ -1860,20 +1876,62 @@ async function saveOperatorName(event) {
       throw new Error(result.error || 'Could not save. Please retry.');
     }
     const self = DATA.nodes.find(n => n.is_me);
-    if (self) self.operator = result.operator_name;
-    operatorDirty = false;
-    operatorInput.value = result.operator_name;
+    if (self) self.device_name = result.device_name;
+    deviceNameDirty = false;
+    deviceNameInput.value = result.device_name;
     renderNodeList(DATA.nodes);
-    operatorMessage.textContent = result.operator_name
-      ? 'Saved for this radio.' : 'Operator name cleared.';
+    deviceNameMessage.textContent = result.device_name
+      ? 'Saved for this radio.' : 'Radio Device Name cleared.';
   } catch (error) {
-    operatorDirty = true;
-    operatorMessage.dataset.error = 'true';
-    operatorMessage.textContent = error.message;
+    deviceNameDirty = true;
+    deviceNameMessage.dataset.error = 'true';
+    deviceNameMessage.textContent = error.message;
   } finally {
-    operatorSaving = false;
-    operatorRevision++;
-    updateOperatorForm();
+    deviceNameSaving = false;
+    deviceNameRevision++;
+    updateDeviceNameForm();
+  }
+}
+
+// Only a mesh with OpenTAKServer has this form.
+const packageForm = document.getElementById('atak-package-form');
+if (packageForm) packageForm.addEventListener('submit', generateAtakPackage);
+
+async function generateAtakPackage(event) {
+  event.preventDefault();
+  const input = document.getElementById('atak-callsign');
+  const button = document.getElementById('atak-package-generate');
+  const message = document.getElementById('atak-package-message');
+  if (button.disabled) return;
+  input.disabled = button.disabled = true;
+  message.dataset.error = 'false';
+  message.textContent = 'Making the package…';
+  try {
+    const response = await fetch('/api/atak/package', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({callsign: input.value.trim()}),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) {
+      let error = 'Could not make the package. Please retry.';
+      try { error = (await response.json()).error || error; } catch (ignored) {}
+      throw new Error(error);
+    }
+    const named = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') || '');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = named ? named[1] : 'ATAK.zip';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    message.textContent = `Downloaded ${link.download}. Open it with ATAK, then delete it.`;
+  } catch (error) {
+    message.dataset.error = 'true';
+    message.textContent = error.message;
+  } finally {
+    input.disabled = button.disabled = false;
   }
 }
 
@@ -2049,7 +2107,7 @@ function renderNodeList(nodes) {
     return `<div class="${cls}" data-id="${esc(n.id)}">
       <button type="button" class="node-summary" aria-expanded="${expanded}">
         <span class="node-name" style="${nodeStale ? 'color:var(--muted)' : ''}">${esc(n.hostname)}${thisNodeLabel}${n.state==='SHUTTING_DOWN'?'<span style="color:var(--bad);font-size:var(--small-text);margin-left:4px">OFFLINE</span>':''}</span>
-        ${n.operator ? `<span class="node-ip">Operator: ${esc(n.operator)}
+        ${n.device_name ? `<span class="node-ip">Radio Device Name: ${esc(n.device_name)}
           </span>` : ''}
         <span class="node-ip">${esc(n.ip||'-')} &nbsp; <span style="color:var(--muted)">${esc(n.mac)}</span></span>
         <span class="node-meta">${nodeStale ? offlineBadge : rateBadge+badges.join('')+meta+cpu+battMeta}</span>
@@ -2806,16 +2864,16 @@ async function fetchLocal() {
 
 // ── Data Fetching ─────────────────────────────────────────────────────────────
 async function fetchData() {
-  if (dataBusy || document.hidden || operatorSaving) return;
+  if (dataBusy || document.hidden || deviceNameSaving) return;
   dataBusy = true;
-  const revision = operatorRevision;
+  const revision = deviceNameRevision;
   try {
     const r = await statusFetch('/api/data');
     if (!r.ok) throw new Error(r.status);
     const data = await r.json();
-    if (revision !== operatorRevision) return;
+    if (revision !== deviceNameRevision) return;
     DATA = data;
-    updateOperatorForm();
+    updateDeviceNameForm();
     document.getElementById('status-message').hidden = true;
     document.getElementById('loading').style.display = 'none';
     updateHeader(DATA);
@@ -3141,6 +3199,11 @@ def assemble_admin_status():
         })
     # Stable hostname order keeps ACK rows from moving between polls.
     node_status.sort(key=lambda n: n['hostname'])
+    try:
+        radio_wipe = WipeState(conf=MESH_CONF_FILE).view()
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        print(f'Could not read wipe status: {error}', file=sys.stderr)
+        radio_wipe = {'unavailable': True, 'radios': [], 'orders': [], 'oldest': ''}
 
     # This response includes credentials; callers must authenticate first.
     return {
@@ -3159,7 +3222,7 @@ def assemble_admin_status():
             'mumble':           conf.get('mumble', 'n'),
             'auto_update':      conf.get('auto_update', 'n'),
             'admin_password':   conf.get('admin_password', ''),
-            'operator_name':    conf.get('operator_name', ''),
+            'device_name':      conf.get('device_name', ''),
         },
         'application':  config_application_status(),
         'pending':      pending,
@@ -3167,6 +3230,7 @@ def assemble_admin_status():
         'nodes':        node_status,
         'total_nodes':  len(node_status),
         'active_nodes': sum(1 for n in node_status if n['node_state'] == 'ACTIVE'),
+        'radio_wipe': radio_wipe,
     }
 
 def render_status_page(nonce=None):
@@ -3179,6 +3243,7 @@ def render_status_page(nonce=None):
     html = html.replace('__CSS__',     CSS)
     html = html.replace('__REFRESH__', str(REFRESH_MS))
     html = html.replace('__LOGO_V__',  logo_asset_token())
+    html = html.replace('__ATAK_PACKAGE_FORM__', ATAK_PACKAGE_FORM if tak_package.available() else '')
     return html
 
 
@@ -3583,7 +3648,7 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
         """
         host = self.headers.get('Host', '').lower()
         if (not re.fullmatch(r'manet\.local\.?(?::\d{1,5})?', host) or
-                not atak_local_eud(self.client_address[0]) or
+                not local_eud(self.client_address[0]) or
                 '/api/' in parsed.path or parsed.path.endswith('/logout')):
             return False
         try:
@@ -3707,11 +3772,10 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
             send_file_response(self, logo_file, asset_content_type(logo_file))
             return
 
-        conf       = load_kv_file(MESH_CONF_FILE)
         client_ip  = self.client_address[0]
 
-        # Allow loopback and the configured mesh subnet, without lease checks.
-        if not is_allowed_ip(client_ip, conf):
+        # Allow loopback and this radio's EUD pool, without lease checks.
+        if not is_allowed_ip(client_ip):
             self.send_403()
             return
 
@@ -3812,10 +3876,9 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
             self.wfile.write(b'Not found')
 
     def do_DELETE(self):
-        """Route management deletions through subnet and session checks."""
+        """Route management deletions through EUD pool and session checks."""
         parsed = urlparse(self.path)
-        conf   = load_kv_file(MESH_CONF_FILE)
-        if not is_allowed_ip(self.client_address[0], conf):
+        if not is_allowed_ip(self.client_address[0]):
             self.send_403()
             return
         if self._is_manage_path(parsed.path):
@@ -3833,7 +3896,7 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
                     or path.startswith('/api/admin/')
                     or path.rstrip('/') in (
                         '/api/atak/controller', '/api/atak/release',
-                        '/api/operator-name'))
+                        '/api/device-name'))
         # One writer at a time; reject contention without blocking a worker.
         if changing and not MANAGEMENT_WRITE.acquire(blocking=False):
             self.send_busy('Another management change is running; retry when it finishes')
@@ -3847,11 +3910,8 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
                 STATUS_CACHE.invalidate()
                 MANAGEMENT_WRITE.release()
 
-    def allow_local_json_write(self):
-        """Admit bounded same-origin JSON writes from this radio's EUD pool."""
-        if not atak_local_eud(self.client_address[0]):
-            self.send_json({'error': 'Connect to this radio as an EUD'}, status=403)
-            return False
+    def allow_same_origin_json(self):
+        """Admit bounded JSON writes from this origin."""
         # JSON requires a browser preflight across origins; no CORS permission
         # is offered here. Also reject explicit foreign Origin/Referer headers.
         if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
@@ -3875,24 +3935,51 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
             return False
         return True
 
-    def post_operator_name(self):
+    def allow_local_json_write(self):
+        """Admit bounded same-origin JSON writes from this radio's EUD pool."""
+        if not local_eud(self.client_address[0]):
+            self.send_json({'error': 'Connect to this radio as an EUD'}, status=403)
+            return False
+        return self.allow_same_origin_json()
+
+    def post_radio_wipe(self, body):
+        """Require the selected certificate and exact typed radio name."""
+        if not self.allow_same_origin_json():
+            return
+        try:
+            request = json.loads(body)
+            if not isinstance(request, dict) or set(request) != {'fingerprint', 'name', 'replace_oldest'}:
+                raise ValueError('Choose a radio and confirm its name')
+            WipeState(conf=MESH_CONF_FILE).issue(
+                request['fingerprint'], request['name'], request['replace_oldest'])
+        except (AdminError, ValueError) as error:
+            self.send_json({'error': str(error)}, status=400)
+            return
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f'Radio wipe request needs attention: {error}', file=sys.stderr)
+            self.send_json({'error': 'Could not finish applying the wipe order. Check the order list.'}, status=503)
+            return
+        self.send_json({'ok': True}, status=202)
+
+    def post_device_name(self):
         """Save only this radio's display label without an admin session."""
         if not self.allow_local_json_write():
             return
         try:
             request = json.loads(self.read_body())
-            if not isinstance(request, dict) or set(request) != {'operator_name'}:
-                raise ValueError('Provide only an operator name')
+            if not isinstance(request, dict) or set(request) != {'device_name'}:
+                raise ValueError('Provide only a Radio Device Name')
             ok, why = validate_config(request, local=True)
             if not ok:
-                raise ValueError(why)
+                # Name the field as the page does, not by its config key.
+                raise ValueError('Radio Device Name ' + why.removeprefix('device_name: '))
             apply_local_to_conf(request, MESH_CONF_FILE)
             self.send_json({'ok': True,
-                            'operator_name': request['operator_name']})
+                            'device_name': request['device_name']})
         except (ValueError, TypeError) as error:
             self.send_json({'error': str(error)}, status=400)
         except OSError:
-            self.send_json({'error': 'Operator name could not be saved'},
+            self.send_json({'error': 'Radio Device Name could not be saved'},
                            status=503)
 
     def post_atak_controller(self, conf, *, release=False):
@@ -3933,13 +4020,50 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
         except OSError:
             self.send_json({'error': 'ATAK choice could not be saved'}, status=503)
 
+    def post_atak_package(self):
+        """Issue an ATAK connection package to a phone on this radio's EUD pool."""
+        if not self.allow_local_json_write():
+            return
+        if not tak_package.available():
+            self.send_json({'error': 'This mesh has no TAK server'}, status=409)
+            return
+        if not TAK_PACKAGE_BUILD.acquire(blocking=False):
+            self.send_busy('Another package is being made; retry when it finishes')
+            return
+        try:
+            request = json.loads(self.read_body())
+            if not isinstance(request, dict) or set(request) != {'callsign'}:
+                raise ValueError('Provide only a callsign')
+            filename, data = tak_package.build_package(request['callsign'])
+        except tak_package.peer.PeerError as error:
+            print(f'ATAK package refused: {error}', file=sys.stderr)
+            self.send_json({'error': 'This radio cannot issue ATAK certificates'}, status=503)
+            return
+        except (ValueError, TypeError) as error:
+            self.send_json({'error': str(error)}, status=400)
+            return
+        except OSError as error:
+            print(f'ATAK package failed: {error}', file=sys.stderr)
+            self.send_json({'error': 'This radio cannot issue ATAK certificates'}, status=503)
+            return
+        finally:
+            TAK_PACKAGE_BUILD.release()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/zip')
+        self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+        self.send_header('Content-Length', str(len(data)))
+        # The package holds a private key.
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
     def _do_POST(self):
         """Route login, local public choices and authenticated configuration."""
         conf      = load_kv_file(MESH_CONF_FILE)
         client_ip = self.client_address[0]
         parsed    = urlparse(self.path)
 
-        if not is_allowed_ip(client_ip, conf):
+        if not is_allowed_ip(client_ip):
             self.send_403()
             return
 
@@ -3948,11 +4072,14 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
             return
 
         path      = parsed.path.rstrip('/') or '/'
-        if path == '/api/operator-name':
-            self.post_operator_name()
+        if path == '/api/device-name':
+            self.post_device_name()
             return
         if path in ('/api/atak/controller', '/api/atak/release'):
             self.post_atak_controller(conf, release=path == '/api/atak/release')
+            return
+        if path == '/api/atak/package':
+            self.post_atak_package()
             return
         # Bounded body reads also apply to login and config API requests.
         body = self.read_body() or b'{}'
@@ -3981,7 +4108,9 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
             self.send_401_json()
             return
 
-        if path == '/api/admin/stage':
+        if path == '/api/admin/radio-wipe':
+            self.post_radio_wipe(body)
+        elif path == '/api/admin/stage':
             try:
                 req    = json.loads(body)
                 config = req.get('config', {})
@@ -3995,23 +4124,31 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
                 # Validate actual changes; untouched fields need not pass
                 # current validation when editing an unrelated setting.
                 config = submitted_changes(config, conf)
-                ok, why = validate_config(config, current=conf, local=True) if config else (True, '')
+                mesh_cfg = strip_local_keys(config)
+                local_cfg = {key: value for key, value in config.items() if key in LOCAL_KEYS}
+                ok, why = validate_eud_mode(local_cfg, conf)
                 if not ok:
                     self.send_json({'ok': False, 'error': why}, 400)
                     return
+                for settings, local_only in ((mesh_cfg, False), (local_cfg, True)):
+                    if settings:
+                        ok, why = validate_config(settings, current=conf, local=local_only)
+                        if not ok:
+                            self.send_json({'ok': False, 'error': why}, 400)
+                            return
                 # Check mesh clock readiness before any local side effects
                 # when a form also contains changes for the whole mesh.
-                if mesh_changes(config, conf):
+                if mesh_cfg:
                     require_clock()
+                epoch = None
+                if 'lan_ap_ssid' in mesh_cfg:
+                    epoch = EudSsid(MESH_CONF_FILE).next_epoch(parse_registry(REGISTRY_FILE).values())
 
                 applied_local = local_changes(config, conf)
                 if applied_local:
                     apply_local_settings(applied_local, MESH_CONF_FILE)
 
-                # AP and EUD settings stay local and apply immediately.
-                # Only mesh settings enter the authenticated Alfred package.
-                mesh_cfg = strip_local_keys(config)
-                if not mesh_changes(config, conf):
+                if not mesh_cfg:
                     self.send_json({
                         'ok': True,
                         'local_only': True,
@@ -4041,6 +4178,8 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
                     'dangerous':  dangerous,
                     'config':     mesh_cfg,
                 }
+                if epoch is not None:
+                    pkg['eud_ssid_epoch'] = epoch
                 if not broadcast_config_package(pkg):
                     self.send_json({'ok': False, 'error': 'Cannot publish an authenticated admin change. Check the admin password and node setup log.'})
                     return
@@ -4143,7 +4282,14 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
 
 class ThreadedServer(BoundedHTTPServer):
     """Use the shared bounded worker pool for concurrent HTTP clients."""
-    pass
+    next_issuer_check = 0
+
+    def service_actions(self):
+        """Use the HTTP server's idle tick to learn issuers on the TAK host."""
+        now = time.monotonic()
+        if now >= self.next_issuer_check:
+            self.next_issuer_check = now + 5
+            manet_ots_trust.fetcher.kick()
 
 if __name__ == '__main__':
     import argparse

@@ -44,7 +44,9 @@ def restart_configured(roles=None, only=None):
             raise ValueError('Invalid desired radio state')
     except FileNotFoundError:
         desired = {}
+    from manet_ap_mesh import borrowed_radio
     interfaces = configured(roles)
+    interfaces.pop(borrowed_radio()[0], None)
     if only is not None and set(only) - interfaces.keys():
         raise ValueError('Requested interface has no configured mesh supplicant')
     errors = []

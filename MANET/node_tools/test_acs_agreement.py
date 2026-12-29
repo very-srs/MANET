@@ -205,7 +205,7 @@ class RuntimeTests(AcsHarness):
         self.assertEqual(self.runner.state['protocol']['phase'], 'attempted')
         self.assertFalse(self.runner.status(plan['activate_at'] + 1)['ready'])
         self.assertEqual(self.runner.state['hold_until'], self.elapsed + p.RECOVERY_SECONDS)
-        self.assertIn('iw dev wlan0 switch freq 2462 HT20 beacons 5', (self.root / 'commands').read_text())
+        self.assertIn('iw dev wlan0 switch freq 2462 HT20 beacons 10', (self.root / 'commands').read_text())
 
     def test_five_ghz_csa_preserves_mesh_width_settings(self):
         from manet_ap_mesh import Transition
@@ -217,7 +217,7 @@ class RuntimeTests(AcsHarness):
         self.runner.apply({'5': 5220})
         self.assertEqual(config.read_text(), original.replace(
             'frequency=5805', 'frequency=5220'))
-        self.assertIn('iw dev wlan1 switch freq 5220 HT20 beacons 5',
+        self.assertIn('iw dev wlan1 switch freq 5220 HT20 beacons 10',
                       (self.root / 'commands').read_text())
 
     def test_preference_streak_survives_ticks_and_same_boot_reload(self):

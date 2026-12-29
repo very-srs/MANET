@@ -6,6 +6,7 @@ IFACE="${1:-}"
 [ -n "$IFACE" ] || exit 0
 [ "$IFACE" != "$(cat "${MANET_IFACE_STATE_DIR:-/var/lib}/wifi_uplink_if" 2>/dev/null)" ] || exit 0
 [ "$IFACE" != manetap ] || exit 0
+"${MANET_TOOLS_DIR:-$(dirname "$0")}/manet-ap-guard.sh" "$IFACE" || exit 0
 [ -e "/sys/class/net/$IFACE" ] || exit 0
 
 /usr/local/bin/unblock-wifi-rfkill.sh 2>/dev/null || true
@@ -22,12 +23,6 @@ case "$driver" in
         exit 0
         ;;
 esac
-
-# AP candidates may rejoin mesh after a wired EUD connects. Active roles win.
-AP_IF="$(cat /var/lib/ap_interface 2>/dev/null)"
-if [ "$IFACE" = "$AP_IF" ] && ! grep -Fxq "$IFACE" /var/lib/mesh_if 2>/dev/null; then
-    exit 0
-fi
 
 iw dev "$IFACE" info 2>/dev/null | grep -q 'type mesh point' && exit 0
 

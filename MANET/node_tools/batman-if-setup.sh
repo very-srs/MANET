@@ -38,19 +38,18 @@ refresh_interfaces() {
     HALOW_INTERFACES=""
     NONMESH_INTERFACES=""
 
-    # Exclude the AP from mesh discovery to avoid a competing supplicant.
-    # A mesh join can fail with -95 and deinitialize the AP while hostapd stays
-    # active. Before radio-setup writes role files, /var/lib/ap_interface is
-    # the only AP ownership record.
-    local AP_IFACE
-    AP_IFACE="$(cat /var/lib/ap_interface 2>/dev/null || true)"
+    # A borrowed radio may still have a configured mesh role. The channel
+    # lock serializes this snapshot against hostapd's ownership handoff.
+    local roles="${MANET_IFACE_STATE_DIR:-/var/lib}" dedicated borrowed
+    dedicated="$(cat "$roles/ap_interface" 2>/dev/null || true)"
+    borrowed="$(borrowed_eud_ap)"
 
     # Prefer radio-setup role files. A disabled Morse USB device can still
     # create a netdev that times out on link-up.
-    if [ -f /var/lib/mesh_if ]; then
+    if [ -f "$roles/mesh_if" ]; then
         # Wait for role interfaces in sysfs because drivers can be slow at boot.
         local all_ifaces
-        all_ifaces="$(cat /var/lib/mesh_if /var/lib/halow_if /var/lib/no_mesh_if 2>/dev/null | tr '\n' ' ')"
+        all_ifaces="$(cat "$roles/mesh_if" "$roles/halow_if" "$roles/no_mesh_if" 2>/dev/null | tr '\n' ' ')"
         for WLAN in $all_ifaces; do
             for i in $(seq 1 10); do
                 [ -d "/sys/class/net/$WLAN" ] && break
@@ -62,13 +61,14 @@ refresh_interfaces() {
             done
         done
 
-        for WLAN in $(cat /var/lib/mesh_if 2>/dev/null); do
+        for WLAN in $(cat "$roles/mesh_if" 2>/dev/null); do
+            [ "$WLAN" != "$dedicated" ] && [ "$WLAN" != "$borrowed" ] || continue
             [ -d "/sys/class/net/$WLAN" ] && STANDARD_MESH_INTERFACES+="$WLAN "
         done
-        for WLAN in $(cat /var/lib/halow_if 2>/dev/null); do
+        for WLAN in $(cat "$roles/halow_if" 2>/dev/null); do
             [ -d "/sys/class/net/$WLAN" ] && HALOW_INTERFACES+="$WLAN "
         done
-        for WLAN in $(cat /var/lib/no_mesh_if 2>/dev/null); do
+        for WLAN in $(cat "$roles/no_mesh_if" 2>/dev/null); do
             [ -d "/sys/class/net/$WLAN" ] && NONMESH_INTERFACES+="$WLAN "
         done
 
@@ -85,7 +85,7 @@ refresh_interfaces() {
     for WLAN in $WLAN_INTERFACES; do
         is_builtin_wifi_uplink_iface "$WLAN" && continue
         [ "$WLAN" != manetap ] || continue
-        if [ -n "$AP_IFACE" ] && [ "$WLAN" = "$AP_IFACE" ]; then
+        if [ "$WLAN" = "$dedicated" ] || [ "$WLAN" = "$borrowed" ]; then
             NONMESH_INTERFACES+="$WLAN "
         elif is_halow "$WLAN"; then
             HALOW_INTERFACES+="$WLAN "

@@ -96,9 +96,11 @@ class EnforcementTests(unittest.TestCase):
         """Run static channel enforcement with isolated roles and configs."""
         source = (TOOLS / 'node-manager-static.sh').read_text()
         source += (TOOLS / 'mesh-acs-common.sh').read_text()
+        source += (TOOLS / 'manet-common.sh').read_text()
         header = re.search(r'^STATIC_CHANNELS=.*?^CHANNEL_LOCK_FILE=.*?\n', source, re.M | re.S)[0]
         functions = ''.join(re.search(rf'^{name}\(\) \{{\n.*?^\}}\n', source, re.M | re.S)[0]
-                            for name in ('get_current_freq', 'load_mesh_wpa_confs',
+                            for name in ('borrowed_eud_ap', 'active_mesh_role',
+                                         'get_current_freq', 'load_mesh_wpa_confs',
                                          'ensure_static_iface_channel', 'load_static_plan',
                                          'ensure_static_channels', 'reconcile_rx_policy'))
 
@@ -109,7 +111,7 @@ class EnforcementTests(unittest.TestCase):
                    MANET_STATIC_CHANNELS_TOOL=str(TOOLS / 'manet_static_channels.py'),
                    MANET_ACS_LOCK_FILE=str(self.lock), MANET_WPA_DIR=str(self.wpa),
                    MANET_BGOBS_HELPER=str(self.rx_helper), TEST_RX_CALLS=str(self.rx_calls),
-                   MANET_IFACE_STATE_DIR=str(self.root))
+                   MANET_IFACE_STATE_DIR=str(self.root), MANET_ACS_RUN_DIR=str(self.root))
         return subprocess.run(['bash', '-c', prefix + header + functions + 'ensure_static_channels\n'],
                               env=env, capture_output=True, text=True, timeout=10)
 

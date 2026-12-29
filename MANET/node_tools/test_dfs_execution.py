@@ -220,9 +220,13 @@ class DfsCsaTests(unittest.TestCase):
                     patch.object(runtime,'background_hold_path',return_value=hold), \
                     patch.object(runtime.dfs,'guardian_ready',return_value=True), \
                     patch.object(runtime.dfs,'external_owner'), \
-                    patch.object(runtime.dfs,'switch_dfs') as switch:
+                    patch('manet_ap_mesh.pause_mesh_ap',
+                          side_effect=lambda iface: calls.append(['pause', iface])), \
+                    patch.object(runtime.dfs, 'switch_dfs',
+                                 side_effect=lambda *a: calls.append(list(a))):
                 runner.apply({'5':5260})
-                switch.assert_called_once_with('mesh5',5260)
+                self.assertLess(calls.index(['pause', 'mesh5']),
+                                calls.index(['mesh5', 5260]))
             self.assertFalse(any('reconfigure' in c or 'restart' in c for c in calls))
             self.assertIn('frequency=5260',config.read_text())
             hold.write_text(json.dumps(dict(main_active=False)))

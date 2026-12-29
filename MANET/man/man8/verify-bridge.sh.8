@@ -19,8 +19,10 @@ Warnings can be normal, such as an absent wired user device or a HaLow
 interface still initializing.
 .Sh FILES
 .Bl -tag -width Ds
-.It Pa /var/lib/ap_interface , /var/lib/mesh_if , /var/lib/halow_if
-Configured access-point and mesh interfaces.
+.It Pa /run/manet-eud-ap/interface , /run/manet-eud-ap/borrowed
+Runtime access-point interface and any borrowed mesh radio.
+.It Pa /var/lib/mesh_if , /var/lib/halow_if
+Configured mesh interfaces.
 .It Pa /etc/dnsmasq.d/mesh-eud.conf
 Bridge DHCP configuration.
 .It Pa /var/run/ethernet_detection_state

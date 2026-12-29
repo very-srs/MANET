@@ -33,7 +33,11 @@ def prepare_config(path):
             # Keep HE/VHT enabled, limiting only the operating channel width.
             body = re.sub(r'^[ \t]*ht40[ \t]*=[^\n]*\n', '', body,
                           flags=re.M)
-            for key, value in (('max_oper_chwidth', 0), ('disable_ht40', 1)):
+            settings = {'max_oper_chwidth': 0, 'disable_ht40': 1}
+            # A concurrent hotspot must use the same beacon interval.
+            if re.search(r'^\s*frequency\s*=\s*5\d{3}\b', body, re.M):
+                settings['beacon_int'] = 100
+            for key, value in settings.items():
                 body, count = re.subn(
                     rf'^[ \t]*{key}[ \t]*=[^\n]*$',
                     f'    {key}={value}', body, flags=re.M)

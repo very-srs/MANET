@@ -18,7 +18,7 @@ UDP 4349**, and leave **Default Mesh SA ON**. Radio has no GPS receiver? Keep
 **Android location ON** so the phone supplies the position. Follow the
 [location setup](location.md#user-set-up-your-atak-phone).
 
-Wi-Fi access depends on how this radio was configured by some nerd. If it is not serving an access point, use Ethernet.
+When the radio turns off its phone hotspot, use Ethernet.
 
 Remember not to go to the dealership nearest the base and finance a Camaro as an E3.
 ## User
@@ -31,9 +31,15 @@ An end-user device, or **EUD**, is the phone or computer attached to a radio. To
 |---|---|
 | Wired | Ethernet connects a client, or becomes an uplink if connected to an internet router. |
 | Wireless | A local access point serves phones and computers. |
-| Auto | The role depends on Ethernet detection. A wired EUD disables the WiFi AP and that 5ghz interface rejoins the mesh.
+| Auto | A wired device takes priority. With automatic channel selection enabled, the hotspot serves only while the radio is a gateway. |
 
-With automatic channel selection enabled, Auto serves an AP when the radio is a gateway.  If you need a dedicated wireless client connection, select wireless EUD mode when configuring the radio. Wired is needed to get the full benefit of the radio's features.
+The hotspot uses dedicated Wi-Fi when available. Otherwise it shares the 5 GHz
+mesh radio and its channel, and that radio stays in the mesh. Phones may drop
+for a few seconds when the mesh changes channel or restarts, then reconnect by
+themselves. The hotspot is off while the 5 GHz mesh is off or waiting for a
+radar check. A radio with no 5 GHz mesh lends another mesh Wi-Fi radio to the
+hotspot and takes it back when the hotspot turns off. You can change the
+connection mode in [Node config](settings.md).
 
 ### Open the local dashboard
 
@@ -72,7 +78,7 @@ subnet per radio. The [address-selection explanation](overview.md#developer-addr
 covers how a radio chooses the block and what happens after an overlap.
 
 `ethernet-autodetect.sh` classifies Ethernet as an uplink when DHCP traffic, switch traffic, or external RAs are heard.  The absence of
-such traffic determines that this is an EUD. Dispatcher hooks and the AP/mesh role helpers reconcile bridge membership, addressing, gateway advertisement, and access-point ownership. The AP's mesh role is preserved in configs for its possible return to mesh operation.
+such traffic determines that this is an EUD. Dispatcher hooks and the AP/mesh role helpers reconcile bridge membership, addressing, gateway advertisement, and access-point ownership. Without a dedicated AP radio, hostapd runs on `manetap`, a second interface on the 5 GHz mesh radio. A node without a 5 GHz mesh role borrows a mesh radio instead: the mover preserves its mesh assignments and uses a boot-local marker to exclude it from active mesh operations.
 
 ### From a client connection to a mesh packet
 
@@ -97,9 +103,8 @@ ownership.
 ### Management and discovery boundaries
 
 `mesh-status.py` serves public status and authenticated management on port 80.
-The application admits localhost and the configured mesh/EUD subnet.
-Nftables narrows this to localhost and this node's DHCP pool. Authentication
-does not bypass that network boundary.
+The application and nftables both admit only localhost and this node's DHCP
+pool. Authentication does not bypass that network boundary.
 
 `manet-dhcp-isolation.py` keeps DHCP and local discovery protocols from spreading over the mesh. `manet.local` resolves to the local EUD gateway address, independently of elected service VIPs. Discovery confinement must preserve intentional mesh transports such as voice and ATAK.
 
@@ -116,14 +121,15 @@ HTTP access is also checked independently of name resolution. Both local
 and remote packets can arrive on `br0`, so accepting every request on that
 interface would expose management to other radios' clients. The firewall
 instead permits localhost and source addresses in this node's DHCP pool.
-Application checks also require localhost or the mesh/EUD subnet. This is an
+The application checks the same pool on every request, which covers the time
+before the firewall rule exists, such as early boot. This is an
 address-pool rule, not proof of a particular lease or a cryptographic client
 identity. Authentication then decides whether an admitted client may use
 management actions. 
 
 ### AP ownership during ACS
 
-With `acs=y` and Auto EUD mode, an Ethernet gateway can serve the AP while its other radios keep mesh connectivity. The AP candidate's stored mesh configuration follows the agreed channel plan. When the uplink is removed, it returns to mesh operation. Gateways do not perform Wi-Fi tourguide excursions.
+With `acs=y` and Auto EUD mode, a gateway can serve the AP. On `manetap` the AP follows every channel move of the 5 GHz mesh, and the mesh stays attached to `bat0`. Before a move to a radar channel hostapd stops, and it starts again on the cleared channel. A radar report stops it together with the mesh. If the AP borrows a mesh radio instead, its stored mesh configuration follows the agreed channel plan. Losing gateway status turns the AP off and returns a borrowed radio to mesh operation. Gateways do not perform Wi-Fi tourguide excursions.
 
 
 ### ATAK boundary
@@ -131,7 +137,7 @@ With `acs=y` and Auto EUD mode, an Ethernet gateway can serve the AP while its o
 `manet-atak.service` is enabled by default. `atak=n` explicitly opts out. Admission independently verifies wired `end0` or the active AP's forwarding
 br0 path. A MAC must be learned exclusively on that local EUD port and resolved
 on br0. Simultaneous bat0 learning fails. The explicit firewall allow-list uses
-`end0` and the AP role name, requiring an ATAK restart after AP renaming. SA
+`end0` and the runtime AP interface name. Interface changes queue an ATAK restart. SA
 leases form a bounded per-phone table with one controller. Controller choice
 uses present manual preference, sole wired phone, present current controller,
 then stable random selection. The password-free controller POST checks the local

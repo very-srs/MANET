@@ -82,7 +82,6 @@ MANUAL_MAX_OFFSET_M = 200
 HELD_MARKER_REFRESH_S = 60
 DEFAULT_PHONE_LIMIT = 8
 MAX_PHONE_LIMIT = 253
-AP_ROLE = '/var/lib/ap_interface'
 HOSTAPD_CONF = '/etc/hostapd/hostapd.conf'
 
 
@@ -244,10 +243,11 @@ def payload(protocol, field):
     return {'payload': {'protocol': protocol, 'field': field}}
 
 
-def atak_ap_interface(path=AP_ROLE):
-    """Read the shared AP role, accepting only a literal Linux interface name."""
+def atak_ap_interface(path=None):
+    """Read the prepared runtime AP identity, accepting a literal interface name."""
+    from manet_ap_mesh import active_ap
     try:
-        name = Path(path).read_text().strip()
+        name = active_ap() if path is None else Path(path).read_text().strip()
     except FileNotFoundError:
         return None
     if not name:
@@ -850,11 +850,13 @@ class LinuxGuard:
     changes. The kernel firewall remains the packet-level enforcement boundary.
     """
     def __init__(self, config, runner=subprocess.run, sysnet='/sys/class/net', run='/run',
-                 ap_role=AP_ROLE, hostapd_conf=HOSTAPD_CONF, proc='/proc'):
+                 ap_role=None, hostapd_conf=HOSTAPD_CONF, proc='/proc'):
         """Start with no verified path and injectable snapshot commands."""
         self.config, self.runner = config, runner
         self.sysnet, self.run = Path(sysnet), Path(run)
-        self.ap_role, self.hostapd_conf, self.proc = Path(ap_role), Path(hostapd_conf), Path(proc)
+        from manet_ap_mesh import ACTIVE_AP
+        self.ap_role = Path(ap_role) if ap_role else self.run / ACTIVE_AP
+        self.hostapd_conf, self.proc = Path(hostapd_conf), Path(proc)
         self.reason = 'not checked'
         self.events = None
         self.cached = None

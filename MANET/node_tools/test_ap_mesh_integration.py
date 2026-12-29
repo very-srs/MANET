@@ -25,53 +25,59 @@ class EntryPointTests(unittest.TestCase):
         return subprocess.run(['bash', '-c', source], capture_output=True, text=True,
                               env=dict(os.environ, **env), timeout=10)
 
-    def test_setup_records_original_band_and_resets_previous_selection(self):
+    def test_setup_records_only_a_dedicated_ap_and_leaves_mesh_roles(self):
         source = (TOOLS / 'radio-setup.sh').read_text().split(
-            '# === AP INTERFACE SELECTION', 1)[1].split(
+            '# Record only a dedicated non-mesh AP', 1)[1].split(
             '# === CLEANUP STALE PER-INTERFACE SERVICES', 1)[0]
-        source = source[source.index('AP_INTERFACE=""'):].replace('/var/lib', str(self.root))
-        for band in ('2.4', '5', ''):
-            with self.subTest(band=band):
-                for name in ('mesh_if', 'mesh_24_if', 'mesh_5_if', 'no_mesh_if'):
-                    (self.root / name).write_text('')
-                if band:
-                    (self.root / 'mesh_if').write_text('candidate\n')
-                    role = 'mesh_24_if' if band == '2.4' else 'mesh_5_if'
-                    (self.root / role).write_text('candidate\n')
-                else:
-                    (self.root / 'no_mesh_if').write_text('candidate\n')
-                result = self.shell('eud=auto\niw() { echo "wiphy 0 5180"; }\n' + source)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual((self.root / 'ap_interface').read_text().strip(), 'candidate')
-                self.assertEqual((self.root / 'ap_mesh_band').read_text().strip(), band)
-                self.assertEqual((self.root / 'mesh_if').read_text(), '')
-        self.assertEqual(self.shell('eud=wired\n' + source).returncode, 0)
-        self.assertEqual((self.root / 'ap_interface').read_text(), '')
-        self.assertEqual((self.root / 'ap_mesh_band').read_text(), '')
+        source = source.replace('/var/lib', str(self.root))
+        for eud in ('wired', 'wireless', 'auto'):
+            for band in ('2.4', '5', ''):
+                with self.subTest(eud=eud, band=band):
+                    for name in ('mesh_if', 'mesh_24_if', 'mesh_5_if', 'no_mesh_if'):
+                        (self.root / name).write_text('')
+                    if band:
+                        (self.root / 'mesh_if').write_text('candidate\n')
+                        role = 'mesh_24_if' if band == '2.4' else 'mesh_5_if'
+                        (self.root / role).write_text('candidate\n')
+                    else:
+                        (self.root / 'no_mesh_if').write_text('candidate\n')
+                    result = self.shell(f'eud={eud}\n' + source)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((self.root / 'ap_interface').read_text().strip(),
+                                     '' if band else 'candidate')
+                    self.assertEqual((self.root / 'mesh_if').read_text(), 'candidate\n' if band else '')
 
-    def test_supplicant_guard_requires_mesh_membership_and_released_hostapd(self):
-        (self.root / 'ap_interface').write_text('wlan1\n')
+    def test_supplicant_guard_fences_a_dedicated_or_borrowed_radio(self):
+        run = self.root / 'run'
+        (run / 'manet-eud-ap').mkdir(parents=True)
         source = (TOOLS / 'manet-ap-guard.sh').read_text()
-        for membership, running, allowed in [('', False, False), ('wlan1\n', False, True),
-                                               ('wlan1\n', True, False)]:
-            with self.subTest(membership=membership, running=running):
-                (self.root / 'mesh_if').write_text(membership)
-                body = f'systemctl() {{ return {0 if running else 3}; }}\nset -- wlan1\n' + source
-                result = self.shell(body, MANET_IFACE_STATE_DIR=str(self.root))
-                self.assertEqual(result.returncode == 0, allowed)
+        for dedicated, borrowed, allowed in [('', '', True), ('wlan1\n', '', False),
+                                             ('', 'wlan1 5\n', False), ('wlan3\n', 'wlan0 2.4\n', True)]:
+            with self.subTest(dedicated=dedicated, borrowed=borrowed):
+                (self.root / 'ap_interface').write_text(dedicated)
+                (run / 'manet-eud-ap/borrowed').write_text(borrowed)
+                result = self.shell('set -- wlan1\n' + source, MANET_IFACE_STATE_DIR=str(self.root),
+                                    MANET_ACS_RUN_DIR=str(run))
+                self.assertEqual(result.returncode == 0, allowed, result.stderr)
 
-    def test_batman_classifies_returned_candidate_by_active_role(self):
+    def test_batman_skips_only_a_borrowed_mesh_radio(self):
         source = (TOOLS / 'batman-if-setup.sh').read_text()
+        common = (TOOLS / 'manet-common.sh').read_text()
+        helper = re.search(r'^borrowed_eud_ap\(\) \{.*?^\}', common, re.M | re.S)[0]
         function = re.search(r'^refresh_interfaces\(\) \{.*?^\}', source, re.M | re.S)[0]
         function = function.replace('/var/lib', str(self.root)).replace('/sys/class/net', str(self.root))
-        (self.root / 'ap_interface').write_text('wlan1\n')
+        run = self.root / 'run'
+        (run / 'manet-eud-ap').mkdir(parents=True)
+        (self.root / 'mesh_if').write_text('wlan1\n')
         (self.root / 'wlan1').mkdir()
-        for members in ('wlan1\n', ''):
-            (self.root / 'mesh_if').write_text(members)
-            result = self.shell('iw() { exit 99; }\n' + function +
-                                '\nrefresh_interfaces\necho "mesh=$STANDARD_MESH_INTERFACES"')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines()[-1].strip(), 'mesh=' + members.strip())
+        for borrowed, members in (('', 'wlan1'), ('wlan1 5\n', '')):
+            with self.subTest(borrowed=borrowed):
+                (run / 'manet-eud-ap/borrowed').write_text(borrowed)
+                result = self.shell('iw() { exit 99; }\n' + helper + '\n' + function +
+                                    '\nrefresh_interfaces\necho "mesh=$STANDARD_MESH_INTERFACES"',
+                                    MANET_ACS_RUN_DIR=str(run))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1].strip(), 'mesh=' + members)
 
     def test_degraded_end0_with_carrier_does_not_trigger_unplug_cleanup(self):
         for directory in ('var/run', 'sys/class/net/end0'):

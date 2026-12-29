@@ -453,6 +453,28 @@ class FirmwareTests(unittest.TestCase):
                 self.assertFalse(self.tool.owner.exists())
         self.gate.assert_not_called()
 
+    def test_mt7915_card_swap_removes_only_mt7916_overrides(self):
+        self.assertTrue(self.tool.run()[0])
+        self.assert_patched()
+        self.gate.reset_mock()
+        # Both primary chips use mt7915e. A 7915 may also expose a 7916 HIF.
+        (self.primary / 'device').write_text('0x7915\n')
+        self.make_pci('0000:01:00.1', '0x7916', 'mt7915e_hif', with_phy=False)
+        files = [self.tool.updates / n.replace('7916', '7915') for n in fw.NAMES]
+        for path in files:
+            path.write_bytes(b'admin MT7915')
+        for mode in ('boot', 'apply', 'rearm'):
+            with self.subTest(mode=mode):
+                ok, message = self.tool.run(mode)
+                self.assertTrue(ok, message)
+                self.assertIn('no MT7916 primary PCI function', message)
+                self.assert_stock()
+                self.assertFalse(self.tool.pending.exists())
+                self.assertFalse(self.tool.owner.exists())
+                for path in files:
+                    self.assertEqual(path.read_bytes(), b'admin MT7915')
+        self.gate.assert_not_called()
+
     def test_secondary_only_and_wrong_vendor_count_as_absent(self):
         shutil.rmtree(self.primary)
         auxiliary = self.make_pci('0000:01:00.0', '0x790a', 'mt7915e_hif')

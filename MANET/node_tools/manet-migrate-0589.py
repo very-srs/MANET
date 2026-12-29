@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Bring the radio roles and settings of releases before 0.589 up to date.
+
+Before 0.589 a hotspot without a radio of its own took the 5 GHz radio out of
+the mesh, and setup recorded that radio as the hotspot's. Now the hotspot
+shares it, and only a radio outside the mesh is recorded. An update keeps the
+role files, so the recorded radio would stay out of the mesh.
+Remove this helper together with its block in manet-update-oneshot.sh.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from manet_config_io import atomic_write
+
+IFACE = re.compile(r'wlan\d+')
+SHARED = 'manetap'
+
+
+class Migration:
+    """Rewrite the files that radio-setup.sh derives from the radio roles."""
+
+    def __init__(self, root=Path('/')):
+        self.root = Path(root)
+        self.roles = self.root / 'var/lib'
+
+    def run(self, *args):
+        """Run a bounded command and fail the update on errors."""
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60).stdout
+
+    def role(self, name):
+        """Read one role file, empty when it does not exist."""
+        path = self.roles / name
+        return path.read_text().strip() if path.exists() else ''
+
+    def legacy(self):
+        """Return the hotspot's own radio and the mesh radio it had taken."""
+        saved = self.roles / 'wifi-uplink-restore.json'
+        before = json.loads(saved.read_text()) if saved.exists() else {}
+        # An active uplink replaced the live roles and saved the original ones.
+        spare = before.get('no_mesh_if', self.role('no_mesh_if')).split()
+        dedicated = next((name for name in spare if name != SHARED), '')
+        others = {dedicated, *self.role('halow_if').split()}
+        # A saved uplink can have moved the hotspot to a second radio.
+        taken = [name for name in dict.fromkeys(
+            (before.get('ap_interface', ''), self.role('ap_interface')))
+            if IFACE.fullmatch(name) and name not in others]
+        return dedicated, taken
+
+    def boot_files(self, iface):
+        """Let networkd, the supplicant and batman-adv start this mesh radio."""
+        mac = (self.root / 'sys/class/net' / iface / 'address').read_text().strip()
+        atomic_write(self.root / f'etc/systemd/network/30-{iface}.network',
+                     f'[Match]\nMACAddress={mac}\n\n[Network]\n\n[Link]\n'
+                     'RequiredForOnline=no\nMTUBytes=1532\n', mode=0o644)
+        unit = self.root / 'etc/systemd/system/batman-enslave.service'
+        lines = []
+        for line in unit.read_text().splitlines():
+            key, _, value = line.partition('=')
+            wanted = {'After': (f'sys-subsystem-net-devices-{iface}.device',
+                                f'wpa_supplicant@{iface}.service'),
+                      'Wants': (f'wpa_supplicant@{iface}.service',)}.get(key, ())
+            lines.append(' '.join([line.rstrip(), *(name for name in wanted if name not in value.split())]))
+        atomic_write(unit, '\n'.join(lines) + '\n', mode=0o644)
+
+    def roles_to_mesh(self):
+        """Return a mesh radio that the hotspot had to itself."""
+        dedicated, taken = self.legacy()
+        if not taken and self.role('ap_interface') == dedicated:
+            (self.roles / 'ap_mesh_band').unlink(missing_ok=True)
+            if not (self.root / 'run/manet-eud-ap/interface').exists():
+                # ATAK admits phones on the hotspot that its start hook records.
+                self.run('systemctl', 'daemon-reload')
+                self.run('systemctl', 'try-restart', 'hostapd.service')
+            return
+        from manet_ap_mesh import locked
+        from manet_wifi_uplink import BANDS, WifiUplink
+        uplink = WifiUplink()
+        # Stop outside the channel lock, which the hotspot's start also takes.
+        self.run('systemctl', 'disable', '--now', 'hostapd.service')
+        with locked(uplink.radio.channel_lock):
+            for iface in taken:
+                self.boot_files(iface)
+            self.run('systemctl', 'daemon-reload')
+            for iface in taken:
+                self.run('systemctl', 'enable', f'wpa_supplicant@{iface}.service')
+            self.run('networkctl', 'reload')
+            # The guard keeps the mesh off the recorded hotspot radio.
+            atomic_write(self.roles / 'ap_interface', dedicated + '\n', mode=0o644)
+            for iface in taken:
+                if iface not in BANDS or iface == self.role('wifi_uplink_if'):
+                    continue  # The uplink returns it to the mesh when it ends.
+                try:
+                    uplink.rejoin_mesh(iface)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    # The roles are right, so the next start brings it up.
+                    print(f'WARNING: {iface} joins the mesh at the next restart: {error}')
+        (self.roles / 'ap_mesh_band').unlink(missing_ok=True)
+        print('manet-migrate-0589: the hotspot now shares the mesh radio')
+
+    def device_name(self):
+        """Keep the label that is now called the Radio Device Name."""
+        conf = self.root / 'etc/mesh.conf'
+        if not conf.exists():
+            return
+        lines = conf.read_text().splitlines()
+        if not any(line.startswith('operator_name=') for line in lines):
+            return
+        named = any(line.startswith('device_name=') for line in lines)
+        kept = [line.replace('operator_name=', 'device_name=', 1) for line in lines
+                if not (named and line.startswith('operator_name='))]
+        atomic_write(conf, '\n'.join(kept) + '\n', mode=0o600)
+        print('manet-migrate-0589: kept the radio device name')
+
+
+def main():
+    """Apply both migrations under the given root."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=Path('/'))
+    migration = Migration(parser.parse_args().root)
+    migration.device_name()
+    migration.roles_to_mesh()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f'manet-migrate-0589: {error}', file=sys.stderr)
+        sys.exit(1)

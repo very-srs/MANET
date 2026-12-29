@@ -22,15 +22,17 @@ import time
 
 from manet_config_io import read_json
 
-IDENTITY_FIELDS = 'HOSTNAME MAC_ADDRESSES IPV4_ADDRESS IPV4_CHUNK IPV4_CHUNK_SIZE SYNCTHING_ID'.split()
+IDENTITY_FIELDS = '''HOSTNAME MAC_ADDRESSES IPV4_ADDRESS IPV4_CHUNK IPV4_CHUNK_SIZE
+SYNCTHING_ID RADIO_CERT_FP'''.split()
 FIELDS = '''HOSTNAME MAC_ADDRESS MAC_ADDRESSES IPV4_ADDRESS IPV4_CHUNK
-IPV4_CHUNK_SIZE SYNCTHING_ID MEAN_THROUGHPUT_MBPS GATEWAY_IFACE IS_NTP_SERVER
+IPV4_CHUNK_SIZE SYNCTHING_ID RADIO_CERT_FP MEAN_THROUGHPUT_MBPS GATEWAY_IFACE IS_NTP_SERVER
 IS_MUMBLE_SERVER IS_TAK_SERVER IS_MEDIAMTX_SERVER UPTIME_SECONDS BATTERY_PERCENTAGE
-CPU_LOAD_AVERAGE GPS_LATITUDE GPS_LONGITUDE GPS_ALTITUDE ATAK_USER
+CPU_LOAD_AVERAGE GPS_LATITUDE GPS_LONGITUDE GPS_ALTITUDE DEVICE_NAME
 DATA_CHANNEL_2_4 DATA_CHANNEL_5_0 CHANNEL_REPORT_JSON LAST_SEEN_TIMESTAMP
 IS_IN_LIMP_MODE LAST_TOURGUIDE_TIMESTAMP LAST_TOURGUIDE_RADIO CONFIG_ACK_VERSION
 HALOW_TX_MCS HALOW_RX_MCS HALOW_MCS_PEER WIFI_24_TX_MCS WIFI_24_RX_MCS
-WIFI_5_TX_MCS WIFI_5_RX_MCS INTERFACES_JSON EUD_MODE AP_SSID EUD_COUNT'''.split()
+WIFI_5_TX_MCS WIFI_5_RX_MCS INTERFACES_JSON EUD_MODE AP_SSID EUD_COUNT
+EUD_SSID_BASE EUD_SSID_EPOCH EUD_SSID_TAG RADIO_WIPE RADIO_WIPED'''.split()
 # Alfred -r records start with a quoted MAC and quoted base64 payload.
 RECORD = re.compile(r'^\s*\{\s*"([0-9a-fA-F:]{17})"\s*,\s*"([^"]*)"', re.M)
 CLAIMS_FILE = 'run/manet-registry/claimed-chunks.txt'
@@ -164,6 +166,8 @@ def _build(registry, claims, observed):
 
     output = ['# Mesh Node Registry', '# Generated locally from Alfred; quoted assignments.', '']
     claimed = []
+    nodes = {}
+    receipts = wipe_receipts()
     for mac, payload in sorted(telemetry.items()):
         try:
             data = fields('telemetry', mac, payload)
@@ -178,7 +182,12 @@ def _build(registry, claims, observed):
         # Retain known identity when the slower identity record is absent.
         if not data.get('HOSTNAME'):
             saved = previous.get(mac.replace(':', ''), {})
-            data.update({key: saved.get(key, '') for key in IDENTITY_FIELDS})
+            data.update({key: saved.get(key, '') for key in IDENTITY_FIELDS
+                         if key != 'RADIO_CERT_FP' or mac not in identities})
+        if mac in receipts:
+            receipt = receipts[mac]['RADIO_WIPED']
+            present = data.get('RADIO_WIPED', '').split()
+            data['RADIO_WIPED'] = ' '.join(dict.fromkeys([receipt, *present]))
         data['MAC_ADDRESS'] = mac
         data['MAC_ADDRESSES'] = data.get('MAC_ADDRESSES') or mac
         # Only a changed telemetry payload refreshes the local observation age.
@@ -192,9 +201,12 @@ def _build(registry, claims, observed):
         data.update(IS_GATEWAY=data.get('IS_INTERNET_GATEWAY', ''),
                     OBSERVED_AGE_SECONDS=str(age), OBSERVED_AT_UPTIME=str(seen),
                     LAST_REGISTRY_UPDATE=str(now))
+        nodes[mac] = data
         prefix = 'NODE_' + mac.replace(':', '')
         for key in [*FIELDS, 'IS_GATEWAY', 'NODE_STATE', 'OBSERVED_AGE_SECONDS',
                     'OBSERVED_AT_UPTIME', 'LAST_REGISTRY_UPDATE']:
+            if key == 'RADIO_CERT_FP' and not re.fullmatch(r'[0-9a-f]{32}', data.get(key, '')):
+                continue
             value = data.get(key, '').replace("'", "'\\''")
             output.append(f"{prefix}_{key}='{value}'")
         output.append('')
@@ -217,6 +229,42 @@ def _build(registry, claims, observed):
     atomic_text(registry, '\n'.join(output) + '\n')
     atomic_text(observed, ''.join(retained), 0o600)
     atomic_text(cache_path, json.dumps({'generation': generation, 'records': decoded}), 0o600)
+    # Wipe processing is independent of the registry snapshot. A malformed
+    # receipt or a local executor failure must not break network discovery.
+    try:
+        from manet_radio_wipe import WipeState
+        WipeState().observe(nodes.values(), receipts.values())
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError,
+            subprocess.SubprocessError) as error:
+        print(f'REGISTRY: wipe processing deferred: {error}', file=sys.stderr)
+
+
+def wipe_receipts():
+    """Read the separate Alfred receipt channel without replacing type 68."""
+    from manet_radio_wipe import CONFIRMATION_TYPE
+
+    try:
+        raw = subprocess.run(['alfred', '-r', str(CONFIRMATION_TYPE)], check=True,
+                             capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    records = RECORD.findall(raw)
+    if not records:
+        return {}
+    try:
+        from decoder import decode_wipe_receipt
+        from google.protobuf.message import DecodeError
+    except ImportError:
+        return {}
+
+    frames = {}
+    for mac, payload in records:
+        try:
+            if decoded := decode_wipe_receipt(base64.b64decode(payload, validate=True)):
+                frames[mac.lower()] = decoded
+        except (ValueError, DecodeError):
+            continue
+    return frames
 
 
 if __name__ == '__main__':

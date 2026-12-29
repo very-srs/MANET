@@ -122,10 +122,7 @@ if [ -z "$OTHER_UPLINK" ]; then
 fi
 rm -f "$ETHERNET_STATE_FILE"
 
-AP_INTERFACE=""
-if [ -f /var/lib/ap_interface ]; then
-    AP_INTERFACE=$(cat /var/lib/ap_interface)
-fi
+AP_HELPER=/usr/local/bin/manet_ap_mesh.py
 
 # With no ethernet, keep wireless EUD service alive. AUTO also falls back to
 # AP, except with ACS: only a gateway serves the AP, and this node no longer is.
@@ -137,7 +134,7 @@ grep -Eq '^acs=["'\'']?[yY]["'\'']?[[:space:]]*$' /etc/mesh.conf 2>/dev/null && 
 OTHER_WIRED_EUD=""
 for port in /sys/class/net/*; do
     port=${port##*/}
-    case "$port" in lo|br*|bat*|wlan*|"$IFACE") continue ;; esac
+    case "$port" in lo|br*|bat*|wlan*|manetap|"$IFACE") continue ;; esac
     if [ "$(basename "$(readlink "/sys/class/net/$port/master" 2>/dev/null)" 2>/dev/null)" = br0 ] &&
             [ "$(cat "/sys/class/net/$port/carrier" 2>/dev/null)" = "1" ]; then
         OTHER_WIRED_EUD="$port"
@@ -147,19 +144,26 @@ done
 
 # A surviving uplink keeps the node a gateway, so it serves the AP as usual
 # unless another wired EUD remains.
-if [ "$EUD_MODE" == "auto" ] && [ "$ACS_ON" = y ] && [ -f /var/lib/ap_interface ] &&
+if [ "$EUD_MODE" == "auto" ] && [ "$ACS_ON" = y ] &&
         { [ -z "$OTHER_UPLINK" ] || [ -n "$OTHER_WIRED_EUD" ]; }; then
     log "auto mode with ACS: no uplink or a wired EUD remains, AP radio stays in mesh"
     python3 /usr/local/bin/manet_ap_mesh.py mesh ||
         log "AP-to-mesh transition deferred; reconcile will retry"
-elif { [ "$EUD_MODE" == "auto" ] || [ "$EUD_MODE" == "wireless" ]; } && [ -f /var/lib/ap_interface ]; then
+elif { [ "$EUD_MODE" == "auto" ] || [ "$EUD_MODE" == "wireless" ]; } ; then
     log "$EUD_MODE mode: No ethernet, ensuring AP/DHCP stays enabled"
-    unmask_if_masked dnsmasq.service
-    enable_if_disabled hostapd.service
-    systemctl start hostapd.service 2>/dev/null || exit 1
-    enable_if_disabled dnsmasq.service
-    systemctl start dnsmasq.service 2>/dev/null
-    systemctl start ap-txpower.service 2>/dev/null
+    (
+        exec 202>"${MANET_AP_ROLE_LOCK:-/run/manet-ap-role.lock}"
+        flock -n 202 || exit 0
+        AP_INTERFACE=$(python3 "$AP_HELPER" target)
+        [ -n "$AP_INTERFACE" ] || exit 0
+        unmask_if_masked hostapd.service
+        unmask_if_masked dnsmasq.service
+        [ "$AP_INTERFACE" != manetap ] || exit 0
+        systemctl start hostapd.service 2>/dev/null || exit 1
+        enable_if_disabled dnsmasq.service
+        systemctl start dnsmasq.service 2>/dev/null
+        systemctl start ap-txpower.service 2>/dev/null
+    )
 
 fi
 

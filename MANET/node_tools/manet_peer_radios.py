@@ -7,6 +7,7 @@ values from registry MCS and DATA_CHANNEL_* telemetry.
 import json
 
 WLAN_IFACES = ('wlan0', 'wlan1', 'wlan2')
+TELEMETRY_IFACES = (*WLAN_IFACES, 'manetap')
 
 
 def parse_json_field(text):
@@ -122,7 +123,7 @@ def interfaces_for_telemetry(ifaces):
         if not isinstance(iface, dict):
             continue
         name = iface.get('name')
-        if name not in WLAN_IFACES:
+        if name not in TELEMETRY_IFACES:
             continue
         out.append({
             'name': name,

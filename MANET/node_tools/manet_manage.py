@@ -23,6 +23,16 @@ Routes (relative to /manage):
   POST /api/uplink/wifi         - Set node-local Wi-Fi uplink credentials
   POST /api/uplink/wifi/forget  - Forget a local saved password without disconnecting
   POST /api/uplink/wifi/accept  - Use the new access point heard for the saved network
+  GET  /api/ots                 - Local OpenTAKServer installation and service status
+  GET  /api/ots/targets         - Mesh radios and path estimates for planned migration
+  GET  /api/ots/replicas        - Checks, copies, their streams and any move in progress
+  POST /api/ots                 - Enable or disable OpenTAKServer on this radio
+  POST /api/ots/replicas/check  - Check whether another radio can hold a copy
+  POST /api/ots/replicas/copy   - Start a live copy of this service on another radio
+  POST /api/ots/replicas/remove - Stop feeding a copy
+  POST /api/ots/replicas/promote - Move this service to a current copy
+  POST /api/ots/handover/confirm - Ask a promoted copy again whether it serves
+  POST /api/ots/handover/resume - Serve here again after an interrupted move
 """
 
 import json
@@ -53,6 +63,9 @@ from manet_peer_radios import peer_radio_interfaces
 from manet_registry import node_state, parse_registry
 from manet_measurement_storage import check_capacity, save_result
 from manet_admin import AdminTransport, new_version
+import manet_ots_copy
+from manet_ots_peer import registry_destination
+import manet_ots_replica
 from manet_radio import (
     HALOW_POWER_FIXED, get_halow_driver_info, get_iface_txpower_cap,
     halow_channel_options, is_halow_iface, txpower_choices_from_cap,
@@ -76,6 +89,254 @@ MANET_LOGO_ASSETS = {
     'manet-logo-black': MANET_LOGO_DARK_INK_FILE,
     'manet-logo-white': MANET_LOGO_LIGHT_INK_FILE,
 }
+OTS_UNIT = 'manet-ots.service'
+OTS_READY = Path('/var/lib/manet-ots/compose.env')
+OTS_CONFIGURED = Path('/etc/manet/tak-pki/ots-host')
+OTS_PART_LABELS = {
+    'relay': 'ATAK connections', 'db': 'database', 'rabbitmq': 'message queue',
+    'ots': 'OpenTAKServer', 'stream': 'ATAK streaming', 'parser': 'message parser',
+    'proxy': 'web page',
+}
+OTS_TRANSITION_TIMESTAMPS = {
+    'activating': 'InactiveExitTimestampMonotonic',
+    'deactivating': 'ActiveExitTimestampMonotonic',
+}
+BRIDGE_MAC = '/sys/class/net/br0/address'
+
+
+def ots_registry():
+    """Read known peers and exclude this radio's own bridge record."""
+    local_name = get_my_hostname()
+    try:
+        own = Path(BRIDGE_MAC).read_text().strip().replace(':', '').lower()
+    except OSError:
+        own = ''
+    return local_name, {
+        node_id: node for node_id, node in parse_registry(REGISTRY_FILE).items()
+        if (node_id.lower() != own if own else node.get('HOSTNAME') != local_name)
+    }
+
+
+def ots_service_parts(starting):
+    """Read Compose readiness, including services still to be started."""
+    try:
+        result = subprocess.run(
+            ['/usr/bin/docker', 'ps', '-a', '--filter', 'label=com.docker.compose.project=manet-ots',
+             '--format', '{{.Label "com.docker.compose.service"}}\t{{.State}}\t{{.Status}}'],
+            check=True, capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    observed = {}
+    for line in result.stdout.splitlines():
+        fields = line.split('\t', 2)
+        if len(fields) != 3 or fields[0] not in OTS_PART_LABELS:
+            continue
+        service, state, summary = fields
+        # Docker appends health as a parenthesized suffix when checked.
+        observed[service] = state == 'running' and (' (' not in summary or summary.endswith(' (healthy)'))
+    if not starting and not observed:
+        return None
+    return {
+        'ready': [label for service, label in OTS_PART_LABELS.items() if observed.get(service)],
+        'waiting': [label for service, label in OTS_PART_LABELS.items()
+                    if (starting or service in observed) and not observed.get(service)],
+    }
+
+
+def ots_status(*, include_progress=False):
+    """Read the local unit and fresh host announcements even on unprovisioned radios."""
+    local_name, peers = ots_registry()
+    hosts = [node.get('HOSTNAME') or node_id for node_id, node in sorted(peers.items())
+             if node.get('IS_TAK_SERVER') == 'true' and node_state(node) == 'ACTIVE']
+    status = {'installed': OTS_READY.is_file(), 'configured': OTS_CONFIGURED.is_file(),
+              'peer_host': next(iter(hosts), None), 'active_hosts': hosts, 'can_plan_migration': False}
+    copy = manet_ots_copy.relay.read_record(manet_ots_copy.REPLICA)
+    fence = manet_ots_copy.relay.read_record(manet_ots_copy.FENCE)
+    handover = manet_ots_copy.handover_view()
+    if copy:
+        status['copy'] = {'source': copy.get('source_hostname') or copy.get('source'),
+                          'state': copy.get('state'), 'error': copy.get('error')}
+    if fence:
+        status['moved_to'] = fence.get('hostname') or fence.get('promoted_to')
+    if handover:
+        status['handover'] = handover
+    if status['installed']:
+        properties = ['ActiveState', 'UnitFileState']
+        if include_progress:
+            properties.extend(OTS_TRANSITION_TIMESTAMPS.values())
+        result = subprocess.run(
+            ['systemctl', 'show', '--property=' + ','.join(properties), OTS_UNIT],
+            check=True, capture_output=True, text=True, timeout=3)
+        state = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        status.update(state=state.get('ActiveState', 'unknown'),
+                      enabled=state.get('UnitFileState') == 'enabled')
+        if status['state'] == 'active':
+            status['can_plan_migration'] = not hosts
+            hosts.insert(0, local_name)
+        if include_progress:
+            if status['state'] in ('activating', 'failed'):
+                parts = ots_service_parts(starting=status['state'] == 'activating')
+                if parts is not None:
+                    status['parts'] = parts
+            timestamp = state.get(OTS_TRANSITION_TIMESTAMPS.get(status['state']), '')
+            if timestamp.isdecimal() and int(timestamp) > 0:
+                status['elapsed_seconds'] = max(0, time.monotonic() - int(timestamp) / 1_000_000)
+    return status
+
+
+# Destination checks run in the background. The radio's answer can take
+# seconds over HaLow, longer than a management write should hold its lock.
+OTS_CHECK_LIMIT = 2
+OTS_CHECK_SECONDS = 900
+_ots_checks = {}
+_ots_check_lock = threading.Lock()
+
+
+def ots_replica_checks():
+    """Return checks from the last 15 minutes, keyed by registry ID."""
+    now = time.monotonic()
+    with _ots_check_lock:
+        for node_id in [node_id for node_id, check in _ots_checks.items()
+                        if check['state'] != 'checking' and now - check['finished'] > OTS_CHECK_SECONDS]:
+            del _ots_checks[node_id]
+        return {node_id: {key: value for key, value in check.items() if key != 'finished'}
+                for node_id, check in _ots_checks.items()}
+
+
+def start_ots_check(node_id):
+    """Start a preflight of one registry peer. Return an HTTP status and error."""
+    if not ots_status()['can_plan_migration']:
+        return 409, 'Check other radios from the active OTS host.'
+    _, peers = ots_registry()
+    node = peers.get(node_id)
+    if node is None:
+        return 404, 'That radio is no longer in the mesh registry.'
+    try:
+        address, expect = registry_destination(node_id, node)
+    except ValueError:
+        return 409, 'That radio has no known mesh address.'
+    with _ots_check_lock:
+        running = [key for key, check in _ots_checks.items() if check['state'] == 'checking']
+        if node_id in running:
+            return 202, None
+        if len(running) >= OTS_CHECK_LIMIT:
+            return 429, 'Two checks are already running. Wait for one to finish.'
+        _ots_checks[node_id] = {'state': 'checking', 'hostname': node.get('HOSTNAME') or node_id}
+    threading.Thread(target=_run_ots_check, args=(node_id, address, expect), daemon=True).start()
+    return 202, None
+
+
+def _run_ots_check(node_id, address, expect):
+    """Record one destination's answer or the reason it could not answer."""
+    try:
+        record = {'state': 'done', **manet_ots_replica.check_destination(address, expect)}
+    except (OSError, ValueError) as error:
+        record = {'state': 'failed', 'error': str(error)}
+    except Exception:
+        record = {'state': 'failed', 'error': 'The check stopped unexpectedly. Try again.'}
+    record['finished'] = time.monotonic()
+    with _ots_check_lock:
+        _ots_checks[node_id] = {'hostname': _ots_checks.get(node_id, {}).get('hostname', node_id),
+                                **record}
+
+
+_ots_actions = {}
+OTS_ACTION_LABELS = {'copy': 'copy', 'remove': 'stop copying', 'promote': 'move'}
+
+
+def copy_radio_id(node_id):
+    """Return the copy radio ID recorded for a registry ID (its bridge MAC)."""
+    for radio_id, entry in manet_ots_copy.relay.read_record(manet_ots_copy.REPLICAS).items():
+        if entry.get('bridge_mac', '').replace(':', '').lower() == node_id.lower():
+            return radio_id
+    return None
+
+
+def start_ots_action(kind, node_id):
+    """Start a copy, removal or move in the background. Return an HTTP status and error."""
+    if kind in ('confirm', 'resume'):
+        phase = (manet_ots_copy.handover_view() or {}).get('phase')
+        if phase != ('uncertain' if kind == 'confirm' else 'interrupted'):
+            return 409, 'No move is waiting for that.'
+        target = manet_ots_copy.settle_handover if kind == 'confirm' else manet_ots_copy.resume_here
+        args = ()
+    elif not ots_status()['can_plan_migration']:
+        return 409, 'Manage copies from the active OTS host.'
+    elif kind == 'copy':
+        _, peers = ots_registry()
+        node = peers.get(node_id)
+        try:
+            address, expect = registry_destination(node_id, node or {})
+        except ValueError:
+            return 409, 'That radio has no known mesh address.'
+        target, args = manet_ots_copy.start_copy, (address, expect)
+    else:
+        radio_id = copy_radio_id(node_id)
+        if radio_id is None:
+            return 404, 'That radio does not hold a copy of this service.'
+        target = manet_ots_copy.remove_copy if kind == 'remove' else manet_ots_copy.promote_copy
+        args = (radio_id,)
+    with _ots_check_lock:
+        running = {key: action for key, action in _ots_actions.items() if action['state'] == 'running'}
+        if any(action['kind'] in ('promote', 'confirm', 'resume') for action in running.values()) or \
+                (kind in ('promote', 'confirm', 'resume') and running):
+            return 409, 'Wait for the current copy action to finish.'
+        if node_id in running:
+            return 202, None
+        _ots_actions[node_id] = {'kind': kind, 'state': 'running'}
+    threading.Thread(target=_run_ots_action, args=(node_id, kind, target, args), daemon=True).start()
+    return 202, None
+
+
+def _run_ots_action(node_id, kind, target, args):
+    """Record the outcome of one background copy action."""
+    try:
+        result = target(*args)
+        error = result.get('error') if isinstance(result, dict) and not result.get('accepted', True) else None
+        record = {'state': 'failed' if error else 'done', 'error': error}
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        record = {'state': 'failed', 'error': str(error)[:300]}
+    except Exception:
+        record = {'state': 'failed', 'error': f'The {OTS_ACTION_LABELS.get(kind, kind)} stopped unexpectedly.'}
+    with _ots_check_lock:
+        _ots_actions[node_id] = {'kind': kind, 'finished': time.monotonic(), **record}
+
+
+def ots_replicas_view():
+    """Combine checks, copies, actions and handover progress for the panel."""
+    now = time.monotonic()
+    with _ots_check_lock:
+        for key in [key for key, action in _ots_actions.items()
+                    if action['state'] != 'running' and now - action['finished'] > OTS_CHECK_SECONDS]:
+            del _ots_actions[key]
+        actions = {key: {name: value for name, value in action.items() if name != 'finished'}
+                   for key, action in _ots_actions.items()}
+    copies = [dict(copy, id=copy.get('bridge_mac', '').replace(':', ''))
+              for copy in STATUS_CACHE.get('ots-copies', manet_ots_copy.copies_status)]
+    return {'checks': ots_replica_checks(), 'copies': copies, 'actions': actions,
+            'handover': manet_ots_copy.handover_view()}
+
+
+def ots_migration_targets():
+    """Rank known peers by selected BATMAN V routes, with unknown paths last."""
+    _, peers = ots_registry()
+    rates = {}
+    try:
+        for row in batman_originator_rows():
+            if row['selected']:
+                mac = row['originator'].lower()
+                rates[mac] = max(rates.get(mac, 0), float(row['mbps']))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    targets = []
+    for node_id, node in peers.items():
+        state = node_state(node)
+        macs = (node.get('MAC_ADDRESSES', '').split(',') + [node.get('MAC_ADDRESS', '')])
+        rate = max((rates.get(mac.strip().lower(), 0) for mac in macs), default=0)
+        targets.append({'id': node_id, 'hostname': node.get('HOSTNAME') or node_id,
+                        'mbps': (rate or None) if state == 'ACTIVE' else None, 'state': state})
+    return sorted(targets, key=lambda node: (-(node['mbps'] or 0), node['hostname'].casefold(), node['id']))
 
 
 def new_csp_nonce():
@@ -205,14 +466,25 @@ def get_bat0_active_ifaces():
 
 
 
+def batman_originator_rows():
+    """Read numeric routes, including BATMAN V's unscaled Mbit/s estimate."""
+    result = subprocess.run(['batctl', 'o', '-n'], capture_output=True, text=True,
+                            timeout=MEASURE_ROUTE_SEC, check=True)
+    for line in result.stdout.splitlines():
+        row = re.match(
+            r'^\s*(?P<selected>\*)?\s*(?P<originator>[0-9a-f:]{17})\s+[\d.]+(?:ms|s)\s+'
+            r'\(\s*(?P<mbps>\d+(?:\.\d+)?)\s*\)\s+(?P<nexthop>[0-9a-f:]{17})(?:\s|$)',
+            line, re.I)
+        if row:
+            yield row
+
+
 def get_session_hop_count(dst_ip):
     """Return hops to dst from the local BATMAN table used by measurements."""
     if not dst_ip:
         return None, 'missing'
     try:
-        # Limit route collection to five seconds per measurement.
-        r = subprocess.run(['batctl', 'o', '-n'], capture_output=True, text=True,
-                           timeout=MEASURE_ROUTE_SEC)
+        rows = list(batman_originator_rows())
     except Exception:
         return None, 'error'
     nodes = parse_registry(REGISTRY_FILE)
@@ -225,17 +497,12 @@ def get_session_hop_count(dst_ip):
     if not dst_macs:
         return None, 'unknown'
     fallback = None, 'unknown'
-    for line in r.stdout.splitlines():
-        # The route marker and padding inside the metric shift token columns.
-        row = re.match(
-            r'^\s*(\*)?\s*([0-9a-f:]{17})\s+[\d.]+(?:ms|s)\s+'
-            r'\(\s*[\d.]+\s*\)\s+([0-9a-f:]{17})(?:\s|$)',
-            line, re.I)
-        if row and row.group(2).lower() in dst_macs:
+    for row in rows:
+        if row['originator'].lower() in dst_macs:
             # A direct originator is one hop. Other nexthops need at least two.
-            nexthop = row.group(3).lower()
+            nexthop = row['nexthop'].lower()
             hops = (1 if nexthop in dst_macs else 2), 'batctl'
-            if row.group(1):
+            if row['selected']:
                 return hops
             if fallback[0] is None:
                 fallback = hops
@@ -562,8 +829,8 @@ def build_topology():
         node_info = {
             'id':       nid,
             'hostname': hostname,
-            'operator': (conf.get('operator_name', '') if is_me
-                         else nd.get('ATAK_USER', '')),
+            'device_name': (conf.get('device_name', '') if is_me
+                         else nd.get('DEVICE_NAME', '')),
             'ip':       ip,
             'is_me':    is_me,
             'is_gateway': nd.get('IS_GATEWAY', 'false').lower() == 'true',
@@ -1825,7 +2092,7 @@ function renderTopology() {
     grid.innerHTML += `<div class="node-card ${cls}">
       <div class="node-tags">${tags}</div>
       <div class="node-name">${esc(node.hostname)}</div>
-      ${node.operator ? `<div class="node-ip">Operator: ${esc(node.operator)}
+      ${node.device_name ? `<div class="node-ip">Radio Device Name: ${esc(node.device_name)}
         </div>` : ''}
       <div class="node-ip">${esc(node.ip)}</div>
       <div class="node-ifaces">${chips}</div>
@@ -2206,7 +2473,7 @@ function uplinkState(status) {
 // What the onboard radio's phone hotspot does while that radio is the uplink.
 const UPLINK_HOTSPOT = {
   move: ['Move it to the 5 GHz mesh radio',
-    'Phones keep the hotspot. The 5 GHz mesh radio stops carrying mesh traffic while this radio is connected.'],
+    'The hotspot shares the 5 GHz mesh channel. Phones may reconnect when the mesh moves.'],
   off: ['Turn it off',
     'Phones cannot join this radio while it is connected. Wired devices still can.'],
   share: ['Share the onboard radio',
@@ -2770,6 +3037,15 @@ function handleManageClick(event) {
     case 'voice-step': voiceStepChannel(Number(data.step)); break;
     case 'voice-codec': voiceSetCodec(data.codec); break;
     case 'stage-config': stageChanges(); break;
+    case 'confirm-radio-wipe': showRadioWipe(); break;
+    case 'start-ots': setOtsHost(true); break;
+    case 'stop-ots': setOtsHost(false); break;
+    case 'check-ots-target': otsAction('check'); break;
+    case 'copy-ots-target': otsAction('copy'); break;
+    case 'promote-ots-target': otsAction('promote'); break;
+    case 'uncopy-ots-target': otsAction('remove'); break;
+    case 'confirm-ots-move': otsAction('confirm'); break;
+    case 'resume-ots-move': otsAction('resume'); break;
     case 'apply-config': applyChanges(false); break;
     case 'force-config': applyChanges(true); break;
     case 'show-force': showForceModal(); break;
@@ -3702,8 +3978,38 @@ body { overflow-y: auto; }
                  padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
 /* Section styling */
 .cfg-section { margin-bottom: 22px; }
+#ots-host-status, #ots-target-status, #ots-link-warning, #ots-check-detail { margin: 8px 0; font-size: var(--small-text); }
+#ots-check-detail p { margin: 0 0 4px; }
+.ots-check-list { margin: 0; padding-left: 20px; }
+.ots-target-check { margin-left: auto; color: var(--muted); font-size: var(--small-text); }
+.ots-check-ready, .ots-check-current { color: var(--good); }
+.ots-target-current input { accent-color: var(--good); }
+.ots-live::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px;
+  border-radius: 50%; background: var(--info); animation: ots-live 1.6s ease-in-out infinite; }
+.ots-check-current.ots-live::before { background: var(--good); }
+@keyframes ots-live { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) { .ots-live::before { animation: none; } }
+.ots-check-blocked, .ots-check-failed, .ots-check-list .ots-check-fail { color: var(--bad); }
+.ots-check-list .ots-check-warn { color: var(--orange); }
+:root[data-theme="dark"] .ots-check-list .ots-check-warn { color: var(--warn); }
+#ots-migration { margin-top: 12px; }
+#ots-migration summary { cursor: pointer; color: var(--info); width: fit-content; }
+#ots-target-list { display: grid; gap: 4px; border: 0; min-width: 0; }
+.ots-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px; min-height: 32px; }
+.ots-target-name { font-weight: 700; overflow-wrap: anywhere; }
+.ots-target-rate { color: var(--muted); }
+.ots-target-good .ots-target-name { color: var(--good); }
+.ots-target-slow .ots-target-name, #ots-link-warning { color: var(--orange); }
+:root[data-theme="dark"] .ots-target-slow .ots-target-name,
+:root[data-theme="dark"] #ots-link-warning { color: var(--warn); }
+.ots-target-very-slow .ots-target-name { color: var(--bad); }
 .cfg-section-title { font-size: 12px; color: var(--text); font-weight: 800; letter-spacing: 0; text-transform: none;
                       padding: 0 0 8px 0; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.cfg-section-note a { color: inherit; font-weight: 700; text-decoration: underline; }
+#radio-wipe-orders { margin: 8px 0; padding-left: 20px; overflow-wrap: anywhere; }
+#radio-wipe-dialog { max-width: min(480px, calc(100vw - 32px)); color: var(--text);
+                     background: var(--surface); border: 1px solid var(--border); }
+#radio-wipe-dialog::backdrop { background: rgb(0 0 0 / 60%); }
 .cfg-row { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px; }
 .cfg-row label { flex: 0 0 180px; font-size: 11px; color: var(--muted); padding-top: 6px; }
 .cfg-row .hint { display: block; font-size: 9px; color: var(--muted); margin-top: 2px; }
@@ -3816,20 +4122,20 @@ CONFIG_TAB_HTML = r"""
         <p class="cfg-section-note" style="font-size:var(--small-text);color:var(--muted);margin:0 0 10px;line-height:1.5">Applies on this node only. Mesh Network settings below still go to every radio.</p>
 
         <div class="cfg-row">
-          <label for="f-eud">Connection Mode<span class="hint">How clients connect to this node</span></label>
-          <select id="f-eud">
+          <label for="f-eud">Connection Mode<span id="eud-mode-hint" class="hint">With automatic channel selection on, Auto broadcasts EUD Wi-Fi only while this radio is a gateway.</span></label>
+          <select id="f-eud" aria-describedby="eud-mode-hint">
             <option value="wired">Wired (USB/Ethernet)</option>
             <option value="wireless">Wireless (5GHz AP)</option>
             <option value="auto">Auto (Wireless unless wired)</option>
           </select>
         </div>
         <div class="cfg-row">
-          <label>AP SSID<span class="hint">Set at flash; not changed from here</span></label>
-          <span id="f-lan-ap-ssid" class="cfg-readonly">-</span>
+          <label for="f-ap-broadcast">This radio’s broadcast name</label>
+          <output id="f-ap-broadcast" class="cfg-readonly">-</output>
         </div>
         <div class="cfg-row">
-          <label for="f-lan-ap-key">AP Password<span class="hint">Client WiFi password</span></label>
-          <input type="password" id="f-lan-ap-key" autocomplete="new-password">
+          <label for="f-lan-ap-key">EUD Wi-Fi password<span id="eud-password-hint" class="hint">8-63 printable ASCII characters. Applies to this radio.</span></label>
+          <input type="password" id="f-lan-ap-key" autocomplete="new-password" maxlength="63" aria-describedby="eud-password-hint">
         </div>
         <div class="cfg-row">
           <label>Max EUDs per Node<span class="hint">Set at flash; not changed from here</span></label>
@@ -3840,6 +4146,10 @@ CONFIG_TAB_HTML = r"""
       <div class="cfg-section">
         <div class="cfg-section-title">Mesh Network</div>
 
+        <div class="cfg-row">
+          <label for="f-lan-ap-ssid">EUD Wi-Fi name<span id="eud-name-hint" class="hint">Each radio adds its own 4-digit suffix. Changing this name renames EUD Wi-Fi on every radio. Reconnect your phone using the new name.</span></label>
+          <input type="text" id="f-lan-ap-ssid" maxlength="27" aria-describedby="eud-name-hint" autocomplete="off" spellcheck="false">
+        </div>
         <div class="cfg-row">
           <label for="f-mesh-ssid">Mesh SSID<span class="hint">BATMAN mesh network name
             <span class="danger-badge">⚠ DANGEROUS</span></span></label>
@@ -3882,6 +4192,34 @@ CONFIG_TAB_HTML = r"""
         </div>
       </div>
 
+      <div class="cfg-section" id="ots-host-section">
+        <div class="cfg-section-title">OpenTAKServer on this radio</div>
+        <p id="ots-host-status"><span id="ots-host-state" role="status">Checking the OTS host…</span><span id="ots-host-elapsed"></span><span id="ots-host-detail"></span></p>
+        <p class="cfg-section-note">OTS's own web UI, including federation, is at <a href="https://tak.mesh.local:8443/" target="_blank" rel="noopener noreferrer">tak.mesh.local:8443</a> over HTTPS on whichever radio serves it. Sign in as <code>administrator</code> with the mesh admin password.</p>
+        <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-confirm" data-action="confirm-ots-move" hidden>Ask the new host again</button>
+        <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-resume" data-action="resume-ots-move" hidden>Resume OTS here</button>
+        <div class="admin-actions">
+          <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-start" data-action="start-ots" disabled>Start on this radio</button>
+          <button type="button" class="cfg-btn cfg-btn-cancel" id="btn-ots-stop" data-action="stop-ots" disabled>Stop on this radio</button>
+        </div>
+        <details id="ots-migration" hidden>
+          <summary>Copies of this service</summary>
+          <p class="cfg-section-note">Check a radio, then copy the service to it. A copy receives every change over the mesh until you move the service there or stop copying.</p>
+          <p id="ots-target-status" role="status"></p>
+          <fieldset id="ots-target-list" aria-describedby="ots-target-status ots-link-warning">
+            <legend>Radios</legend>
+          </fieldset>
+          <p id="ots-link-warning" role="status"></p>
+          <div class="admin-actions">
+            <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-check" data-action="check-ots-target" disabled>Check selected radio</button>
+            <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-copy" data-action="copy-ots-target" disabled>Copy service here</button>
+            <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-promote" data-action="promote-ots-target" disabled>Move service here</button>
+            <button type="button" class="cfg-btn cfg-btn-cancel" id="btn-ots-uncopy" data-action="uncopy-ots-target" disabled>Stop copying</button>
+          </div>
+          <div id="ots-check-detail" role="status"></div>
+        </details>
+      </div>
+
       <div class="cfg-section">
         <div class="cfg-section-title">Security</div>
 
@@ -3897,7 +4235,42 @@ CONFIG_TAB_HTML = r"""
         <button class="cfg-btn cfg-btn-force"  id="btn-force"  data-action="show-force" style="display:none">Force Apply</button>
         <button class="cfg-btn cfg-btn-cancel" id="btn-cancel" data-action="cancel-config" style="display:none">Cancel</button>
       </div>
-      <div id="action-msg" style="font-size:var(--small-text);color:var(--muted);margin-top:8px;min-height:14px;"></div>
+      <div id="action-msg" role="status" style="font-size:var(--small-text);color:var(--muted);margin-top:8px;min-height:14px;"></div>
+
+      <div class="cfg-section">
+        <h2 class="cfg-section-title">Wipe a radio</h2>
+        <div class="cfg-row">
+          <label for="radio-wipe-target">Radio</label>
+          <select id="radio-wipe-target" aria-describedby="radio-wipe-capacity">
+            <option value="">Loading radios</option>
+          </select>
+        </div>
+        <p id="radio-wipe-capacity" role="status"></p>
+        <button type="button" class="cfg-btn cfg-btn-cancel" id="radio-wipe-open"
+                data-action="confirm-radio-wipe" disabled>Review wipe order</button>
+        <p id="radio-wipe-status" role="status"></p>
+        <h3 class="cfg-section-title">Wipe orders</h3>
+        <p id="radio-wipe-empty">No wipe orders.</p>
+        <ul id="radio-wipe-orders" hidden></ul>
+      </div>
+      <dialog id="radio-wipe-dialog" aria-labelledby="radio-wipe-title">
+        <h2 id="radio-wipe-title">Wipe a radio</h2>
+        <p>Everything on the radio will be erased. The radio will need a reflash.
+           Phones it set up will need a new ATAK package from another radio.
+           A remote radio can receive the order only when it reaches the mesh again.</p>
+        <p id="radio-wipe-drop"></p>
+        <form id="radio-wipe-form">
+          <div class="cfg-row">
+            <label for="radio-wipe-name" id="radio-wipe-name-label">Type the radio’s name</label>
+            <input type="text" id="radio-wipe-name" maxlength="253" autocomplete="off" required autofocus>
+          </div>
+          <p id="radio-wipe-error" role="alert"></p>
+          <div class="admin-actions">
+            <button type="button" class="cfg-btn" id="radio-wipe-cancel">Cancel</button>
+            <button type="submit" class="cfg-btn cfg-btn-cancel" id="radio-wipe-submit">Order wipe</button>
+          </div>
+        </form>
+      </dialog>
     </div>
 
     <!-- ── Right: Deployment Status ── -->
@@ -3968,6 +4341,8 @@ CONFIG_TAB_JS = r"""
 const POLL_MS = 5000;
 let STATUS = null;
 let pollTimer = null;
+let otsElapsedTimer = null;
+let otsElapsed = null;
 
 // ── Init ────────────────────────────────────────────────────────────────────
 // Polls only while the NODE CONFIG tab is on screen: this is a 5 s poll and
@@ -3975,11 +4350,331 @@ let pollTimer = null;
 function startConfigPolling() {
   if (pollTimer) return;
   refreshStatus();
-  pollTimer = setInterval(refreshStatus, POLL_MS);
+  refreshOtsStatus();
+  pollTimer = setInterval(() => { refreshStatus(); refreshOtsStatus(); }, POLL_MS);
+  otsElapsedTimer = setInterval(updateOtsElapsed, 1000);
 }
 function stopConfigPolling() {
   clearInterval(pollTimer);
   pollTimer = null;
+  clearInterval(otsElapsedTimer);
+  otsElapsedTimer = null;
+}
+
+let otsBusy = false;
+let otsReading = false;
+let otsRevision = 0;
+let otsPending = null;
+const otsMigration = document.getElementById('ots-migration');
+const otsTargetList = document.getElementById('ots-target-list');
+const otsTargetStatus = document.getElementById('ots-target-status');
+const otsLinkWarning = document.getElementById('ots-link-warning');
+let otsTargetRequest = 0;
+let otsSelected = null;
+let otsView = {checks: {}, copies: [], actions: {}};
+let otsCheckTimer = null;
+
+function showOtsMigration(allowed) {
+  otsMigration.hidden = !allowed;
+  if (!allowed) otsMigration.open = false;
+}
+
+otsMigration.addEventListener('toggle', () => {
+  if (otsMigration.open && !otsMigration.hidden) loadOtsMigrationTargets();
+  else { otsTargetRequest++; clearTimeout(otsCheckTimer); }
+});
+
+function formatBytes(bytes) {
+  return bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB'
+    : bytes >= 1024 ? Math.round(bytes / 1024) + ' KB' : bytes + ' bytes';
+}
+
+// [label, style, live]. live marks a radio receiving updates over the mesh.
+function otsRowState(id) {
+  const action = otsView.actions?.[id];
+  if (action?.state === 'running') {
+    return [{copy: 'Starting copy…', remove: 'Stopping copy…', promote: 'Moving service here…',
+             check: 'Checking…'}[action.kind] || 'Working…', 'checking', action.kind === 'promote'];
+  }
+  const copy = otsCopy(id);
+  if (copy) {
+    switch (copy.state) {
+      case 'copying': return ['Copying' + (copy.percent == null ? '…' : ' ' + copy.percent + '%'), 'checking', true];
+      case 'catching_up': return ['Catching up', 'checking', true];
+      case 'streaming': return copy.current ? ['Current copy · streaming live updates', 'current', true]
+        : ['Streaming live updates · ' + formatBytes(copy.behind_bytes || 0) + ' behind', 'checking', true];
+      case 'preparing': return ['Preparing copy', 'checking', false];
+      case 'waiting': return ['Waiting for the copy to connect', 'checking', false];
+      case 'disconnected': return ['Copy not connected', 'blocked', false];
+      case 'lost': return ['Copy fell too far behind', 'blocked', false];
+      case 'removed': return ['Stopping copy', 'checking', false];
+      default: return ['Copy failed', 'failed', false];
+    }
+  }
+  const check = otsView.checks?.[id];
+  if (!check) return ['', '', false];
+  if (check.state === 'checking') return ['Checking…', 'checking', false];
+  if (check.state === 'failed') return ['Check failed', 'failed', false];
+  return check.ready ? ['Ready for a copy', 'ready', false] : ['Not ready', 'blocked', false];
+}
+
+function otsCopy(id) {
+  return (otsView.copies || []).find(copy => copy.id.toLowerCase() === String(id).toLowerCase());
+}
+
+function renderOtsChecks() {
+  for (const row of otsTargetList.querySelectorAll('.ots-target')) {
+    const [label, state, live] = otsRowState(row.dataset.id);
+    const badge = row.querySelector('.ots-target-check');
+    badge.textContent = label;
+    badge.className = 'ots-target-check' + (state ? ' ots-check-' + state : '') + (live ? ' ots-live' : '');
+    badge.title = live ? 'The OTS host is sending live database changes to this radio over the mesh network.' : '';
+    row.classList.toggle('ots-target-current', state === 'current');
+  }
+  const busy = Object.values(otsView.actions || {}).some(action => action.state === 'running');
+  const copy = otsCopy(otsSelected);
+  const check = otsView.checks?.[otsSelected];
+  const action = otsView.actions?.[otsSelected];
+  // A copy that is not moving data can be asked again. Preparing it is idempotent.
+  const active = copy && !['failed', 'lost', 'preparing', 'waiting', 'disconnected'].includes(copy.state);
+  document.getElementById('btn-ots-check').disabled = !otsSelected || busy || check?.state === 'checking' || Boolean(active);
+  document.getElementById('btn-ots-copy').disabled = !otsSelected || busy || Boolean(active) || !(check?.state === 'done' && check.ready);
+  document.getElementById('btn-ots-promote').disabled = !otsSelected || busy || !copy?.current;
+  document.getElementById('btn-ots-uncopy').disabled = !otsSelected || busy || !copy || copy.state === 'removed';
+  const detail = document.getElementById('ots-check-detail');
+  detail.replaceChildren();
+  if (!otsSelected) return;
+  const lines = [];
+  if (action?.state === 'failed') lines.push(['fail', action.error || 'The last action failed.']);
+  if (copy) {
+    if (copy.state === 'streaming' || copy.state === 'catching_up') {
+      lines.push(['ok', copy.hostname + ' keeps a live copy. This host sends every change to it over the mesh.']);
+      if (copy.lag_seconds != null) lines.push(['ok', 'Replay delay ' + copy.lag_seconds.toFixed(1) + ' s, '
+        + formatBytes(copy.behind_bytes || 0) + ' behind.']);
+    } else if (copy.state === 'lost') {
+      lines.push(['fail', 'The copy missed changes this host no longer keeps. Stop copying, then copy again.']);
+    }
+    if (copy.error) lines.push(['fail', copy.error]);
+  } else if (check?.state === 'checking') {
+    lines.push(['ok', 'Asking ' + check.hostname + ' over the mesh…']);
+  } else if (check?.state === 'failed') {
+    lines.push(['fail', check.error]);
+  } else if (check?.state === 'done') {
+    lines.push(['ok', check.ready ? check.hostname + ' can keep a copy of this service.'
+      : check.hostname + ' cannot keep a copy yet.']);
+    for (const item of check.checks) lines.push([item.status, item.message]);
+  }
+  if (!lines.length) return;
+  const list = document.createElement('ul');
+  list.className = 'ots-check-list';
+  for (const [status, message] of lines) {
+    const entry = document.createElement('li');
+    entry.className = 'ots-check-' + status;
+    entry.textContent = ({warn: 'Note: ', fail: 'Problem: '}[status] || '') + message;
+    list.append(entry);
+  }
+  detail.append(list);
+}
+
+async function refreshOtsChecks() {
+  clearTimeout(otsCheckTimer);
+  if (!otsMigration.open || otsMigration.hidden) return;
+  try {
+    const r = await manageFetch(U('/api/ots/replicas'));
+    if (r.ok) otsView = await r.json();
+  } catch (error) { /* The next poll retries. */ }
+  renderOtsChecks();
+  const working = Object.values(otsView.checks || {}).some(check => check.state === 'checking')
+    || Object.values(otsView.actions || {}).some(action => action.state === 'running');
+  // Copies stream continuously, so the panel follows them while it is open.
+  otsCheckTimer = setTimeout(refreshOtsChecks, working ? 1500 : (otsView.copies || []).length ? 4000 : 15000);
+}
+
+async function otsAction(kind) {
+  const id = kind === 'confirm' || kind === 'resume' ? 'handover' : otsSelected;
+  if (!id) return;
+  const name = otsCopy(id)?.hostname || otsView.checks?.[id]?.hostname || 'this radio';
+  if (kind === 'promote' && !confirm('Move OpenTAKServer to ' + name + '? This radio stops serving, and '
+      + 'TAK clients reconnect to tak.mesh.local when ' + name + ' takes over.')) return;
+  if (kind === 'remove' && !confirm('Stop copying the service to ' + name + '?')) return;
+  for (const button of document.querySelectorAll('#ots-migration .admin-actions button')) button.disabled = true;
+  const path = {check: '/api/ots/replicas/check', copy: '/api/ots/replicas/copy', remove: '/api/ots/replicas/remove',
+                promote: '/api/ots/replicas/promote', confirm: '/api/ots/handover/confirm',
+                resume: '/api/ots/handover/resume'}[kind];
+  try {
+    const r = await manageFetch(U(path), {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not start that action.');
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  refreshOtsChecks();
+  refreshOtsStatus();
+}
+
+async function loadOtsMigrationTargets() {
+  const request = ++otsTargetRequest;
+  otsTargetList.querySelectorAll('.ots-target').forEach(row => row.remove());
+  otsLinkWarning.textContent = '';
+  otsTargetStatus.textContent = 'Reading mesh link estimates…';
+  try {
+    const r = await manageFetch(U('/api/ots/targets'));
+    if (!r.ok) throw new Error('Could not read migration targets. Reopen the list to retry.');
+    const targets = await r.json();
+    if (request !== otsTargetRequest || otsMigration.hidden || !otsMigration.open) return;
+    otsTargetStatus.textContent = targets.length ? 'BATMAN V estimates from this radio.' : 'No other mesh radios are known.';
+    for (const target of targets) {
+      const rate = target.mbps;
+      const quality = rate === null ? 'unknown' : rate < 30 ? 'very-slow' : rate < 60 ? 'slow' : 'good';
+      const row = document.createElement('label');
+      row.className = 'ots-target ots-target-' + quality;
+      row.dataset.id = target.id;
+      const choice = document.createElement('input');
+      choice.type = 'radio';
+      choice.name = 'ots-migration-target';
+      choice.value = target.id;
+      choice.checked = target.id === otsSelected;
+      choice.addEventListener('change', () => {
+        otsSelected = target.id;
+        renderOtsChecks();
+        otsLinkWarning.textContent = target.state !== 'ACTIVE' ? 'Confirm the radio is reachable before replicating to it.'
+          : quality === 'unknown' ? 'The link estimate is unavailable. Replication may take longer.'
+          : quality !== 'good' ? 'This slower path may take longer to replicate the service.' : '';
+      });
+      const name = document.createElement('span');
+      name.className = 'ots-target-name';
+      name.textContent = target.hostname;
+      const estimate = document.createElement('span');
+      estimate.className = 'ots-target-rate';
+      estimate.textContent = target.state === 'STALE' ? 'Last seen over 5 minutes ago or unknown'
+        : target.state === 'SHUTTING_DOWN' ? 'Shutting down'
+        : rate === null ? 'Estimate unavailable' : rate + ' Mbit/s';
+      const check = document.createElement('span');
+      check.className = 'ots-target-check';
+      row.append(choice, name, estimate, check);
+      otsTargetList.append(row);
+    }
+    if (!targets.some(target => target.id === otsSelected)) otsSelected = null;
+    refreshOtsChecks();
+  } catch (error) {
+    if (request === otsTargetRequest && otsMigration.open && !otsMigration.hidden) {
+      otsTargetStatus.textContent = error.message;
+    }
+  }
+}
+
+function updateOtsElapsed() {
+  if (!otsElapsed || document.hidden) return;
+  const seconds = Math.floor(otsElapsed.seconds + (performance.now() - otsElapsed.sample) / 1000);
+  const elapsed = document.getElementById('ots-host-elapsed');
+  const text = ', ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0') + ' so far';
+  if (elapsed.textContent !== text) elapsed.textContent = text;
+}
+
+function renderOtsHostStatus(text, info = {}) {
+  const starting = info.state === 'activating';
+  const transitioning = starting || info.state === 'deactivating';
+  const parts = info.parts;
+  let detail = '';
+  if (transitioning) {
+    text += starting ? '. Starting on this radio' : '. Stopping on this radio';
+    detail = starting ? '. The first start takes about 3 minutes.' : '.';
+    if (starting && parts) {
+      if (parts.ready.length) detail += ' Ready: ' + parts.ready.join(', ') + '.';
+      if (parts.waiting.length) detail += ' Waiting: ' + parts.waiting.join(', ') + '.';
+    }
+  } else if (info.state === 'failed') {
+    text += '. OpenTAKServer could not start.';
+    if (parts?.waiting.length) text += ' Not ready: ' + parts.waiting.join(', ') + '.';
+    text += ' See journalctl -u manet-ots.';
+  } else if (info.state) {
+    const labels = {active: 'Running', inactive: 'Stopped'};
+    text += '. Local service: ' + (labels[info.state] || 'Status unavailable') + '.';
+  }
+  document.getElementById('ots-host-status').classList.toggle('ots-live', transitioning);
+  const state = document.getElementById('ots-host-state');
+  const note = document.getElementById('ots-host-detail');
+  if (state.textContent !== text) state.textContent = text;
+  if (note.textContent !== detail) note.textContent = detail;
+  otsElapsed = transitioning && Number.isFinite(info.elapsed_seconds)
+    ? {seconds: info.elapsed_seconds, sample: performance.now()} : null;
+  // Keep the ticking text outside the live region so only status changes are announced.
+  if (otsElapsed) updateOtsElapsed();
+  else document.getElementById('ots-host-elapsed').textContent = '';
+}
+
+async function refreshOtsStatus() {
+  if (otsBusy || otsReading || document.hidden) return;
+  const start = document.getElementById('btn-ots-start');
+  const stop = document.getElementById('btn-ots-stop');
+  const revision = otsRevision;
+  otsReading = true;
+  try {
+    const r = await manageFetch(U('/api/ots'));
+    if (!r.ok) throw new Error('Could not read OpenTAKServer status.');
+    const info = await r.json();
+    if (revision !== otsRevision) return;
+    const hosts = info.active_hosts || [];
+    const phases = {quiescing: 'stopping changes here', 'copying files': 'sending the final files',
+                    promoting: 'starting OTS there', uncertain: 'waiting for it to confirm',
+                    interrupted: 'stopped before it finished. This radio still holds the service'};
+    const role = info.handover ? '. Moving OTS to ' + info.handover.hostname + ': '
+        + (phases[info.handover.phase] || info.handover.phase)
+        + (info.handover.error ? ' (' + info.handover.error + ')' : '')
+      : info.moved_to ? '. OTS moved from this radio to ' + info.moved_to
+      : info.copy ? '. This radio keeps a live copy of the service from ' + info.copy.source
+        + (info.copy.state === 'streaming' ? '' : ' (' + info.copy.state + ')') : '';
+    document.getElementById('btn-ots-confirm').hidden = info.handover?.phase !== 'uncertain';
+    document.getElementById('btn-ots-resume').hidden = info.handover?.phase !== 'interrupted';
+    const hostLabel = (hosts.length > 1 ? 'Multiple OTS hosts announced: ' + hosts.join(', ')
+      : hosts.length ? 'OTS host: ' + hosts[0] : 'No active OTS host announced') + role;
+    if (!info.installed) {
+      showOtsMigration(false);
+      renderOtsHostStatus(hostLabel + (info.configured ? '. Local installation pending.' : '.'));
+      start.disabled = stop.disabled = true;
+      return;
+    }
+    if (otsPending && performance.now() < otsPending.until &&
+        (otsPending.enabled ? ['inactive', 'failed'].includes(info.state)
+                            : ['active', 'activating'].includes(info.state))) {
+      showOtsMigration(false);
+      // The marker shows from the click, before systemd reports the change.
+      renderOtsHostStatus(hostLabel, {state: otsPending.enabled ? 'activating' : 'deactivating'});
+      start.disabled = stop.disabled = true;
+      return;
+    }
+    otsPending = null;
+    showOtsMigration(Boolean(info.can_plan_migration));
+    renderOtsHostStatus(hostLabel, info);
+    start.disabled = Boolean(info.peer_host || info.copy || info.moved_to || info.handover)
+      || !['inactive', 'failed'].includes(info.state);
+    stop.disabled = !info.enabled && !['active', 'activating'].includes(info.state);
+    if (info.state === 'deactivating') stop.disabled = true;
+  } catch (error) {
+    if (revision !== otsRevision) return;
+    showOtsMigration(false);
+    renderOtsHostStatus(error.message);
+    start.disabled = stop.disabled = true;
+  } finally { otsReading = false; }
+}
+
+async function setOtsHost(enabled) {
+  if (otsBusy) return;
+  otsBusy = true;
+  otsRevision++;
+  showOtsMigration(false);
+  document.getElementById('btn-ots-start').disabled = true;
+  document.getElementById('btn-ots-stop').disabled = true;
+  try {
+    const r = await manageFetch(U('/api/ots'), {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled})});
+    if (!r.ok) throw new Error('Could not change the OpenTAKServer host state.');
+    otsPending = {enabled, until: performance.now() + 10000};
+    renderOtsHostStatus('OTS', {state: enabled ? 'activating' : 'deactivating'});
+  } catch (error) {
+    toast(error.message, 'err');
+  } finally { otsBusy = false; }
+  refreshOtsStatus();
 }
 
 // ── Fetch status ─────────────────────────────────────────────────────────────
@@ -3996,11 +4691,19 @@ async function refreshStatus() {
   finally { configFetchBusy = false; }
 }
 
+let appliedEudSsid = '';
+let appliedEudMode = 'wired';
+let appliedEudKey = '';
+
 // ── Populate form from current config ────────────────────────────────────────
 function populateForm(cfg) {
-  setVal('f-eud',              cfg.eud              || 'wired');
-  setText('f-lan-ap-ssid',     cfg.ap_ssid          || 'Unavailable');
-  setVal('f-lan-ap-key',       cfg.lan_ap_key        || '');
+  appliedEudSsid = cfg.lan_ap_ssid || '';
+  appliedEudMode = cfg.eud || 'wired';
+  appliedEudKey = cfg.lan_ap_key || '';
+  setVal('f-eud',              appliedEudMode);
+  setVal('f-lan-ap-ssid',       appliedEudSsid);
+  setText('f-ap-broadcast',    cfg.ap_ssid          || 'Unavailable');
+  setVal('f-lan-ap-key',       appliedEudKey);
   setText('f-max-euds',        cfg.max_euds_per_node || '-');
   setVal('f-mesh-ssid',        cfg.mesh_ssid         || '');
   setVal('f-mesh-key',         cfg.mesh_key          || '');
@@ -4022,10 +4725,28 @@ function getChk(id)    { const el = document.getElementById(id); return el ? el.
 // ── Render status panel ───────────────────────────────────────────────────────
 let formPopulated = false;
 function renderStatus(s) {
+  if (s.radio_wipe) renderRadioWipe(s.radio_wipe);
   // Populate form once from live config
   if (!formPopulated && s.current_config) {
     populateForm(s.current_config);
     formPopulated = true;
+  }
+  if (s.current_config) {
+    const cfg = s.current_config;
+    const name = cfg.lan_ap_ssid || '';
+    if (document.getElementById('f-lan-ap-ssid').value === appliedEudSsid) {
+      setVal('f-lan-ap-ssid', name);
+    }
+    appliedEudSsid = name;
+    const mode = cfg.eud || 'wired';
+    if (getVal('f-eud') === appliedEudMode) setVal('f-eud', mode);
+    appliedEudMode = mode;
+    const key = cfg.lan_ap_key || '';
+    if (document.getElementById('f-lan-ap-key').value === appliedEudKey) {
+      setVal('f-lan-ap-key', key);
+    }
+    appliedEudKey = key;
+    setText('f-ap-broadcast', cfg.ap_ssid || 'Unavailable');
   }
 
   document.getElementById('node-count').textContent = s.total_nodes || '0';
@@ -4131,9 +4852,10 @@ function renderStatus(s) {
 
 // ── Read form into config object ──────────────────────────────────────────────
 function readForm() {
-  return {
+  const name = document.getElementById('f-lan-ap-ssid').value;
+  const config = {
     eud:               getVal('f-eud'),
-    lan_ap_key:        getVal('f-lan-ap-key'),
+    lan_ap_key:        document.getElementById('f-lan-ap-key').value,
     mesh_ssid:         getVal('f-mesh-ssid'),
     mesh_key:          getVal('f-mesh-key'),
     ipv4_network:      getVal('f-ipv4-network'),
@@ -4144,11 +4866,37 @@ function readForm() {
     auto_update:       getChk('f-auto-update')   ? 'y' : 'n',
     admin_password:    getVal('f-admin-password'),
   };
+  if (name !== appliedEudSsid) config.lan_ap_ssid = name;
+  return config;
+}
+
+function validEudSsid(name) {
+  return name && name === name.trim() && !/["'\x00-\x1f\x7f]/.test(name)
+    && new TextEncoder().encode(name).length <= 27;
+}
+
+function eudStageError(cfg) {
+  if (cfg.eud !== appliedEudMode && ['wireless', 'auto'].includes(cfg.eud)) {
+    if (!validEudSsid(appliedEudSsid)) return 'Set and apply the mesh EUD Wi-Fi name first.';
+    const key = cfg.lan_ap_key || appliedEudKey;
+    if (key.length < 8 || key.length > 63 || /[^\x20-\x7e]/.test(key)) {
+      return 'Enter this radio’s EUD Wi-Fi password (8-63 printable ASCII characters).';
+    }
+  }
+  if ('lan_ap_ssid' in cfg && !validEudSsid(cfg.lan_ap_ssid)) {
+    return 'Enter an EUD Wi-Fi name of 1-27 UTF-8 bytes without quotes, control characters or spaces at either end.';
+  }
+  return '';
 }
 
 // ── Stage changes ─────────────────────────────────────────────────────────────
 async function stageChanges() {
   const cfg = readForm();
+  const error = eudStageError(cfg);
+  if (error) {
+    cfgShowMsg(error, 'err');
+    return;
+  }
   cfgShowMsg('Staging...', 'muted');
   try {
     const r   = await manageFetch('/api/admin/stage', {
@@ -4171,7 +4919,7 @@ async function stageChanges() {
       await refreshStatus();
     } else {
       toast('Stage failed: ' + (res.error || r.status), 'err');
-      cfgShowMsg('Stage failed.', 'err');
+      cfgShowMsg(res.error || 'Stage failed.', 'err');
     }
   } catch(e) {
     toast('Stage error: ' + e, 'err');
@@ -4216,6 +4964,113 @@ async function cancelPending() {
     }
   } catch(e) {}
 }
+
+let radioWipe = null;
+let radioWipeChoice = null;
+let radioWipeBusy = false;
+
+function radioWipeTime(seconds) {
+  return seconds ? new Date(seconds * 1000).toLocaleString() : 'Unknown';
+}
+
+function radioWipeDrop(wipe) {
+  if (!wipe.oldest) return '';
+  const order = wipe.orders.find(entry => entry.fingerprint === wipe.oldest);
+  const short = wipe.oldest.slice(0, 8);
+  const label = order?.name ? `${order.name} (${short})` : short;
+  return `This order will replace the oldest order for ${label}.`;
+}
+
+function renderRadioWipe(wipe) {
+  if (!wipe) return;
+  radioWipe = wipe;
+  const select = document.getElementById('radio-wipe-target');
+  const selected = select.value;
+  if (document.activeElement !== select) {
+    const prompt = wipe.unavailable ? 'Radios unavailable' :
+      (wipe.radios.length ? 'Select a radio' : 'No radio certificates seen');
+    select.replaceChildren(new Option(prompt, ''));
+    for (const radio of wipe.radios) {
+      const local = radio.local ? ' (this radio)' : '';
+      select.add(new Option(`${radio.name}${local} · ${radio.fingerprint.slice(0, 8)} · Last seen ${radioWipeTime(radio.last_seen)}`,
+                            radio.fingerprint));
+    }
+    select.value = wipe.radios.some(radio => radio.fingerprint === selected) ? selected : '';
+  }
+  document.getElementById('radio-wipe-open').disabled = !select.value || radioWipeBusy;
+  setText('radio-wipe-capacity', radioWipeDrop(wipe));
+  const list = document.getElementById('radio-wipe-orders');
+  list.replaceChildren();
+  for (const entry of wipe.orders) {
+    const row = document.createElement('li');
+    const state = entry.confirmed_at
+      ? `Wipe acknowledged (${radioWipeTime(entry.confirmed_at)})`
+      : 'Waiting for the radio';
+    const short = entry.fingerprint.slice(0, 8);
+    row.textContent = `${entry.name ? entry.name + ' · ' : ''}${short} · ${state}`;
+    list.append(row);
+  }
+  list.hidden = !wipe.orders.length;
+  setText('radio-wipe-empty', wipe.unavailable ? 'Wipe orders unavailable.' : 'No wipe orders.');
+  document.getElementById('radio-wipe-empty').hidden = !!wipe.orders.length;
+}
+
+function showRadioWipe() {
+  const fingerprint = document.getElementById('radio-wipe-target').value;
+  const target = radioWipe?.radios.find(radio => radio.fingerprint === fingerprint);
+  if (!target || radioWipeBusy) return;
+  radioWipeChoice = {...target, oldest: radioWipe.oldest};
+  setVal('radio-wipe-name', '');
+  setText('radio-wipe-error', '');
+  setText('radio-wipe-name-label', `Type ${target.name} to confirm`);
+  setText('radio-wipe-drop', radioWipeDrop(radioWipe));
+  document.getElementById('radio-wipe-dialog').showModal();
+}
+
+document.addEventListener('change', event => {
+  if (event.target.id === 'radio-wipe-target') {
+    document.getElementById('radio-wipe-open').disabled = !event.target.value || radioWipeBusy;
+  }
+});
+document.addEventListener('click', event => {
+  if (event.target.id === 'radio-wipe-cancel' && !radioWipeBusy) {
+    document.getElementById('radio-wipe-dialog').close();
+  }
+});
+document.addEventListener('submit', async event => {
+  if (event.target.id !== 'radio-wipe-form') return;
+  event.preventDefault();
+  if (radioWipeBusy || !radioWipeChoice) return;
+  const name = document.getElementById('radio-wipe-name').value;
+  if (name !== radioWipeChoice.name) {
+    setText('radio-wipe-error', 'Type the selected radio’s name exactly.');
+    return;
+  }
+  const button = document.getElementById('radio-wipe-submit');
+  radioWipeBusy = true;
+  button.disabled = true;
+  setText('radio-wipe-error', 'Sending the order…');
+  try {
+    const response = await manageFetch('/api/admin/radio-wipe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({fingerprint: radioWipeChoice.fingerprint, name,
+                            replace_oldest: radioWipeChoice.oldest}),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Could not send the order.');
+    document.getElementById('radio-wipe-dialog').close();
+    setText('radio-wipe-status', 'Wipe order issued.');
+    await refreshStatus();
+  } catch (error) {
+    setText('radio-wipe-error', error.message);
+    await refreshStatus();
+  } finally {
+    radioWipeBusy = false;
+    button.disabled = false;
+    document.getElementById('radio-wipe-open').disabled = !document.getElementById('radio-wipe-target').value;
+  }
+});
 
 function skipRollback() {
   const el = document.getElementById('f-no-rollback');
@@ -4525,8 +5380,8 @@ def render_dashboard(nonce=None):
           <summary>How this affects your connection</summary>
           <p>The page asks before a scan needs to stop your phone hotspot.
           A mesh radio used for internet stops carrying mesh traffic.
-          If your phone uses this node's Wi-Fi and you choose the 2.4 GHz
-          mesh radio, only HaLow connects the other nodes.</p>
+          The 5 GHz mesh radio can carry your phone hotspot and the mesh
+          together.</p>
           <p>The onboard Wi-Fi carries no mesh traffic, so using it leaves
           the mesh as it is. If it runs your phone hotspot, choose whether
           the hotspot moves to the 5 GHz mesh radio or turns off while
@@ -4644,6 +5499,27 @@ class ManageRoutes:
         elif path == '/api/uplink/wifi':
             self.send_json(wifi_uplink_status())
 
+        elif path == '/api/ots':
+            try:
+                self.send_json(ots_status(include_progress=True))
+            except (OSError, subprocess.SubprocessError):
+                self.send_json({'error': 'Could not read OpenTAKServer status.'}, 503)
+
+        elif path == '/api/ots/replicas':
+            try:
+                self.send_json(ots_replicas_view())
+            except (OSError, subprocess.SubprocessError, Busy):
+                self.send_json({'error': 'Could not read the copies of this service.'}, 503)
+
+        elif path == '/api/ots/targets':
+            try:
+                if not ots_status()['can_plan_migration']:
+                    self.send_json({'error': 'Open migration planning from the active OTS host.'}, 409)
+                    return
+                self.send_json(STATUS_CACHE.get('ots-migration-targets', ots_migration_targets))
+            except (OSError, subprocess.SubprocessError, Busy):
+                self.send_json({'error': 'Could not read migration targets.'}, 503)
+
         elif path == '/api/voice':
             try:
                 # Voice follows its two-second state cadence. Other probes use
@@ -4710,7 +5586,73 @@ class ManageRoutes:
         # The outer handler serializes writes and supplies bounded body reads.
         body = self.read_body() or b'{}'
 
-        if path == '/api/interface/toggle':
+        if path == '/api/ots':
+            if not self.allow_local_json_write():
+                return
+            try:
+                req = json.loads(body)
+                if not isinstance(req, dict) or type(req.get('enabled')) is not bool:
+                    self.send_json({'error': 'Send an enabled boolean.'}, 400)
+                    return
+            except (ValueError, UnicodeError):
+                self.send_json({'error': 'Invalid JSON.'}, 400)
+                return
+            if not OTS_READY.is_file():
+                self.send_json({'error': 'OpenTAKServer is not installed on this radio.'}, 409)
+                return
+            role = ots_status()
+            if req['enabled'] and (role.get('copy') or role.get('moved_to')):
+                self.send_json({'error': 'This radio holds a copy of the OTS service. '
+                                         'Move the service here from the active host.'
+                                if role.get('copy') else
+                                'The OTS service moved to ' + str(role['moved_to']) + '.'}, 409)
+                return
+            try:
+                action = 'enable' if req['enabled'] else 'disable'
+                subprocess.run(['systemctl', '--no-block', action, '--now', OTS_UNIT],
+                               check=True, capture_output=True, timeout=5)
+                self.send_json({'ok': True}, 202)
+            except (OSError, subprocess.SubprocessError):
+                self.send_json({'error': 'Could not change the OpenTAKServer host state.'}, 503)
+
+        elif path in ('/api/ots/replicas/copy', '/api/ots/replicas/remove', '/api/ots/replicas/promote',
+                      '/api/ots/handover/confirm', '/api/ots/handover/resume'):
+            if not self.allow_local_json_write():
+                return
+            try:
+                req = json.loads(body)
+            except (ValueError, UnicodeError):
+                req = None
+            kind = path.rsplit('/', 1)[1]
+            node_id = 'handover' if kind in ('confirm', 'resume') else (
+                req.get('id') if isinstance(req, dict) else None)
+            if not isinstance(node_id, str) or not re.fullmatch(r'[0-9A-Fa-f]{1,32}|handover', node_id):
+                self.send_json({'error': 'Send the radio ID.'}, 400)
+                return
+            try:
+                status, error = start_ots_action(kind, node_id)
+            except (OSError, subprocess.SubprocessError):
+                status, error = 503, 'Could not read the OTS host state.'
+            self.send_json({'ok': True} if error is None else {'error': error}, status)
+
+        elif path == '/api/ots/replicas/check':
+            if not self.allow_local_json_write():
+                return
+            try:
+                req = json.loads(body)
+            except (ValueError, UnicodeError):
+                req = None
+            node_id = req.get('id') if isinstance(req, dict) else None
+            if not isinstance(node_id, str) or not re.fullmatch(r'[0-9A-Fa-f]{1,32}', node_id):
+                self.send_json({'error': 'Send the radio ID to check.'}, 400)
+                return
+            try:
+                status, error = start_ots_check(node_id)
+            except (OSError, subprocess.SubprocessError):
+                status, error = 503, 'Could not read the OTS host state.'
+            self.send_json({'ok': True} if error is None else {'error': error}, status)
+
+        elif path == '/api/interface/toggle':
             try:
                 req      = json.loads(body)
                 node_ip  = req.get('node_ip', '')

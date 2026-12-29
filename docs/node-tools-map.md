@@ -111,11 +111,12 @@ and [dispatcher ownership](../MANET/networkd-dispatcher/README.md).
 | [gateway-route-manager.sh](../MANET/node_tools/gateway-route-manager.sh) | Select a reachable gateway and maintain the Linux mesh default route with hysteresis. |
 | [usb-ethernet-watch.sh](../MANET/node_tools/usb-ethernet-watch.sh) | Pass USB Ethernet/tether hotplug into role detection. |
 | [manet_wifi_uplink.py](../MANET/node_tools/manet_wifi_uplink.py) | Reserve a local built-in Wi-Fi client, scan nearby APs, and follow its channel with the shared EUD AP. |
+| [manet-migrate-0589.py](../MANET/node_tools/manet-migrate-0589.py) | Return a mesh radio that an older release had given to the hotspot, and rename `operator_name`. |
 | [manet-retire-uplink.py](../MANET/node_tools/manet-retire-uplink.py) | Remove retired external Wi-Fi uplink artifacts during updates. |
 | [manet_wifi_saved.py](../MANET/node_tools/manet_wifi_saved.py) | Keep successful uplink credentials private on this node, shared by built-in radios. |
 | [manet_wifi_events.py](../MANET/node_tools/manet_wifi_events.py) | Deliver supplicant, hostapd, link/address, and local-file events to the optional Wi-Fi follower without periodic helper commands. |
 | [manet_ap_mesh.py](../MANET/node_tools/manet_ap_mesh.py) | Transfer the candidate physical interface between AP and mesh ownership. |
-| [manet_eud_ap.py](../MANET/node_tools/manet_eud_ap.py) | Keep the flash-time AP name fixed and activate local password changes with recovery. |
+| [manet_eud_ap.py](../MANET/node_tools/manet_eud_ap.py) | Apply and authenticate the shared AP name, and stage current hostapd credentials. |
 | [prepare-ap-iface.sh](../MANET/node_tools/prepare-ap-iface.sh) | Withdraw mesh ownership before each hostapd preparation. |
 | [manet-ap-guard.sh](../MANET/node_tools/manet-ap-guard.sh) | Prevent a mesh supplicant starting on a candidate owned by the AP. |
 | [manet-dhcp-isolation.py](../MANET/node_tools/manet-dhcp-isolation.py) | Install local DHCP/discovery confinement at the bridge boundary. |
@@ -184,6 +185,15 @@ the presence of these files is not evidence of a working field capability.
 | [manet_phone.py](../MANET/node_tools/manet_phone.py) | Select location/feedback for the admitted phone from supplied observations. |
 | [manet_cot.py](../MANET/node_tools/manet_cot.py) | Build CoT XML and parse untrusted marker candidates. |
 | [manet_tak.py](../MANET/node_tools/manet_tak.py) | Decode bounded mesh v1/XML self SA into the shared phone observation type. |
+| [manet_tak_vip.py](../MANET/node_tools/manet_tak_vip.py) | Claim, announce, and release the reserved TAK IPv4 address and refresh the local registry flag. |
+| [manet_ots_peer.py](../MANET/node_tools/manet_ots_peer.py) | Verify a signed radio hello and authenticate copy requests with the admin password. |
+| [manet_radio_wipe.py](../MANET/node_tools/manet_radio_wipe.py) | Authenticate and carry bounded certificate-bound wipe orders, receipts and revocations. |
+| [manet-radio-wipe.py](../MANET/node_tools/manet-radio-wipe.py) | Erase the selected local radio disk with preopened devices and memory-resident execution. |
+| [manet_ots_trust.py](../MANET/node_tools/manet_ots_trust.py) | Fetch missing phone issuer certificates on the active OTS host and maintain the CoT listener and nginx trust files. |
+| [manet_ots_copy.py](../MANET/node_tools/manet_ots_copy.py) | Create, follow, remove and promote live copies of the OTS service, and lift MT7916 duty limits during an initial copy. |
+| [manet_ots_relay.py](../MANET/node_tools/manet_ots_relay.py) | Relay PostgreSQL replication and OTS files between a host and its copies, admitting only pinned certificates. |
+| [manet_ots_replica.py](../MANET/node_tools/manet_ots_replica.py) | Describe the local OTS service and answer whether this radio can hold a copy of another host's service. |
+| [manet_tak_package.py](../MANET/node_tools/manet_tak_package.py) | Issue an ATAK connection package, with a client certificate from this radio, to a phone on its EUD pool. |
 | [manet_gnss.py](../MANET/node_tools/manet_gnss.py) | Track per-receiver fix freshness and anomaly hints independently of system-clock slew. |
 | [manet-positioning.py](../MANET/node_tools/manet-positioning.py) | Orchestrate experimental ranging/monitoring/solving and socket-free simulation. |
 | [manet_ranging.py](../MANET/node_tools/manet_ranging.py) | Event-driven data/ACK ranging protocol and timing state; not 802.11mc FTM. |

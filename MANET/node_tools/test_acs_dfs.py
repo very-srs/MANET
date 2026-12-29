@@ -278,7 +278,7 @@ else:
             self.radar()  # Event entry must not acquire the held ACS lock.
         commands = (self.root / 'commands').read_text().splitlines()
         self.assertEqual(commands[:2], [
-            'wpa_cli -i wlan1 raw MANET_DFS_STATUS',
+            'wpa_cli -s /run -i wlan1 raw MANET_DFS_STATUS',
             'iw dev wlan1 switch freq 5200 HT20 beacons 3 block-tx'])
         for type_id in (74, 75):
             envelope = json.loads((self.root / f'sent-{type_id}').read_text())

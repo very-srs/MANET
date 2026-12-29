@@ -108,6 +108,9 @@ class DispatchHarness(unittest.TestCase):
         helper = self.root / 'bin' / 'manet_ap_mesh.py'
         helper.write_text('import os, sys\nroot = os.environ["REVIEW_ROOT"]\n'
                           'open(root + "/calls", "a").write("ap-mesh-helper " + " ".join(sys.argv[1:]) + "\\n")\n'
+                          'if sys.argv[1:] == ["target"]:\n'
+                          '    print(open(root + "/ap_interface").read().strip())\n'
+                          '    sys.exit(0)\n'
                           'reply = root + "/helper-reply"\n'
                           'text = open(reply).read() if os.path.exists(reply) else "0|{}"\n'
                           'code, _, body = text.partition("|")\n'
@@ -168,6 +171,7 @@ class DispatchHarness(unittest.TestCase):
                    PYTHONPATH=str(TOOLS), MANET_MESH_CONF=str(self.root / 'mesh.conf'),
                    MANET_WIFI_UPLINK_CONFIG=str(self.root / 'wifi-uplink.json'),
                    MANET_ETH_DETECT_LOCK=str(self.eth_lock),
+                   MANET_RADIO_SETUP_LOCK=str(self.root / 'run/setup.lock'),
                    MANET_AP_MESH_HELPER=str(self.root / 'bin' / 'manet_ap_mesh.py'),
                    MANET_UPLINK_SPEED=str(self.root / 'bin' / 'uplink-speed'))
         env.update(extra_env or {})
@@ -185,6 +189,18 @@ class DispatchHarness(unittest.TestCase):
 
 
 class WiredEudTests(DispatchHarness):
+    def test_shared_ap_cannot_start_after_a_concurrent_pause(self):
+        self.mode('wireless')
+        (self.root / 'ap_interface').write_text('manetap')
+        unit = self.root / 'active/hostapd.service'
+        unit.touch()
+        (self.root / 'bin/systemctl').write_text(STUB.replace(
+            'is-active) ', 'is-active) if [ -f "$T/active/${@: -1}" ]; '
+            'then rm "$T/active/${@: -1}"; exit 0; fi; '))
+        calls = self.dispatch()
+        self.assertFalse(unit.exists())
+        self.assertNotIn('systemctl start hostapd.service', calls)
+
     def test_scan_role_lock_defers_dispatcher_hostapd_start(self):
         self.mode('wireless')
         with (self.root / 'run/manet-ap-role.lock').open('a') as lock:
@@ -694,6 +710,7 @@ class UplinkPriorityTests(DispatchHarness):
             ['bash', str(script)], capture_output=True, text=True, timeout=15,
             env=dict(os.environ, **self.env, REVIEW_ROOT=root, IFACE=iface,
                      MANET_TOOLS_DIR=root, MANET_ETH_LOCK_HELD=str(held),
+                     MANET_RADIO_SETUP_LOCK=str(self.root / 'run/setup.lock'),
                      MANET_ETH_FORCE_CLEANUP=str(force),
                      PATH=root + '/bin:' + os.environ['PATH']))
         self.assertEqual(result.returncode, 0, result.stderr)

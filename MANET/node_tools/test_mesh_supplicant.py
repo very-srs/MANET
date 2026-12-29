@@ -73,6 +73,7 @@ class MeshSupplicantTests(unittest.TestCase):
                     self.assertEqual(result.count(
                         '    max_oper_chwidth=0\n'), 2)
                     self.assertEqual(result.count('    disable_ht40=1\n'), 2)
+                    self.assertEqual(result.count('beacon_int=100\n'), 2 if frequency == 5805 else 0)
                     self.assertIn(f'frequency={frequency}\n', result)
                     self.assertEqual(result.count('sae_password="secret"'), 2)
                     self.assertNotRegex(result, r'(?m)^\s*'
@@ -165,6 +166,8 @@ class MeshSupplicantTests(unittest.TestCase):
                                     MESH_NAME='test', KEY='test-password',
                                     mesh_ssid='test', mesh_key='test-password'))
             text = path.read_text()
+            if index < 2:
+                self.assertEqual('beacon_int=100\n' in text, index == 0)
             seconds = 10 if index < 2 else 300
             self.assertIn(f'mesh_max_inactivity={seconds}\n',
                           text.split('network={')[0])

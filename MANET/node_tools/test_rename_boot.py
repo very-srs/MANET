@@ -10,6 +10,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parent
 SETUP = (TOOLS / 'radio-setup.sh').read_text()
 BATMAN = (TOOLS / 'batman-if-setup.sh').read_text()
+COMMON = (TOOLS / 'manet-common.sh').read_text()
 ROLES = ('mesh_if', 'mesh_24_if', 'mesh_5_if', 'halow_if', 'no_mesh_if',
          'iface_map', 'ap_interface')
 
@@ -65,7 +66,7 @@ reboot() {
 }
 '''
         body += section(SETUP, '# Create directory and files', '# Log what we found')
-        body += section(SETUP, 'AP_INTERFACE=""', '# === CLEANUP STALE PER-INTERFACE')
+        body += section(SETUP, '# Record only a dedicated non-mesh AP', '# === CLEANUP STALE PER-INTERFACE')
         body += section(SETUP, 'declare -A pinned_names=()', '# Mesh (SAE) supplicant config')
         body += '\ncp /var/lib/* before/\n'
         body += section(SETUP, 'declare -A runtime_roles=()', '# Start the services enabled above')
@@ -124,18 +125,19 @@ echo "${nonmesh_ifaces[*]}|${halow_ifaces[*]}"
 '''
         self.assertEqual(self.shell(body).stdout.strip(), 'wlan1 wlan0|wlan2')
 
-    def test_ap_reservation_and_band_survive_rewrite(self):
+    def test_only_a_dedicated_ap_is_recorded_and_mesh_roles_survive_rewrite(self):
+        # A mesh radio is never reserved for EUD Wi-Fi at setup, in any mode.
         for dedicated in (False, True):
-            with self.subTest(dedicated=dedicated):
-                self.setup_run(mesh=('wlan4', 'wlan5'), band24='wlan4', band5='wlan5',
-                               nonmesh=('wlan6',) if dedicated else (), ap=True)
-                roles = self.roles('at-reboot')
-                self.assertEqual(roles['ap_interface'], ['wlan3' if dedicated else 'wlan0'])
-                self.assertEqual(roles['mesh_if'], ['wlan0', 'wlan1'] if dedicated else ['wlan1'])
-                self.assertEqual(roles['mesh_24_if'], ['wlan0'] if dedicated else [])
-                self.assertEqual(roles['mesh_5_if'], ['wlan1'])
-                self.assertEqual((self.root / 'var/lib/ap_mesh_band').read_text().strip(),
-                                 '' if dedicated else '2.4')
+            for ap in (False, True):
+                with self.subTest(dedicated=dedicated, ap=ap):
+                    self.setup_run(mesh=('wlan4', 'wlan5'), band24='wlan4', band5='wlan5',
+                                   nonmesh=('wlan6',) if dedicated else (), ap=ap)
+                    roles = self.roles('at-reboot')
+                    self.assertEqual(roles['ap_interface'], ['wlan3'] if dedicated else [])
+                    self.assertEqual(roles['mesh_if'], ['wlan0', 'wlan1'])
+                    self.assertEqual(roles['mesh_24_if'], ['wlan0'])
+                    self.assertEqual(roles['mesh_5_if'], ['wlan1'])
+                    self.assertFalse((self.root / 'var/lib/ap_mesh_band').exists())
 
     def test_no_rename_keeps_runtime_roles_and_does_not_reboot(self):
         for args in ({}, {'mesh': ('wlan0',), 'band5': 'wlan0'},
@@ -252,9 +254,9 @@ class BatmanWaitTests(unittest.TestCase):
             (root / 'mesh_if').write_text('absent\n')
             for role in ('halow_if', 'no_mesh_if'):
                 (root / role).write_text('')
-            body = function(BATMAN, 'refresh_interfaces')
+            body = function(COMMON, 'borrowed_eud_ap') + '\n' + function(BATMAN, 'refresh_interfaces')
             body = body.replace('/var/lib', directory).replace('/sys/class/net', directory)
-            result = self.shell('set -e\nsleep() { echo "SLEEP:$1"; }\n' + body +
+            result = self.shell(f'set -e\nMANET_ACS_RUN_DIR={directory}\nsleep() {{ echo "SLEEP:$1"; }}\n' + body +
                                 '\nrefresh_interfaces\n')
             self.assertEqual(result.stdout.count('SLEEP:1'), 10)
             self.assertIn('after 10s', result.stderr)

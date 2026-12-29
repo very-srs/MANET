@@ -42,8 +42,8 @@ RECOVERY_UNITS = {
     'manet-update-finish.service': 'multi-user.target.wants',
     'manet-kernel-trial-guard.service': 'multi-user.target.wants',
 }
-# Resident node_tools processes from MANET/systemd. Manager PartOf children
-# restart below with node-manager. Boot/setup oneshots must not be replayed.
+# Resident node_tools processes from MANET/systemd. PartOf children restart
+# with their parent unit. Boot/setup oneshots must not be replayed.
 RUNTIME_SERVICES = (
     'gps-reader.service', 'manet-positioning.service', 'manet-atak.service',
     'mesh-voice.service', 'button-monitor.service', 'sae-watchdog.service',
@@ -87,6 +87,7 @@ REQUIRED = MARKERS | {
     "usr/local/bin/manet-radio-names.py",
     "usr/local/bin/manet-os-cleanup.py",
     "usr/local/bin/manet-retire-uplink.py",
+    "usr/local/bin/manet-migrate-0589.py",
     "etc/systemd/system/manet-radio-names.service",
     "etc/systemd/system/hostapd.service.d/10-manet-prepare.conf",
     "etc/systemd/system/dnsmasq.service.d/10-manet-resolved.conf",
@@ -138,6 +139,15 @@ REQUIRED = MARKERS | {
     "etc/systemd/system/manet-mt7916-firmware.path",
     "usr/local/bin/manet_measurement_storage.py",
     "usr/local/bin/mesh-hosts-update.sh", "usr/local/bin/manet_hosts.py",
+    "usr/local/bin/manet_tak_vip.py", "usr/local/bin/manet_service_handover.py",
+    "usr/local/bin/manet_ots_peer.py", "usr/local/bin/manet_ots_replica.py",
+    "usr/local/bin/manet_tak_package.py",
+    "usr/local/bin/manet_ots_copy.py", "usr/local/bin/manet_ots_relay.py",
+    "usr/local/bin/manet_ots_trust.py",
+    "etc/systemd/system/manet-ots-peer.socket", "etc/systemd/system/manet-ots-peer@.service",
+    "etc/systemd/system/manet-ots-replication.socket", "etc/systemd/system/manet-ots-replication@.service",
+    "etc/systemd/system/manet-ots-upstream.service", "etc/systemd/system/manet-ots-copy.service",
+    "etc/systemd/system/manet-ots-seed.service",
     "usr/local/bin/manet_config_io.py",
     "usr/local/bin/manet_config_journal.py",
     "usr/local/bin/mesh-config-sync.py", "usr/local/bin/mesh-config-apply.sh",
@@ -916,6 +926,9 @@ class Updater:
         run_command([str(self.destination('usr/local/bin/manet-retire-uplink.py')),
                      '--root', str(self.root)])
         run_command(["systemctl", "daemon-reload"])
+        if self.destination('etc/manet/tak-pki/issuer.key').is_file():
+            run_command(['systemctl', 'enable', 'manet-ots-peer.socket'])
+            run_command(['systemctl', 'start', '--no-block', 'manet-ots-peer.socket'])
         run_command(['systemctl', 'enable', '--now', 'manet-dfs-watch.service'])
         run_command(['systemctl', 'is-active', '--quiet', 'manet-dfs-watch.service'])
         # Preserve MAC-matched DHCP files while disabling unqualified DNS.

@@ -43,6 +43,8 @@ class ChunkClaimsTests(unittest.TestCase):
             MESH_REGISTRY_STALE_AFTER='300',
             MESH_REGISTRY_OBSERVED_FILE=str(self.root / 'observed' / 'observed.tsv'),
             MESH_UPTIME_FILE=str(self.root / 'uptime'),
+            MANET_RUN_DIR=str(self.root / 'run'),
+            MANET_WIPE_STATE_DIR=str(self.root / 'wipe-state'),
             REVIEW_RECORDS=str(self.records),
         )
         self.set_uptime(1000)
@@ -59,7 +61,7 @@ class ChunkClaimsTests(unittest.TestCase):
             'esac\n'
         )
         alfred.chmod(0o755)
-        for kind in (67, 68):
+        for kind in (67, 68, 80):
             (self.records / str(kind)).write_text('')
 
     def encode(self, kind, *args):

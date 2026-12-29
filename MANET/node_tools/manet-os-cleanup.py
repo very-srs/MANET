@@ -125,7 +125,7 @@ def runtime_policy(root=Path('/')):
         keep['cron.service'] = 'cron consumers require review: ' + ', '.join(jobs)
     else:
         system['cron.service'] = 'no cron consumers beyond jobs that exit under systemd'
-    # lvm2 also covers inactive/offline operator volumes, not just mounted ones.
+    # lvm2 also covers inactive or offline volumes a user added, not just mounted ones.
     lvm = (root / 'usr/sbin/lvm').exists() or any(
         p.read_text().startswith('LVM-') for p in (root / 'sys/class/block').glob('*/dm/uuid'))
     for unit in ('e2scrub_all.timer', 'e2scrub_reap.service'):
@@ -281,7 +281,7 @@ def run(apply=False, force=False):
         raise RuntimeError('Boot the MANET kernel before cleaning up the OS')
     marker = STATE / 'complete'
     if apply and not force and marker.exists() and marker.read_text().strip() == PROFILE:
-        print('OS cleanup already completed; operator additions are preserved')
+        print('OS cleanup already completed; anything added since then is kept')
         return
     if Path('/proc/swaps').read_text().splitlines()[1:]:
         raise RuntimeError('Active swap must be disabled before OS cleanup')

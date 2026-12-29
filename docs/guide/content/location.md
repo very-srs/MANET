@@ -192,7 +192,7 @@ networks. TLS cannot be rewritten by the bridge.
 The ATAK daemon is enabled by default. An absent/empty `atak` setting means
 enabled, while `n`, `no`, `0`, or `false` disables it. Phone admission requires
 an independently verified local EUD port: wired `end0`, or the active AP named
-by `/var/lib/ap_interface`. The AP requires live hostapd identity, matching
+by `/run/manet-eud-ap/interface`. The AP requires live hostapd identity, matching
 configuration, carrier, and forwarding br0 membership. Routed Ethernet does not
 prevent AP admission. A resolved br0 neighbor's MAC must be learned exclusively
 on one admitted local port, never also bat0. Each new TCP stream or UDP peer

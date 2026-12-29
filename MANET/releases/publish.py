@@ -24,6 +24,7 @@ from manet_release import (API, DOWNLOADS, OFFLINE_BUNDLES, PACKAGES, TAG_PATTER
 PROVISIONING = (
     "flash-a-radio.sh", "linux-flasher.sh", "Flash a Radio.cmd", "windows.ps1",
     "manet-flasher.ps1", "prepare-release.py", "flash-target.py", "firstrun.sh.template",
+    "mesh-pki.py", "mesh-pki.ps1", "mesh-pki-install.sh",
     "rock3a-provision.sh.template", "additional-scripts/README.md", "flasher-tools.json",
 )
 # What an offline kit carries for the flashing computer, from flasher-tools.json.

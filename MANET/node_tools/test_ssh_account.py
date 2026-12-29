@@ -146,7 +146,7 @@ foreach ($file in @('windows.ps1', 'manet-flasher.ps1')) {
     $tokens = $null; $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $env:TEST_PROVISIONING $file), [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw ($errors | Out-String) }
-    foreach ($name in @('Test-SshUsername', 'Save-Config', 'Load-Config', 'Build-MeshConf', 'Get-ReceiptText', 'Initialize-Rock3aSshAccount')) {
+    foreach ($name in @('Test-SshUsername', 'Save-Config', 'Load-Config', 'Expand-ProvisioningTokens', 'Get-ReceiptText', 'Initialize-Rock3aSshAccount')) {
         $function = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
         if ($function) { Invoke-Expression $function.Extent.Text }
     }
@@ -161,14 +161,23 @@ $CONFIG_DIR = $env:TEST_WORK
 $Script:RADIO_USER = 'field_ops-2'
 $Script:RADIO_PW = 'sample-password'
 $Script:HALOW_REGULATORY_DOMAIN = 'US'
+$Script:OTS_HOST = 'tak.mesh.example'
+$Script:OTS_BUNDLE_HASH = 'a' * 64
 $Script:answers = [Collections.Generic.Queue[string]]::new()
 $Script:answers.Enqueue('y'); $Script:answers.Enqueue('custom')
 function Read-Host { param($Prompt); return $Script:answers.Dequeue() }
 Save-Config
 $Script:RADIO_USER = 'wrong'
+$Script:OTS_HOST = ''
+$Script:OTS_BUNDLE_HASH = ''
 Load-Config (Join-Path $CONFIG_DIR 'custom.conf')
 if ($Script:RADIO_USER -cne 'field_ops-2') { throw 'Username was not restored' }
-if ((Build-MeshConf) -notmatch '(?m)^ssh_user=field_ops-2$') { throw 'Missing node setting' }
+if ($Script:OTS_HOST -cne 'tak.mesh.local' -or $Script:OTS_BUNDLE_HASH -cne ('a' * 64)) { throw 'Mesh OTS settings were not restored' }
+function Get-ReleaseInstallAsset {
+    return [pscustomobject]@{ Version = 'test'; Url = 'https://example.test/install'; Sha256 = 'a' * 64 }
+}
+$template = Get-Content -Raw (Join-Path $env:TEST_PROVISIONING 'rock3a-provision.sh.template')
+if ((Expand-ProvisioningTokens -Content $template) -notmatch 'ssh_user=field_ops-2') { throw 'Missing node setting' }
 $Script:HARDWARE_MODEL = 'cm4'
 $Script:BoardLabels = @{ cm4 = 'CM4' }
 if ((Get-ReceiptText) -notmatch 'SSH username\s+field_ops-2') { throw 'Wrong receipt username' }
@@ -187,6 +196,7 @@ if (-not $collision) { throw 'Account collision accepted' }
 Set-Content (Join-Path $CONFIG_DIR 'legacy.conf') 'RADIO_PW="old-password"'
 Load-Config (Join-Path $CONFIG_DIR 'legacy.conf')
 if ($Script:RADIO_USER -cne 'radio') { throw 'Old config retained previous custom username' }
+if ($Script:OTS_HOST -or $Script:OTS_BUNDLE_HASH) { throw 'Old config retained previous mesh OTS settings' }
 ''')
         result = subprocess.run([PWSH, '-NoProfile', '-File', str(script)],
                                 env=dict(self.env, TEST_PROVISIONING=str(PROVISIONING),

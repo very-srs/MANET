@@ -293,6 +293,11 @@ def send_vip_na(iface, vip, factory=socket.socket):
 def announce_service_vips(iface, vip4, vip6):
     """Announce IPv6 and three IPv4 claims using either Debian arping flavor."""
     send_vip_na(iface, vip6)
+    announce_ipv4_vip(iface, vip4)
+
+
+def announce_ipv4_vip(iface, vip4):
+    """Send gratuitous ARP for the newly assigned IPv4 service address."""
     version = subprocess.run(['arping', '-V'], capture_output=True, text=True, timeout=2)
     if 'iputils' in version.stdout + version.stderr:
         options = ['-I', iface, '-s', vip4, '-i', '1']
@@ -310,7 +315,7 @@ def publish_service_flag(service, own, serving, lock_path='/run/manet-service-te
     import NodeInfo_pb2
     from google.protobuf.message import DecodeError
 
-    # Serialize the two service jobs so one cannot overwrite the other's flag.
+    # Serialize the service jobs so one cannot overwrite another's flag.
     # The manager continues its ordinary full telemetry publication schedule.
     with open(lock_path, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

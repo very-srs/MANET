@@ -515,6 +515,16 @@ IPV4_NETWORK=10.30.2.0/24
         self.assertFalse(self.dns.exists())
         self.assertNotIn('restart', self.events.read_text())
 
+    def test_tak_name_is_published_in_dns_and_mdns_and_withdrawn_with_gateway(self):
+        self.hosts.write_text('10.30.2.9 TAK.mesh.local.\n')
+        self.shell('TAK_VIP=10.30.2.4\n'
+                   'configure_dnsmasq 10.30.2.146 10.30.2.147 10.30.2.148 10.30.2.150')
+        self.assertIn('address=/tak.mesh.local/10.30.2.4\n', self.dns.read_text())
+        self.assertEqual(self.hosts.read_text(),
+                         '10.30.2.147 manet.local\n10.30.2.4 tak.mesh.local\n')
+        self.shell('update_avahi_host ""')
+        self.assertEqual(self.hosts.read_text(), '')
+
     def test_retired_generated_dns_aliases_trigger_reconfiguration_once(self):
         self.shell('configure_dnsmasq 10.30.2.146 10.30.2.147 10.30.2.148 10.30.2.150')
         self.dns.write_text(self.dns.read_text() + 'address=/old-dashboard.local/10.30.2.147\n')

@@ -28,14 +28,18 @@ class EventFollowerTests(existing.UplinkHarness):
         steps = iter(steps)
         stream = mock.MagicMock()
         stream.__enter__.return_value = stream
-        stream.sync.side_effect = lambda *a, **kw: self.syncs.append((a, kw))
+        def sync(*args, **kwargs):
+            stream.mesh = self.model.mesh_parent()
+            self.syncs.append((args, kwargs))
+        stream.sync.side_effect = sync
         def wait(timeout):
             self.waits.append(timeout)
             step = next(steps, None)
             if step is None:
                 raise EndWatch()
             delay, callback, reasons = step
-            self.assertLessEqual(delay, timeout)
+            if timeout is not None:
+                self.assertLessEqual(delay, timeout)
             self.clock += delay
             callback()
             return set(reasons)
@@ -49,7 +53,44 @@ class EventFollowerTests(existing.UplinkHarness):
                 pass
         return stream
 
+    def test_mesh_waits_for_join_then_sleeps_without_polling(self):
+        self.model.borrow_file.unlink()
+        self.model.ap_file.unlink()
+        self.radio.active.discard('hostapd.service')
+        self.radio.freq.pop('wlan1')
+        def join():
+            self.assertNotIn('hostapd.service', self.radio.active)
+            self.radio.kind['wlan1'] = 'mesh point'
+            self.radio.freq['wlan1'] = 5200
+            self.radio.active.add('wpa_supplicant@wlan1.service')
+            self.model.prepare_ap()
+        self.run_watch((1, join, {'change'}))
+        self.assertEqual(self.waits, [None, None])
+        self.assertIn('hostapd.service', self.radio.active)
+        self.assertEqual(self.model.ap_freq, 5200)
+
+    def test_mesh_failure_sleeps_through_stop_hooks_until_rejoin(self):
+        self.model.borrow_file.unlink()
+        self.model.ap_file.unlink()
+        self.radio.kind['wlan1'] = 'mesh point'
+        self.radio.active.add('wpa_supplicant@wlan1.service')
+        self.radio.active.discard('hostapd.service')
+        self.radio.freq['wlan1'] = 5180
+        self.model.ap_start_fails = True
+        start = 'systemctl start hostapd.service --no-block'
+
+        def repair():
+            self.assertEqual(self.radio.calls.count(start), 2)
+            self.model.ap_start_fails = False
+
+        self.run_watch((3, lambda: None, set()), (3, lambda: None, set()),
+                       (1, lambda: None, {'change'}),
+                       (1, repair, {'mesh-joined'}))
+        self.assertEqual(self.waits, [3, 3, None, None, None])
+        self.assertEqual(self.radio.calls.count(start), 3)
+
     def test_disabled_watcher_exits_without_subprocess_or_event_daemon(self):
+        self.write('ap_interface', 'wlan3')
         for profile in ({'enabled': False}, {'enabled': False, 'blocked_ssid': 'EUD-5cc2'}):
             self.uplink.store(self.uplink.config, profile)
             self.radio.calls.clear()
@@ -170,10 +211,11 @@ class EventFollowerTests(existing.UplinkHarness):
         self.run_watch((.1, block, {'change'}))
         self.assertFalse(self.uplink.profile()['enabled'])
         self.assertFalse(self.uplink.saved.exists())
-        self.assertFalse(self.uplink.watch_pending())
-        self.assertEqual(len(self.waits), 1)
+        self.assertFalse(self.uplink.client_pending())
+        self.assertTrue(self.uplink.watch_pending())
 
     def test_disabled_scan_repair_retries_then_exits(self):
+        self.write('mesh_5_if', '')
         self.uplink.store(self.uplink.repair_path, {'kind': 'ap', 'iface': 'wlan1'})
         self.radio.fail_on.add('systemctl start hostapd.service')
         self.run_watch((3, lambda: self.radio.fail_on.clear(), set()))
@@ -227,6 +269,7 @@ class EventFollowerTests(existing.UplinkHarness):
 
 class LinuxEventTransportTests(existing.UplinkHarness):
     def source(self):
+        self.write('wifi_uplink_if', 'wlan1')
         stream = events.UplinkEvents(self.uplink)
         self.addCleanup(stream.__exit__)
         return stream
@@ -396,6 +439,9 @@ class LinuxEventTransportTests(existing.UplinkHarness):
 class EventUnitTests(unittest.TestCase):
     def test_idle_wakeups_and_crash_notifications_are_packaged(self):
         root = Path(__file__).resolve().parents[1]
+        unit = root / 'systemd/hostapd.service.d/10-manet-prepare.conf'
+        self.assertIn('Restart=on-abnormal', unit.read_text())
+        self.assertIn('ConditionFileNotEmpty=', unit.read_text().splitlines())
         service = (root / 'systemd/manet-wifi-uplink.service').read_text()
         self.assertIn('Wants=manet-wifi-uplink.path', service)
         self.assertIn('Also=manet-wifi-uplink.path', service)

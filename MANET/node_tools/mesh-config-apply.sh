@@ -4,8 +4,8 @@
 # Immediate settings: admin_password, mtx, mumble, auto_update.
 # Deferred radio settings: acs, regulatory_domain.
 # Coordinated mesh cutover: mesh_ssid, mesh_key, ipv4_network.
-# EUD mode, AP SSID/key and max_euds_per_node stay local.
-# Handle every mesh-config-sync.py accepted key in the three blocks below.
+# EUD mode, AP password and max_euds_per_node stay local.
+# The journal reconciles the EUD Wi-Fi name and epoch alongside this script.
 
 # Print the optional force argument to stderr.
 usage() {
@@ -53,9 +53,8 @@ die() {
 # Read pending config
 [ -f "$PENDING_CONFIG" ] || die "No pending config at $PENDING_CONFIG"
 
-# A local/direct pending file must not turn a flash-time identity into an edit.
-# Received Alfred packages already strip per-node fields before staging.
-python3 - "$PENDING_CONFIG" <<'PY' || die "AP SSID is set at flash and cannot be changed on this node"
+# Only the journal reconciles authenticated names and their epochs.
+python3 - "$PENDING_CONFIG" <<'PY' || die "Change the EUD Wi-Fi name through mesh configuration"
 import json, sys
 sys.exit('lan_ap_ssid' in json.load(open(sys.argv[1])).get('config', {}))
 PY

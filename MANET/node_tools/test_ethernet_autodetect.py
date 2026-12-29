@@ -79,7 +79,8 @@ class AutodetectHarness(unittest.TestCase):
         self.stub('50-gateway-disable', '#!/bin/bash\necho "off-hook" >> "$REVIEW_ROOT/calls"\n',
                   where='etc/networkd-dispatcher/off.d')
         (self.root / 'etc/mesh.conf').write_text('eud=auto\n')
-        (self.root / 'var/lib/ap_interface').write_text('wlan1\n')
+        (self.root / 'var/run/manet-eud-ap').mkdir(parents=True, exist_ok=True)
+        (self.root / 'var/run/manet-eud-ap/interface').write_text('wlan1\n')
         (self.root / 'etc/radvd-mesh.conf').write_text('mesh\n')
         self.link(carrier=1, changes=3)
 
@@ -117,7 +118,7 @@ class AutodetectHarness(unittest.TestCase):
                         lambda m: str(self.root) + m[0], source)
         script = self.root / 'detector.sh'
         script.write_text(source)
-        env = dict(os.environ, REVIEW_ROOT=str(self.root),
+        env = dict(os.environ, MANET_ACS_RUN_DIR=str(self.root / 'var/run'), REVIEW_ROOT=str(self.root),
                    PATH=os.pathsep.join((str(self.root / 'bin'), os.environ['PATH'])))
         result = subprocess.run(['bash', str(script), '--hotplug', *args], env=env,
                                 capture_output=True, text=True, timeout=60)

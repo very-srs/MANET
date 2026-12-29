@@ -410,6 +410,16 @@ class KernelUpdateTests(unittest.TestCase):
                     self.assertFalse(self.updater.kernel().prepare(staged))
                 self.assert_old()
 
+    def test_trial_boots_with_the_wifi_rules_of_its_release(self):
+        staged = self.stage_only()
+        rules = staged / 'usr/local/share/manet/release/regulatory.db'
+        rules.parent.mkdir(parents=True)
+        rules.write_bytes(b'new rules')
+        self.assertFalse(self.updater.kernel().prepare(staged))
+        for name in ('root/regulatory.db', 'usr/lib/firmware/regulatory.db'):
+            self.assertEqual((self.root / name).read_bytes(), b'new rules')
+        self.assertEqual(self.calls[-1], ['reboot', '0 tryboot'])
+
     def test_depmod_failure_never_arms_tryboot(self):
         staged = self.stage_only()
         def failed(args, **kwargs):

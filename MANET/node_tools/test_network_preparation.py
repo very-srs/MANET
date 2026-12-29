@@ -20,7 +20,7 @@ class PreparationTests(unittest.TestCase):
         self.root = Path(scratch.name)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        for path in ('etc/dnsmasq.d', 'etc/systemd', 'run/systemd/resolve',
+        for path in ('etc/hostapd', 'sys/class/net', 'etc/dnsmasq.d', 'etc/systemd', 'run/systemd/resolve',
                      'var/lib/misc', 'usr/local/bin', 'tmp'):
             (self.root / path).mkdir(parents=True, exist_ok=True)
         self.events = self.root / 'events'
@@ -54,12 +54,19 @@ if name == 'systemctl' and os.environ.get('TEST_ROOT'):
 ''')
             target.chmod(0o755)
         (self.root / 'var/lib/ap_interface').write_text('wlan3\n')
-        (self.root / 'etc/mesh.conf').write_text('eud=auto\nacs=n\n')
+        (self.root / 'etc/mesh.conf').write_text(
+            'eud=auto\nacs=n\nlan_ap_ssid=EUD\nlan_ap_key=private-password\n')
+        (self.root / 'etc/hostapd/hostapd.conf').write_text('interface=wlan3\nssid=EUD-0001\n')
+        self.env['MANET_AP_SSID_IDENTITY'] = str(self.root / 'var/lib/manet-ap-ssid')
+        Path(self.env['MANET_AP_SSID_IDENTITY']).write_text('EUD-0001\n')
         (self.root / 'var/lib/mesh_if').write_text('')
         helper = self.root / 'usr/local/bin/manet_ap_mesh.py'
         helper.write_text(self.isolated((TOOLS / 'manet_ap_mesh.py').read_text()))
         self.env.update(PYTHONPATH=str(TOOLS),
                         MANET_IFACE_STATE_DIR=str(self.root / 'var/lib'),
+                        MANET_ACS_RUN_DIR=str(self.root / 'run'),
+                        MANET_SYS_NET=str(self.root / 'sys/class/net'),
+                        MANET_HOSTAPD_CONF=str(self.root / 'etc/hostapd/hostapd.conf'),
                         MANET_ACS_LOCK_FILE=str(self.root / 'run/channel-election.lock'),
                         MANET_MESH_CONF=str(self.root / 'etc/mesh.conf'))
 
@@ -86,7 +93,8 @@ if name == 'systemctl' and os.environ.get('TEST_ROOT'):
             'systemctl stop wpa_supplicant@wlan3.service',
             'batctl if',
             'ip link set wlan3 down', 'ip link set wlan3 nomaster',
-            'iw dev wlan3 set type managed', 'ip link set wlan3 up'])
+            'iw dev wlan3 set type managed', 'ip link set wlan3 up',
+            'systemctl --no-block try-restart manet-atak.service'])
         # A restart must prepare again even if the old preparation unit remains
         # active; hostapd's ExecStartPre is independent of that oneshot state.
         result = self.run_script('prepare-ap-iface.sh')
@@ -112,6 +120,33 @@ if name == 'systemctl' and os.environ.get('TEST_ROOT'):
         (self.root / 'var/lib/ap_interface').write_text('wlan3 bad\n')
         self.assertNotEqual(self.run_script('prepare-ap-iface.sh').returncode, 0)
         self.assertFalse(any(row.startswith(('iw ', 'ip ')) for row in self.history()))
+
+    def test_batman_discovery_and_supplicant_guard_use_the_runtime_borrow(self):
+        roles = self.root / 'var/lib'
+        for name in ('wlan0', 'wlan1', 'wlan3'):
+            (self.root / 'sys/class/net' / name).mkdir()
+        (roles / 'mesh_if').write_text('wlan0\nwlan1\nwlan3\n')
+        (roles / 'halow_if').touch()
+        (roles / 'no_mesh_if').write_text('wlan3\n')
+        source = (TOOLS / 'batman-if-setup.sh').read_text()
+        refresh = source[source.index('refresh_interfaces()'):source.index('# Start enabled mesh radios')]
+        marker = self.root / 'run/manet-eud-ap/borrowed'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        for borrowed in (False, True, False):
+            if borrowed:
+                marker.write_text('wlan1 5\n')
+            else:
+                marker.unlink(missing_ok=True)
+            command = '. "$1"\n' + self.isolated(refresh).replace('/sys/class/net', str(self.root / 'sys/class/net'))
+            result = subprocess.run(['bash', '-c', command + '\nrefresh_interfaces', 'test',
+                                     str(TOOLS / 'manet-common.sh')],
+                                    env=self.env, capture_output=True, text=True, check=True)
+            self.assertIn('Standard mesh: ' + ('wlan0 \n' if borrowed else 'wlan0 wlan1 \n'),
+                          result.stdout)
+            for iface, status in (('wlan3', 1), ('wlan1', int(borrowed)), ('wlan0', 0)):
+                rc = subprocess.run(['bash', str(TOOLS / 'manet-ap-guard.sh'), iface],
+                                    env=self.env, capture_output=True).returncode
+                self.assertEqual(rc, status)
 
     def test_dns_setup_replaces_static_resolver_once_and_preserves_upstream_data(self):
         (self.root / 'etc/resolv.conf').write_text('nameserver 1.1.1.1\n')

@@ -7,15 +7,15 @@
 ### Put the software on the radio
 
 1. **Get the flasher.** [Windows](https://github.com/very-srs/MANET/releases/latest/download/Flash-a-Radio.cmd) or [Linux](https://github.com/very-srs/MANET/releases/latest/download/flash-a-radio.sh).
-2. **Pick your board.** Enter and save the settings for your mesh. You can ask a friend to read the words if you get confused.
+2. **Choose your mesh and board.** Make a new mesh or choose the one this radio will join. Keep the mesh folder and password on your computer.
 3. **Check the drive.** Flashing erases the selected storage. Look at it twice to make sure it is the right thing being deleted.
 4. **Keep your login.** Save the SSH username and passwords shown when flashing finishes. Then follow [first boot](first-boot.md).
 
-The phone Wi-Fi name you choose here stays with the radio.
+You can change the phone Wi-Fi name later in [Node config](settings.md).
 
 A CM4 with built-in eMMC uses USB boot access instead of a removable card. Follow the flasher's hardware instructions.
 
-No internet where the radio is going? Tick **Offline setup** before you flash. The card then carries everything the radio needs.
+No internet where the radio is going? Choose **Offline setup**. If the mesh uses TAK, bring the separate OTS USB drive for each radio's first boot.
 
 ## User
 
@@ -34,13 +34,15 @@ Run the Linux flasher as your regular user. It requests elevated access when it 
 
 ### Enter the mesh settings
 
-Select the board, then configure the mesh SSID and SAE key, network CIDR, regulatory region, EUD connection mode, SSH username and password, and web admin password. Radios intended for the same mesh need compatible mesh settings. The admin password is shared across the mesh. Local access-point settings belong to each radio.
+Choose **Set up a new mesh** to name a network and save its settings with a new TAK certificate authority. Set a CA password and keep the complete mesh folder so you can add more radios later. Choose **Provision a radio on an existing mesh** to use its saved settings and unlock its CA. Each card receives an individual radio credential. The same steps work from an offline kit. [Mesh profile locations and recovery](../../../MANET/provisioning/README.md#new-and-existing-meshes)
 
-For Wireless or Auto client mode, choose the SSID for the radios.  All radio APs get
-this name, but each one adds four alphanumeric characters to the end to uniquely identify each radio.
-This name is fixed after flashing so the radios can recognize their own
-hotspots when choosing an internet connection. Its password remains editable
-in Node config. Wired-only flashing leaves the phone Wi-Fi name empty.
+Select the board and set the mesh SSID and SAE key, network CIDR, regulatory region, EUD connection mode, SSH username and password, and web admin password. Radios intended for the same mesh need compatible mesh settings. The admin password is shared across the mesh. The EUD mode and Wi-Fi password belong to each radio.
+
+For Wireless or Auto client mode, choose the initial EUD Wi-Fi name.
+Each radio adds its own four-character suffix. You can rename the Wi-Fi
+across the mesh in [Node config](settings.md). Wired-only flashing leaves
+the initial phone Wi-Fi name empty. You can set the name and add a Wi-Fi
+password later in Node config.
 
 The **SSH username** is the Linux account used to log in to the radio. It
 defaults to `radio` and is editable. The **SSH password** belongs to that
@@ -48,12 +50,12 @@ account. The **Web interface admin password** unlocks the management page.
 Use CIDR notation such as `10.30.2.0/24` for the network, not a start–end
 address span. Save the login details shown when flashing finishes.
 
-Saved configurations can be reused by the Windows and Linux flashers. 
 Optional additional setup scripts are embedded at flash time to be run on the node after successful provisioning.
 
 EUD style starts with **Wired** connections selected. Choose
 **Show services and addressing** to change services or the network range. **Next**
-offers to save edited settings, continue without saving, or keep editing.
+saves a new mesh profile. For an existing profile, you can save edits or use
+them for this flash only.
 On the setup scripts page, select **Show ignored files and documentation**
 if you want to see files that will not run.
 
@@ -68,9 +70,18 @@ boot disk is never listed.
 
 The normal flasher selects the stable GitHub release marked **Latest**. Use `--development` only when you intend to test the most recently published build, including prereleases.
 
+### Prepare the mesh for OpenTAKServer
+
+Enable OpenTAKServer in the mesh profile to install it on every radio flashed
+from that profile. Enter the payload digest once. The TAK service uses
+`tak.mesh.local`. Use
+the `MANET_OTS` USB drive at every radio's first boot. Choose one host later
+in the radio's web admin page under **Node Config**.
+[Payload preparation and recovery](../../../MANET/share/manet/ots/README.md)
+
 ### Set up radios without internet
 
-A radio normally needs Ethernet with internet the first time it starts, because it downloads its software during [first boot](first-boot.md). **Offline setup** puts everything it needs on the card instead, and the radio then sets itself up with no network connection at all. It works for the Compute Module 4 and the Raspberry Pi 4B.
+A radio normally needs Ethernet with internet the first time it starts, because it downloads its software during [first boot](first-boot.md). **Offline setup** puts the base radio software on the card. With OTS enabled in the mesh profile, each radio also reads the verified OTS USB payload. Offline setup works for the Compute Module 4 and the Raspberry Pi 4B.
 
 If the computer you flash from has internet, tick **Offline setup** on the Windows confirmation page, or start the Linux flasher with `./flash-a-radio.sh --offline`. Offline setup needs Raspberry Pi Imager 1.9 or later. If yours is older, the Windows prerequisites page shows **Update it**, and the Linux flasher offers to download a newer copy for itself.
 
@@ -122,13 +133,14 @@ An offline card carries two release files in the root of its boot partition: `cm
 
 The flasher pins the bundle's SHA-256 in the first-boot script as `__OFFLINE_SHA256__`, which is empty on other flashes. When both files on the card match their pinned digests, first boot skips the network readiness gate. It unpacks the bundle into `/var/lib/manet-offline` and writes one apt drop-in that makes the bundle the only package source. Every later apt command, radio-setup's included, then installs from the card. radio-setup removes the drop-in and the unpacked bundle after it records a complete setup, and the card copies are deleted once the earlier provisioning stage is disabled, so a failed run retries with them. The [internals reference](../../../docs/provisioning-internals.md#offline-setup) covers the bundle build, the kit checks, the card copy, and the trust model of the local repository.
 
-### Fixed phone hotspot identity
+### Initial phone hotspot identity
 
-Both flashers and provisioning templates still supply `lan_ap_ssid`.
-Radio setup records the full name in `/var/lib/manet-ap-ssid` before other
-setup writes, including on wired nodes with an empty name. Later API edits,
-config activation, and setup reruns cannot rename it. The fixed base is the
-literal prefix used to exclude mesh phone hotspots from Wi-Fi uplinks.
+The flashers and provisioning templates supply the initial `lan_ap_ssid`
+at epoch zero. Radio setup records the full name in `/var/lib/manet-ap-ssid`
+and writes hostapd configuration when flashing supplied a name and password.
+It records the dedicated AP interface in every mode when one is present.
+Without one, runtime EUD policy shares the 5 GHz mesh radio. Radios that
+join with an older profile can learn the newer name from peer telemetry.
 See [settings](settings.md#developer-keep-local-and-shared-settings-separate).
 
 ### Template rendering
@@ -138,9 +150,15 @@ See [settings](settings.md#developer-keep-local-and-shared-settings-separate).
 `manet-flasher.ps1` owns the Windows layout, field validation indicators,
 and saved-configuration state. It compares current form values with a
 snapshot taken after loading or saving to detect unsaved edits. The GUI
-filters the engine's candidate disks to removable media unless the operator
-enables fixed drives. This filter does not replace the engine's exclusion
-of the boot disk or the final write confirmation.
+filters the engine's candidate disks to removable media unless you
+enable fixed drives. The engine still excludes the boot disk and asks you
+to confirm the final write.
+
+The flasher creates or unlocks the local mesh CA and issues a new intermediate
+per card. Both host engines insert the same first-boot PKI block, which stages
+the public root and per-radio credentials under `/etc/manet/tak-pki` and clears
+the embedded copy after installation. The mesh root private key stays in the
+encrypted host profile. [PKI rendering and recovery](../../provisioning-internals.md#mesh-certificate-provisioning)
 
 Both templates contain `# >>> MANET_ADDITIONAL_SCRIPTS <<<`. The flasher inserts operator scripts at that anchor **after** token substitution. Appending scripts at the end is incorrect because the Rock 3A template ends in a reboot. Operator script content must not be treated as template tokens.
 
@@ -174,3 +192,13 @@ Check Linux and Windows rendering, saved configuration compatibility, unexpanded
 - [Host requirements and user workflow](../../../MANET/provisioning/README.md)
 - [Additional-script contract](../../../MANET/provisioning/additional-scripts/README.md)
 - [Release manifest and publication](../../../MANET/releases/README.md)
+
+### Optional OpenTAKServer payload
+
+The OTS choice and bundle digest are saved in the mesh profile. PKI rendering
+stages a distinct server-authentication leaf and key on each radio. The
+installer reads the separate USB payload through a local
+APT repository and uses `docker load`. The authenticated admin UI controls
+the local Compose service after first boot. The first-boot template records
+an install failure in its log and continues normal mesh provisioning.
+[Deployment files](../../../MANET/share/manet/ots/README.md)

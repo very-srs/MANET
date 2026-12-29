@@ -6,9 +6,16 @@ set "MANET_LOCAL_SCRIPTS=0"
 set "MANET_OFFLINE=0"
 set "MANET_MAKE_KIT="
 set "MANET_ELEVATED=0"
+set "MANET_OTS_BUNDLE_B64="
 set "MANET_CONSOLE=0"
 :args
 if "%~1"=="" goto :start
+if /i "%~1"=="--ots-bundle-b64" (
+    set "MANET_OTS_BUNDLE_B64=%~2"
+    shift
+    shift
+    goto :args
+)
 if /i "%~1"=="--development" (set "MANET_DEVELOPMENT=1") else if /i "%~1"=="--local-scripts" (set "MANET_LOCAL_SCRIPTS=1") else if /i "%~1"=="--offline" (set "MANET_OFFLINE=1") else if /i "%~1"=="--make-kit" (set "MANET_MAKE_KIT=%~2" & shift) else if /i "%~1"=="--console" (set "MANET_CONSOLE=1") else if /i "%~1"=="--elevated" (set "MANET_ELEVATED=1") else (echo Usage: "Flash a Radio.cmd" [--development] [--local-scripts] [--offline] [--make-kit FOLDER] & exit /b 1)
 shift
 goto :args
@@ -179,6 +186,9 @@ try {
         New-OfflineKit $env:MANET_MAKE_KIT
         exit 0
     }
+    if ($env:MANET_OTS_BUNDLE_B64) {
+        $env:MANET_OTS_BUNDLE = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:MANET_OTS_BUNDLE_B64))
+    }
     $launcherDir = Split-Path -Parent $env:MANET_LAUNCHER
     $kit = $null
     foreach ($folder in @($launcherDir, (Split-Path -Parent $launcherDir))) {
@@ -192,6 +202,11 @@ try {
         if ($env:MANET_DEVELOPMENT -eq '1') { $arguments += '--development' }
         if ($env:MANET_LOCAL_SCRIPTS -eq '1') { $arguments += '--local-scripts' }
         if ($env:MANET_OFFLINE -eq '1') { $arguments += '--offline' }
+        if ($env:MANET_OTS_BUNDLE) {
+            # Encode the path so spaces and cmd metacharacters survive UAC relaunch.
+            $bundle = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:MANET_OTS_BUNDLE))
+            $arguments += @('--ots-bundle-b64', $bundle)
+        }
         $process = Start-Process -FilePath $env:MANET_LAUNCHER -ArgumentList $arguments -Verb RunAs -Wait -PassThru
         exit $process.ExitCode
     }

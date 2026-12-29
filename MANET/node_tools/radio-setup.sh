@@ -13,9 +13,9 @@ if [[ "${MANET_RADIO_SETUP_LOCKED:-}" != 1 ]]; then
         env MANET_RADIO_SETUP_LOCKED=1 /bin/bash "$0" "$@"
 fi
 
-# Refuse a changed flash-time AP name before resetting provisioning state or
-# touching radio files. The same name survives retries and wired-only setup.
-AP_BROADCAST_SSID=$(python3 "${MANET_TOOLS_DIR:-/usr/local/bin}/manet_eud_ap.py" setup-ssid) || exit 1
+# Verify the last authorized AP name before resetting provisioning state or
+# touching radio files. Only the mesh flow can change a recorded name.
+python3 "${MANET_TOOLS_DIR:-/usr/local/bin}/manet_eud_ap.py" setup-ssid >/dev/null || exit 1
 
 # Append setup output so first boot, post-rename runs, and manual retries
 # retain the history needed to diagnose failures.
@@ -108,6 +108,8 @@ if [ -x /usr/local/bin/manet-power-status.sh ]; then
     mkdir -p /etc/update-motd.d
     ln -sf /usr/local/bin/manet-power-status.sh /etc/update-motd.d/55-manet-power
 fi
+
+chown root:root /etc/mesh.conf && chmod 0600 /etc/mesh.conf || exit 1
 
 # This loop reads the stored setup variables to set the current config.
 # mesh.conf holds keys and passwords, so tracing is off until they are used.
@@ -504,6 +506,20 @@ iface_mesh_freq() {
 # Preserve the local Wi-Fi profile while rebuilding baseline radio roles.
 systemctl stop manet-wifi-uplink.service 2>/dev/null || true
 python3 /usr/local/bin/manet_wifi_uplink.py setup-begin || exit 1
+systemctl disable --now hostapd.service 2>/dev/null || true
+if [ -d /sys/class/net/manetap ]; then
+    iw dev manetap del || exit 1
+fi
+rm -f /etc/systemd/network/05-manetap.network
+if [ -s /run/manet-eud-ap/interface ]; then
+    rm -f /run/manet-eud-ap/interface
+    systemctl --no-block try-restart manet-atak.service 2>/dev/null || true
+fi
+borrowed=$(borrowed_eud_ap)
+if [ -n "$borrowed" ]; then
+    rm -f /run/manet-eud-ap/borrowed "/run/systemd/network/05-${borrowed}-hotspot.network"
+fi
+rm -f /var/lib/ap_mesh_band
 
 # iw lists PHY headings and netdevs. Extract only Interface records.
 for iface in $(iw dev | awk '$1 == "Interface" {print $2}'); do
@@ -597,58 +613,12 @@ printf '%s\n' "  Non-mesh: ${#nonmesh_ifaces[@]} (${nonmesh_ifaces[*]})"
 echo "  Logical mapping:"
 cat /var/lib/iface_map
 
-# === AP INTERFACE SELECTION (for wireless/auto EUD modes) ===
-
-AP_INTERFACE=""
-> /var/lib/ap_interface
-> /var/lib/ap_mesh_band
-
-if [[ "$eud" == "wireless" ]] || [[ "$eud" == "auto" ]]; then
-    printf '%s\n' "EUD mode is $eud - selecting AP interface..."
-
-    # Priority 1: Use non-mesh interface if available (RPi 5 onboard)
-    if [ -s /var/lib/no_mesh_if ]; then
-        AP_INTERFACE=$(head -1 /var/lib/no_mesh_if)
-        printf '%s\n' " > Using non-mesh interface for AP: $AP_INTERFACE"
-
-    # Priority 2: Find 5GHz-capable interface from mesh interfaces
-    elif [ -s /var/lib/mesh_if ]; then
-        echo " > Searching for 5GHz-capable mesh interface..."
-        for iface in $(cat /var/lib/mesh_if); do
-            # Convert wiphy number to phyN and look for a 5xxx MHz entry.
-            PHY=$(iw dev "$iface" info | grep wiphy | awk '{print "phy" $2}')
-            if iw phy "$PHY" info 2>/dev/null | grep " 5[0-9][0-9][0-9]" >/dev/null; then
-                AP_INTERFACE="$iface"
-                printf '%s\n' " > Found 5GHz-capable interface: $AP_INTERFACE"
-                break
-            fi
-        done
-
-        if [ -z "$AP_INTERFACE" ]; then
-            echo "WARNING: No 5GHz-capable interface found. Using first mesh interface."
-            AP_INTERFACE=$(head -1 /var/lib/mesh_if)
-        fi
-    else
-        echo "ERROR: No suitable interface found for AP!"
-        AP_INTERFACE=""
-    fi
-
-    # Save AP interface selection and remove it from mesh_if so batman-enslave
-    # doesn't try to enslave it (which would make it unavailable for hostapd).
-    if [ -n "$AP_INTERFACE" ]; then
-        printf '%s\n' "$AP_INTERFACE" > /var/lib/ap_interface
-        printf '%s\n' "AP interface selected: $AP_INTERFACE"
-        sed -i "/^${AP_INTERFACE}$/d" /var/lib/mesh_if
-        if [ "$(cat /var/lib/mesh_24_if 2>/dev/null)" = "$AP_INTERFACE" ]; then
-            echo 2.4 > /var/lib/ap_mesh_band
-            > /var/lib/mesh_24_if
-        fi
-        if [ "$(cat /var/lib/mesh_5_if 2>/dev/null)" = "$AP_INTERFACE" ]; then
-            echo 5 > /var/lib/ap_mesh_band
-            > /var/lib/mesh_5_if
-        fi
-        printf '%s\n' " > Removed $AP_INTERFACE from mesh_if (reserved for AP)"
-    fi
+# Record only a dedicated non-mesh AP, regardless of the current EUD mode.
+AP_INTERFACE=$(head -n 1 /var/lib/no_mesh_if)
+if [ -n "$AP_INTERFACE" ]; then
+    printf '%s\n' "$AP_INTERFACE" > /var/lib/ap_interface
+else
+    : > /var/lib/ap_interface
 fi
 
 # === CLEANUP STALE PER-INTERFACE SERVICES AND CONFIGS ===
@@ -848,6 +818,7 @@ network={
     ssid="$MESH_NAME"
     mode=5
     frequency=${freq}
+$([ "$freq" -lt 5000 ] || printf '    beacon_int=100')
     max_oper_chwidth=0
     disable_ht40=1
     key_mgmt=SAE
@@ -868,12 +839,6 @@ for WLAN in $(cat /var/lib/mesh_if); do
         printf '%s%s\n' \
             " > Rename pending: deferring wpa config for $WLAN to " \
             "post-reboot re-run"
-        continue
-    fi
-
-    # Skip this interface if it's the AP interface
-    if [[ -n "$AP_INTERFACE" ]] && [[ "$WLAN" == "$AP_INTERFACE" ]]; then
-        printf '%s\n' " > Skipping $WLAN (will be used as AP)"
         continue
     fi
 
@@ -928,28 +893,12 @@ HOST_MAC=$(python3 /usr/local/bin/manet_eud_ap.py suffix) || {
     exit 1
 }
 
-if [[ -n "$AP_INTERFACE" ]] && [ "$needs_rerun" -eq 1 ]; then
+if [ "$needs_rerun" -eq 1 ]; then
     echo " > Rename pending - deferring AP config to post-reboot re-run"
-elif [[ -n "$AP_INTERFACE" ]]; then
-    printf '%s\n' "Configuring $AP_INTERFACE as access point..."
-
-    # Keep a mesh config for the AP candidate. Wired-EUD transitions use
-    # ethernet-autodetect to start wpa_supplicant@$AP_INTERFACE on demand
-    # while leaving the service disabled.
-    AP_MESH_FREQ=$(iface_mesh_freq "$AP_INTERFACE")
-    if [[ -n "$AP_MESH_FREQ" ]]; then
-        printf '%s%s\n' \
-            " > Writing mesh config for $AP_INTERFACE (${AP_MESH_FREQ} MHz," \
-            " service left disabled)"
-        write_mesh_wpa_conf "$AP_INTERFACE" "$AP_MESH_FREQ"
-    else
-        printf '%s%s\n' \
-            " > WARNING: cannot determine mesh band for $AP_INTERFACE, no " \
-            "mesh config written"
-    fi
-
-    # Create networkd config for AP interface (unmanaged, hostapd will control it)
-    cat <<-EOF > /etc/systemd/network/30-${AP_INTERFACE}.network
+else
+    if [ -n "$AP_INTERFACE" ]; then
+        # Hostapd manages the dedicated interface and its bridge membership.
+        cat <<-EOF > /etc/systemd/network/30-${AP_INTERFACE}.network
 [Match]
 Name=$AP_INTERFACE
 
@@ -957,142 +906,12 @@ Name=$AP_INTERFACE
 Unmanaged=yes
 ActivationPolicy=manual
 EOF
-
-    # Get configuration from mesh.conf
-    { set +x; } 2>/dev/null   # secrets follow: keep them out of the trace log
-    while IFS= read -r line; do
-        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-        key="${line%%=*}"
-        value="${line#*=}"
-        case "$key" in
-            lan_ap_ssid) LAN_AP_SSID="$value" ;;
-            lan_ap_key) LAN_AP_KEY="$value" ;;
-            max_euds_per_node) MAX_EUDS="$value" ;;
-            ipv4_network) IPV4_NETWORK="$value" ;;
-        esac
-    done < /etc/mesh.conf
-    set -x
-
-    # Calculate DHCP pool based on max EUDs
-    # HostMin is the first usable IPv4 in the configured mesh subnet.
-    CALC_OUTPUT=$(manet-ipcalc.sh "$IPV4_NETWORK" 2>/dev/null)
-    FIRST_IP=$(printf '%s\n' "$CALC_OUTPUT" | awk '/HostMin/ {print $2}')
-
-    # Start pool at IP 6
-    DHCP_START="${FIRST_IP%.*}.$((${FIRST_IP##*.} + 5))"
-
-    PREFIX=$(printf '%s\n' "$IPV4_NETWORK" | cut -d'/' -f2)
-    HOST_BITS=$((32 - PREFIX))
-    TOTAL_IPS=$((2**HOST_BITS - 2))
-    MAX_NODES=$((TOTAL_IPS / (1 + MAX_EUDS)))
-    POOL_SIZE=$((MAX_NODES * MAX_EUDS))
-
-    POOL_END_OFFSET=$((5 + POOL_SIZE - 1))
-    DHCP_END="${FIRST_IP%.*}.$((${FIRST_IP##*.} + POOL_END_OFFSET))"
-
-    printf '%s%s\n' \
-        " > DHCP pool: $DHCP_START - $DHCP_END (${POOL_SIZE} IPs for " \
-        "${MAX_EUDS} EUDs × ${MAX_NODES} nodes)"
-
-    # Detect 5 GHz capability to pick the right hw_mode and default channel
-    if iface_supports_freq "$AP_INTERFACE" 5180; then
-        AP_HW_MODE="a"
-        AP_CHANNEL="${lan_ap_channel:-36}"
-        AP_80211AC="ieee80211ac=1"
-    else
-        AP_HW_MODE="g"
-        AP_CHANNEL="${lan_ap_channel:-11}"
-        AP_80211AC=""
     fi
-
-    cat <<-EOF > /etc/hostapd/hostapd.conf
-interface=$AP_INTERFACE
-bridge=br0
-driver=nl80211
-ssid=$AP_BROADCAST_SSID
-country_code=$REGULATORY_DOMAIN
-ieee80211d=1
-
-# hw_mode=a for 5 GHz interfaces, hw_mode=g for 2.4 GHz
-hw_mode=$AP_HW_MODE
-channel=$AP_CHANNEL
-ieee80211n=1
-$AP_80211AC
-wmm_enabled=1
-
-# WPA2 security
-auth_algs=1
-wpa=2
-wpa_key_mgmt=WPA-PSK
-wpa_pairwise=CCMP
-rsn_pairwise=CCMP
-# ieee80211w=1 (PMF-optional): protect deauth/disassoc for clients that
-# negotiate PMF, without refusing clients that do not support it.
-ieee80211w=1
-wpa_passphrase=$LAN_AP_KEY
-EOF
-
-# ap-txpower.service is packaged, role-aware, and is not independently enabled.
-# Hostapd's ExecStartPost applies its cap on every actual AP start.
-    # Enable proxy ARP on br0 for EUD routing
-    cat <<-EOF >> /etc/sysctl.d/99-mesh.conf
-
-# Proxy ARP for EUD clients
-net.ipv4.conf.br0.proxy_arp=1
-EOF
-    sysctl -p /etc/sysctl.d/99-mesh.conf
-
-    # Load the generated units and the shipped hostapd preparation drop-in
-    # before any startup path can launch the AP.
-    systemctl daemon-reload
-    systemctl unmask dnsmasq.service
-    systemctl enable dnsmasq.service
-
-    if [[ "$eud" == "wireless" ]]; then
-        echo " > Wireless mode: Enabling and starting AP services"
-        systemctl unmask hostapd.service
-        systemctl enable hostapd.service
-        systemctl restart hostapd.service 2>/dev/null || true
-        systemctl restart dnsmasq.service 2>/dev/null || true
-        systemctl restart ap-txpower.service 2>/dev/null || true
-    else
-        systemctl unmask hostapd.service
-        echo " > Auto mode: AP services staged (ethernet-autodetect will manage)"
-        systemctl disable hostapd.service
-        # Restart active hostapd to bind the interface in its current config.
-        # After rename, its previous name can identify another radio, including
-        # HaLow. ethernet-autodetect still decides whether auto mode starts AP.
-        if systemctl is-active --quiet hostapd.service; then
-            printf '%s\n' " > Restarting running hostapd onto $AP_INTERFACE"
-            systemctl restart hostapd.service 2>/dev/null || true
-        fi
-    fi
-
-    printf '%s\n' "AP configuration complete for $AP_INTERFACE"
+    # Provision the file whenever flash supplied both credentials. Runtime
+    # policy chooses when to start hostapd and which mesh radio to borrow.
+    python3 /usr/local/bin/manet_eud_ap.py setup-hostapd || exit 1
+    systemctl unmask hostapd.service dnsmasq.service
 fi
-
-# === CONFIGURE CLIENT AP (if exists and not used for mesh AP) ===
-
-for WLAN in $(cat /var/lib/no_mesh_if | head -n 1); do
-    # Skip if this is already the AP interface
-    if [[ -n "$AP_INTERFACE" ]] && [[ "$WLAN" == "$AP_INTERFACE" ]]; then
-        continue
-    fi
-
-    printf '%s\n' " > Setting up $WLAN as a client AP ..."
-    echo "   > creating networkd file ..."
-
-cat <<- EOF > /etc/systemd/network/30-$WLAN.network
-[Match]
-Name=$WLAN
-
-[Link]
-Unmanaged=yes
-ActivationPolicy=manual
-EOF
-
-    systemctl enable mesh-interface-setup@$WLAN
-done
 
 # === HALOW CONFIGURATION ===
 
@@ -1122,6 +941,7 @@ EOF
 
     rm -f /etc/wpa_supplicant/*${WLAN}* 2>/dev/null
 
+    install -m 0600 /dev/null "/etc/wpa_supplicant/wpa_supplicant-$WLAN-s1g.conf" || exit 1
     # US starts on channel 10 at 907 MHz, 2 MHz wide, operating class 69.
     # Other regions use channel 1/class 66 from the EU 1 MHz template.
     if [[ "$HALOW_REGULATORY_DOMAIN" == "US" ]]; then
@@ -1324,13 +1144,14 @@ WantedBy=multi-user.target
 EOF
 systemctl enable mesh-boot-lobby.service
 
-# Enable IPv6 on bat0/br0 and accept router advertisements on br0.
+# Enable IPv6 and router advertisements on br0, and proxy ARP for EUDs.
 cat <<- EOF > /etc/sysctl.d/99-batman.conf
 # Enable IPv6 address generation on batman-adv interfaces
 net.ipv6.conf.bat0.disable_ipv6 = 0
 net.ipv6.conf.bat0.addr_gen_mode = 0
 net.ipv6.conf.br0.disable_ipv6 = 0
 net.ipv6.conf.br0.accept_ra = 1
+net.ipv4.conf.br0.proxy_arp = 1
 EOF
 
 # Build dependency strings to make batman-enslave service file
@@ -1338,11 +1159,6 @@ AFTER_DEVICES=""
 WANTS_SERVICES=""
 INT_CT=0
 for WLAN in $(cat /var/lib/mesh_if); do
-    # Skip AP interface
-    if [[ -n "$AP_INTERFACE" ]] && [[ "$WLAN" == "$AP_INTERFACE" ]]; then
-        ((INT_CT++))
-        continue
-    fi
     AFTER_DEVICES+="sys-subsystem-net-devices-$WLAN.device "
     WANTS_SERVICES+="wpa_supplicant@$WLAN.service "
     ((INT_CT++))
@@ -1816,9 +1632,6 @@ systemctl restart systemd-networkd
 
 echo " > restarting mesh supplicants..."
 for WLAN in $(cat /var/lib/mesh_if 2>/dev/null); do
-    if [[ -n "$AP_INTERFACE" ]] && [[ "$WLAN" == "$AP_INTERFACE" ]]; then
-        continue
-    fi
     systemctl reset-failed wpa_supplicant@$WLAN.service 2>/dev/null || true
     systemctl restart wpa_supplicant@$WLAN.service 2>/dev/null || true
 done
@@ -1840,6 +1653,12 @@ systemctl restart batman-enslave.service
 echo " > requesting mesh radio power..."
 systemctl restart manet-mesh-power.service || \
     echo " > WARNING: mesh radio power not fully applied; see journalctl -u manet-mesh-power"
+
+# Apply proxy ARP now that the bridge is available, then use runtime AP policy.
+sysctl -qw net.ipv4.conf.br0.proxy_arp=1 || true
+if [ "$needs_rerun" -eq 0 ]; then
+    MANET_EUD_SETUP_READY=1 /usr/local/bin/manet-uplink-dispatch.sh reconcile || true
+fi
 
 echo " > restarting alfred..."
 systemctl restart alfred.service
@@ -1911,6 +1730,10 @@ fi
 provision_try "systemd reload failed" systemctl daemon-reload
 provision_try "automatic update clock trigger failed" systemctl enable --now manet-auto-update.path
 provision_try "automatic update daily trigger failed" systemctl enable --now manet-auto-update.timer
+if [ -f /etc/manet/tak-pki/issuer.key ]; then
+    provision_try "radio peer socket enable failed" systemctl enable manet-ots-peer.socket
+    provision_try "radio peer socket start failed" systemctl start --no-block manet-ots-peer.socket
+fi
 for unit in mesh-status.service batman-enslave-watch.service \
     gateway-route-manager.service syncthing@${MANET_SSH_USER}.service \
     syncthing-peer-manager.service mesh-hosts-update.timer \

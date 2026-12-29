@@ -86,6 +86,12 @@ if (root / 'fail').exists():
         self.assertEqual(self.run_script().returncode, 0)
         self.assertEqual((self.table.read_bytes(), self.state.read_bytes()), before)
 
+    def test_claiming_a_pool_applies_the_rule_in_the_same_pass(self):
+        source = (Path(__file__).resolve().parent / 'mesh-ip-manager.sh').read_text()
+        claim = source[source.index('    "UNCONFIGURED")'):source.index('    "CONFIGURED")')]
+        dnsmasq = claim.index('configure_dnsmasq "$BR0_PRIMARY"')
+        self.assertIn('/usr/local/bin/manet-ui-firewall.sh', claim[dnsmasq:])
+
 
 if __name__ == '__main__':
     unittest.main()

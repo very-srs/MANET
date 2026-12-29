@@ -12,6 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -32,7 +33,9 @@ KINDS = {70: {'mesh_config', 'mesh_config_cancel'},
          71: {'radio_state', 'radio_cancel'},
          72: {'radio_ack'}, 73: {'config_ack'},
          74: {'acs_state'}, 75: {'acs_helper'}}
-CHALLENGE_KINDS = {76: {'acs_probe'}, 77: {'acs_probe_reply'}}
+# 78/79 travel only over the radio-to-radio OTS replication connection.
+CHALLENGE_KINDS = {76: {'acs_probe'}, 77: {'acs_probe_reply'},
+                   78: {'ots_peer_request'}, 79: {'ots_peer_reply'}}
 MAX_MESSAGE_BYTES = 16384
 MAX_AGE_SECONDS = 900
 # Message IDs voided by a clock jump, per control channel. Alfred keeps one
@@ -124,24 +127,73 @@ _KEYS = OrderedDict()
 _KEY_LOCK = threading.RLock()
 
 
-def _derive_key(password, salt, guard=nullcontext):
-    """Derive or reuse a password key, guarding only cache misses."""
-    # 32 MiB. Salts are random per publisher and reused with fresh nonces.
-    # Cache only in process memory. Receivers never persist derived keys.
+def derive_publisher_key(password, salt):
+    """Derive a publisher key with scrypt and a random publisher salt."""
     from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    # The KDF uses 32 MiB. Callers choose how to cache its output.
+    return Scrypt(salt=b'MANET admin v1\0' + salt, length=32,
+                  n=2**15, r=8, p=1).derive(password.encode('utf-8'))
+
+
+def _derive_key(password, salt, guard=nullcontext):
+    """Derive or reuse a password key in process memory."""
     with _KEY_LOCK:
         cache_key = (password, salt)
         if cache_key in _KEYS:
             _KEYS.move_to_end(cache_key)
             return _KEYS[cache_key]
         with guard():
-            key = Scrypt(salt=b'MANET admin v1\0' + salt, length=32,
-                         n=2**15, r=8, p=1).derive(password.encode('utf-8'))
+            key = derive_publisher_key(password, salt)
         _KEYS[cache_key] = key
         # Access order evicts the least recently accessed key at capacity.
         while len(_KEYS) > 64:
             _KEYS.popitem(last=False)
         return key
+
+
+def publisher_tag(password, salt, statement, derive=_derive_key):
+    """Authenticate a domain-separated statement with a 16-byte publisher salt."""
+    return publisher_mac(derive(password, salt), statement)
+
+
+def publisher_mac(key, statement):
+    """Return the truncated HMAC of a domain-separated statement."""
+    return hmac.digest(key, statement, 'sha256')[:16]
+
+
+def verify_publisher_tag(password, statement, signed, seen, *, derive=_derive_key):
+    """Cache only bounded verification results. Publisher keys stay in memory."""
+    if len(signed) != 32:
+        return False
+    fingerprint = hashlib.sha256(signed + statement).hexdigest()
+    if fingerprint not in seen:
+        seen[fingerprint] = hmac.compare_digest(
+            publisher_tag(password, signed[:16], statement, derive), signed[16:])
+        if len(seen) > 1024:
+            del seen[next(iter(seen))]
+    return seen[fingerprint]
+
+
+@contextmanager
+def publisher_auth_cache(path, password):
+    """Share a password-scoped, owner-only tag result cache in the runtime directory."""
+    from manet_ap_mesh import locked
+    from manet_config_io import read_json
+
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with locked(path.with_name('lock')):
+        state = read_json(path)
+        if 'key' in state:
+            path.unlink()
+            state = {}
+        before = json.dumps(state)
+        token = state.get('token') or os.urandom(16).hex()
+        identity = hmac.digest(bytes.fromhex(token), password.encode('utf-8'), 'sha256').hex()
+        if identity != state.get('identity'):
+            state = {'token': token, 'identity': identity, 'seen': {}}
+        yield state
+        if json.dumps(state) != before:
+            private_json_write(path, state)
 
 
 @dataclass(frozen=True)
@@ -202,10 +254,11 @@ class AdminTransport:
         return self._encrypt(type_id, payload, password, salt, sent_ns)
 
     def seal_challenge(self, type_id, payload):
-        """Clock-independent ACS discovery requiring a caller-bound nonce.
+        """Clock-independent messages requiring a caller-bound nonce.
 
         This has separate salt state and never advances timed sender/replay
-        history. No administrative command can use this transport.
+        history. No Alfred command can use this transport. OTS replication
+        requests (78) must carry the receiving radio's fresh connection nonce.
         """
         if payload.get('kind') not in CHALLENGE_KINDS.get(type_id, set()):
             raise AdminError('Wrong bootstrap message kind for Alfred type')

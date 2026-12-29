@@ -173,10 +173,11 @@ the AP on a node without it. The off hook returns the radio to the mesh when
 end0 was the last uplink. A USB uplink that is still live keeps the node a
 gateway: the hook then keeps gateway state and NAT, cleans up only end0, and
 serves the AP. The detector
-and periodic uplink reconciliation call `manet_ap_mesh.py mesh`, which restores
-a mesh-capable AP candidate's original band and current mesh configuration.
-AP-only hardware is stopped instead. Returning to AP uses hostapd's preparation
-helper to withdraw mesh roles and detach bat0 before changing interface type.
+and periodic uplink reconciliation call `manet_ap_mesh.py mesh` to stop
+hostapd and return a borrowed radio to its configured mesh role. Hostapd's
+preparation helper selects the dedicated AP or shares the 5 GHz mesh channel
+through `manetap`. Only the fallback without either radio stops a mesh
+supplicant and detaches its interface from bat0.
 
 Reconciliation recognizes carrier-bearing br0 ports as wired EUDs: it never
 DHCP-probes, detaches, or flushes them. A USB uplink can remain the gateway while

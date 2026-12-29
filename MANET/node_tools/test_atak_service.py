@@ -3249,7 +3249,11 @@ class AtakOverviewTests(Harness):
                                   ({'content_type': 'text/plain'}, 415), ({'uid': 'absent'}, 409)]:
             with self.subTest(options=options):
                 handler = self.post(**options)
-                self.assertEqual(handler.send_json.call_args.kwargs['status'], expected)
+                if 'client' in options:
+                    # Outside this radio's pool, the route check refuses it first.
+                    handler.send_403.assert_called_once_with()
+                else:
+                    self.assertEqual(handler.send_json.call_args.kwargs['status'], expected)
                 self.assertFalse((self.runtime / 'controller.json').exists())
 
     def test_disabled_panel_stale_choice_wrong_session_and_path_loss(self):

@@ -558,7 +558,7 @@ class TelemetryTests(unittest.TestCase):
             '--is-internet-gateway', '--gateway-iface', 'end0',
             '--is-mumble-server', '--is-ntp-server', '--is-tak-server', '--is-mediamtx-server',
             '--uptime-seconds', '1234', '--battery-percentage', '57', '--cpu-load-average', '0.25',
-            '--atak-user', 'Ada', '--data-channel-2-4', '2412', '--data-channel-5-0', '5180',
+            '--device-name', 'Ada', '--data-channel-2-4', '2412', '--data-channel-5-0', '5180',
             '--channel-report-json', '{"results":[{"channel":5180,"noise_floor":-94,"bss_count":2,"busy_pct":0}]}',
             '--halow-tx-mcs', '2', '--halow-rx-mcs', '3', '--halow-mcs-peer', '02:00:00:00:00:01',
             '--wifi-24-tx-mcs', '4', '--wifi-24-rx-mcs', '5', '--wifi-5-tx-mcs', '6', '--wifi-5-rx-mcs', '7',

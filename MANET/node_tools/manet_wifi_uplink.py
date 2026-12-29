@@ -13,8 +13,9 @@ import subprocess
 import sys
 import time
 
-from manet_ap_mesh import Transition, locked, text
+from manet_ap_mesh import Transition, active_ap, borrowed_radio, locked, read_json, text
 from manet_config_io import atomic_write, load_kv_file, rewrite_keys, supplicant_string
+from manet_dfs import dfs_states
 from manet_wifi_events import UplinkEvents
 from manet_wifi_saved import SavedNetworks
 
@@ -33,7 +34,6 @@ DRIVERS = {'wlan0': 'mt7915e', 'wlan1': 'mt7915e', ONBOARD: 'brcmfmac'}
 # What the onboard radio's phone hotspot does while that radio is the uplink:
 # move to the MT7916 5 GHz radio, stay off, or share the onboard chip.
 HOTSPOT_MODES = ('move', 'off', 'share')
-MOVED_AP = 'wlan1'
 # Broadcom firmware has been reported to crash running a hotspot and a client
 # together. Sharing stays hidden until it passes a hardware test.
 ONBOARD_SHARE = False
@@ -48,6 +48,9 @@ RECOVERY_INTERVAL = 3
 PRESENCE_DWELL = 250
 # Seconds a heard network has to complete association and key handshake.
 JOIN_WINDOW = 30
+# Seconds a running client has to reconnect by itself. A full reset of the
+# MT7916 takes about 6 s, two in a row about 11 s.
+RECONNECT_WINDOW = 15
 # Presence results that hand the band back until the next boot or Connect.
 GAVE_UP = ('not-found', 'ap-changed', 'join-failed')
 
@@ -226,8 +229,8 @@ def client_config(profile, frequencies, country):
 
 class WifiUplink:
     """Serialize client transitions with AP policy and mesh channel changes."""
-    def __init__(self):
-        self.radio = Transition()
+    def __init__(self, radio=None):
+        self.radio = radio or Transition()
         self.roles, self.run = self.radio.roles, self.radio.run
         self.events_dir = self.run / 'manet-wifi-uplink'
         self.config = Path(os.environ.get('MANET_WIFI_UPLINK_CONFIG', '/etc/manet/wifi-uplink.json'))
@@ -240,7 +243,15 @@ class WifiUplink:
         self.network = Path(os.environ.get('MANET_NETWORKD_DIR', '/etc/systemd/network'))
         self.hostapd = Path(os.environ.get('MANET_HOSTAPD_CONF', '/etc/hostapd/hostapd.conf'))
         self.lock = self.run / 'manet-wifi-uplink.lock'
+        self.mesh_cac_failed = None
+        self.mesh_settle = 0
+        self.mesh_attempt = None
+        self.mesh_reason = ''
+        self.mesh_missing = None
+        self.mesh_starts = 0
+        self.mesh_switching = False
         self.defer_ap_until = 0
+        self.lost_at = None
 
     def invoke(self, args, timeout=15, optional=False):
         """Bound subprocesses and never expose their stderr or credential argv."""
@@ -291,12 +302,11 @@ class WifiUplink:
         if not re.fullmatch(r'phy\d+', phy):
             raise ValueError('Radio PHY is unavailable')
         output = self.invoke(['iw', 'phy', phy, 'info'])
-        channels, current = {}, None
+        channels = {}
         for line in output.splitlines():
             match = re.search(r'\* (\d+)(?:\.0)? MHz \[(\d+)\](.*)', line)
             if match:
                 freq = int(match[1])
-                current = None
                 if ((iface in BANDS and (freq < 3000) != (iface == 'wlan0'))
                         or 'disabled' in match[3]):
                     continue
@@ -304,10 +314,12 @@ class WifiUplink:
                     frequency_channel(freq)
                 except ValueError:
                     continue
-                current = channels.setdefault(freq, {'dfs': 'radar detection' in match[3],
+                channels.setdefault(freq, {'dfs': 'radar detection' in match[3],
                     'no_ir': 'no IR' in match[3], 'unavailable': False})
-            elif current is not None and 'DFS state:' in line:
-                current['unavailable'] = 'unavailable' in line
+        if any(channel['dfs'] for channel in channels.values()):
+            states = dfs_states(self.invoke(['iw', 'phy', phy, 'channels']))
+            for freq, channel in channels.items():
+                channel['unavailable'] = states.get(freq) == 'unavailable'
         return phy, channels
 
     def choices(self):
@@ -332,11 +344,16 @@ class WifiUplink:
         return result
 
     def hotspot_radio(self):
-        """Return the provisioned hotspot radio, as it was before any uplink."""
+        """Return the dedicated radio or normal mesh AP candidate."""
+        dedicated = self.radio.dedicated_ap()
+        if dedicated:
+            return dedicated
         saved = json.loads(text(self.saved, '{}'))
-        if 'ap_interface' in saved:
-            return saved['ap_interface']
-        return text(self.roles / 'ap_interface')
+        # An already reserved 5 GHz PHY has no active mesh role. Preserve
+        # shared uplink eligibility while reconnecting it after a reboot.
+        if saved.get('iface') == 'wlan1' or uplink_owner(self.roles) == 'wlan1':
+            return 'wlan1'
+        return self.radio.mesh_ap()[0]
 
     def hotspot_options(self):
         """List the hotspot choices for an onboard uplink, empty if none apply.
@@ -348,32 +365,16 @@ class WifiUplink:
                 or self.radio.settings().get('eud', 'wireless') == 'wired'):
             return []
         options = []
-        try:
-            self.moved_channel()
+        if text(self.roles / 'mesh_5_if'):
             options.append('move')
-        except (ValueError, RuntimeError):
-            pass
         options.append('off')
         if ONBOARD_SHARE:
             options.append('share')
         return options
 
-    def moved_channel(self):
-        """Pick the moved hotspot's 5 GHz channel the way radio-setup does.
-
-        Channel 36 is radio-setup's default. Otherwise the first channel
-        that needs no radar detection and allows transmitting.
-        """
-        _, channels = self.capabilities(MOVED_AP)
-        usable = [freq for freq, row in sorted(channels.items())
-                  if not (row['dfs'] or row['no_ir'] or row['unavailable'])]
-        if not usable:
-            raise ValueError('The 5 GHz radio has no channel for the phone hotspot')
-        return 5180 if 5180 in usable else usable[0]
-
     def hotspot_on(self, iface):
         """True when hostapd's radio is this PHY, directly or by the AP VIF."""
-        ap = text(self.roles / 'ap_interface')
+        ap = active_ap(self.radio.run)
         if ap == AP_VIF:
             vif = text(self.radio.sysnet / AP_VIF / 'phy80211/name')
             return bool(vif) and vif == text(self.radio.sysnet / iface / 'phy80211/name')
@@ -381,14 +382,7 @@ class WifiUplink:
 
     def ap_wanted(self):
         """Follow current wireless/auto EUD policy without acquiring dispatcher locks."""
-        mode = self.radio.settings().get('eud')
-        if mode == 'wireless':
-            return True
-        if mode != 'auto':
-            return False
-        wired = (self.radio.sysnet / 'end0/master').resolve().name == 'br0'
-        acs = self.radio.settings().get('acs', '').lower() in ('y', 'yes', '1', 'true')
-        return not wired and (not acs or self.radio.gateway.exists())
+        return self.radio.ap_wanted(self.radio.settings())
 
     def ipv4_address(self, iface):
         """Read the client address separately from wireless association."""
@@ -443,12 +437,12 @@ class WifiUplink:
 
     def shared(self):
         """Identify the virtual EUD AP associated with the active client."""
-        return (uplink_owner(self.roles) in ('wlan1', ONBOARD)
-                and text(self.roles / 'ap_interface') == AP_VIF)
+        return self.radio.ap_target() == (AP_VIF, False, '')
 
-    def ap_status(self):
+    def ap_status(self, timeout=15):
         """Read hostapd state, including DFS CAC, without relying on carrier."""
-        output = self.invoke(['hostapd_cli', '-s', str(self.run), '-i', AP_VIF, 'status'], optional=True)
+        output = self.invoke(['hostapd_cli', '-s', str(self.run), '-i', AP_VIF,
+                              'status'], timeout=timeout, optional=True)
         return dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
 
     def dfs_follow_supported(self):
@@ -494,6 +488,12 @@ class WifiUplink:
             raise ValueError('Upstream channel is unavailable for the EUD AP')
         self.write_ap_channel(freq, dfs_follow=channel['dfs'])
 
+    def mesh_he(self, parent):
+        """MT7916 exposes both bands through its primary PCI function."""
+        device = self.radio.sysnet / parent / 'device'
+        return ((device / 'driver').resolve().name == 'mt7915e'
+                and text(device / 'device') == '0x7906')
+
     def write_ap_channel(self, freq, *, dfs_follow=False):
         """Set HT20, enabling the paired follower mode only for the shared DFS AP."""
         five = freq > 3000
@@ -505,9 +505,16 @@ class WifiUplink:
                   **({} if five else {'ieee80211ac': '0'}),
                   'ctrl_interface': '/run/hostapd', 'ht_capab': '',
                   'vht_oper_chwidth': '0', 'vht_oper_centr_freq_seg0_idx': '0'}
-        # Stock hostapd must never see the private follower option, even =0.
-        source = re.sub(r'^\s*dfs_follow_station=.*\n?', '',
-                        self.hostapd.read_text(), flags=re.M)
+        # The same VIF can move between mesh and upstream service.
+        source = re.sub(r'^(dfs_follow_station|chanlist|ieee80211ax)=.*\n?',
+                        '', self.hostapd.read_text(), flags=re.M)
+        parent = self.radio.mesh_parent()
+        if parent:
+            # Restrict hostapd's autonomous radar recovery to this channel.
+            values['chanlist'] = values['channel']
+            values['beacon_int'] = '100'
+            if five and self.mesh_he(parent):
+                values['ieee80211ax'] = '1'
         if dfs_follow:
             values['dfs_follow_station'] = '1'
         # Write the AP in the current PMF format: keep an explicit live value,
@@ -548,15 +555,16 @@ class WifiUplink:
                 raise ValueError('Choose what the phone hotspot does while connected')
             handling = ({'move': 'move', 'off': 'off', 'share': 'vif'}[mode]
                         if options else 'none')
-            # The onboard radio is never a mesh radio. Only a move takes one.
-            taken = {MOVED_AP} if handling == 'move' else set()
+            taken = set()
         else:
             handling = 'vif' if iface == 'wlan1' and settings.get('eud') != 'wired' else 'none'
             taken = {iface}
         if taken:
             members = self.invoke(['batctl', 'if'])
             survivors = set(re.findall(r'^(\S+):\s+active', members, re.M)) - taken
-            if iface == 'wlan0' and settings.get('eud') != 'wired':
+            # Without a 5 GHz mesh the hotspot takes another mesh radio.
+            if (iface == 'wlan0' and settings.get('eud') != 'wired' and
+                    self.radio.ap_target()[1]):
                 survivors &= set(text(self.roles / 'halow_if').split())
             if not survivors:
                 raise ValueError('A working mesh radio must remain after enabling the uplink')
@@ -569,21 +577,16 @@ class WifiUplink:
         phy, _, handling, rendered = self.activation_plan(profile)
         if not self.saved.exists():
             self.store(self.saved, {'iface': iface,
-                'ap_interface': text(self.roles / 'ap_interface'),
-                'ap_mesh_band': text(self.roles / 'ap_mesh_band'),
                 'no_mesh_if': text(self.roles / 'no_mesh_if'),
-                'hostapd': text(self.hostapd), 'shared': handling == 'vif',
+                'shared': handling == 'vif',
                 'hotspot': handling})
-        # After a reboot a moved hotspot is already serving from the 5 GHz
-        # radio, and keeps serving.
         if handling in ('vif', 'off') or self.hotspot_on(iface):
             self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
-        if handling == 'off':
-            # Boot must not start it either. The dispatcher enables it again
-            # when the hotspot radio comes back.
-            self.invoke(['systemctl', 'disable', 'hostapd.service'], timeout=30)
+            self.radio.record_ap()
         with locked(self.radio.channel_lock):
             self.withdraw(iface)
+            if borrowed_radio(self.radio.run)[0] == iface:
+                self.radio.clear_borrow(iface)
             self.invoke(['systemctl', 'stop', f'wpa_supplicant@{iface}.service'], timeout=30)
             if self.radio.attached(iface):
                 self.invoke(['batctl', 'if', 'del', iface])
@@ -601,16 +604,10 @@ class WifiUplink:
             nonmesh = set(text(self.roles / 'no_mesh_if').split()) - {iface}
             if handling == 'vif':
                 self.create_ap(phy)
-                atomic_write(self.roles / 'ap_interface', AP_VIF + '\n')
-                atomic_write(self.roles / 'ap_mesh_band', '\n')
                 nonmesh |= {AP_VIF}
-            elif handling == 'move':
-                self.move_hotspot()
-                atomic_write(self.roles / 'ap_interface', MOVED_AP + '\n')
-                atomic_write(self.roles / 'ap_mesh_band', BANDS[MOVED_AP] + '\n')
-            elif handling == 'off':
-                atomic_write(self.roles / 'ap_interface', '\n')
-                atomic_write(self.roles / 'ap_mesh_band', '\n')
+            if handling in ('vif', 'move'):
+                from manet_eud_ap import EudSsid
+                EudSsid(self.radio.conf, hostapd=self.hostapd).write_hostapd(self.radio, retarget=True)
             if handling == 'vif' or iface == ONBOARD:
                 atomic_write(self.roles / 'no_mesh_if', '\n'.join(sorted(nonmesh)) + '\n')
             if iface == ONBOARD:
@@ -635,9 +632,9 @@ class WifiUplink:
 
     def ap_address(self, phy):
         """Derive a stable unicast AP MAC, excluding all local addresses."""
-        source = next((self.radio.sysnet / iface / 'phy80211/macaddress'
-                       for iface in RADIOS
-                       if text(self.radio.sysnet / iface / 'phy80211/name')
+        source = next((iface / 'phy80211/macaddress'
+                       for iface in self.radio.sysnet.iterdir()
+                       if iface.name != AP_VIF and text(iface / 'phy80211/name')
                        == phy), None)
         address = text(source) if source else ''
         if not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', address):
@@ -675,6 +672,14 @@ class WifiUplink:
                      '[Match]\nName=manetap\n[Link]\nUnmanaged=yes\n'
                      'ActivationPolicy=manual\n', mode=0o644)
 
+    def remove_ap(self):
+        """Remove the virtual interface after hostapd releases it."""
+        if (self.radio.sysnet / AP_VIF).exists():
+            self.invoke(['iw', 'dev', AP_VIF, 'del'])
+        path = self.network / '05-manetap.network'
+        if path.exists():
+            path.unlink(missing_ok=True)
+
     def avahi_serves(self, iface):
         """True while Avahi may still announce the mesh's services on iface.
 
@@ -690,24 +695,6 @@ class WifiUplink:
         match = re.search(r'^\s*allow-interfaces\s*=(.*)$', text(path), re.M)
         return (match is None or iface in (name.strip() for name in match[1].split(','))
                 or (root / 'run/manet-avahi-restart-needed').exists())
-
-    def move_hotspot(self):
-        """Point hostapd at the MT7916 5 GHz radio, as on boards without onboard Wi-Fi.
-
-        The dispatcher starts it there, which takes that radio out of the
-        mesh while the hotspot runs. The caller holds the channel lock.
-        """
-        values = {'interface': MOVED_AP, 'hw_mode': 'a',
-                  'channel': str(frequency_channel(self.moved_channel())),
-                  'ieee80211n': '1', 'ieee80211ac': '1',
-                  'ieee80211w': load_kv_file(self.hostapd).get('ieee80211w') or '1'}
-        atomic_write(self.hostapd, rewrite_keys(self.hostapd.read_text(), values))
-        # Like radio-setup's file for a hotspot radio: hostapd, not networkd,
-        # owns the link and its bridge port.
-        self.network.mkdir(parents=True, exist_ok=True)
-        atomic_write(self.network / f'05-{MOVED_AP}-hotspot.network',
-                     f'[Match]\nName={MOVED_AP}\n[Link]\nUnmanaged=yes\n'
-                     'ActivationPolicy=manual\n', mode=0o644)
 
     def rejoin_mesh(self, iface):
         """Return a mesh radio to its band on the committed channel.
@@ -731,57 +718,28 @@ class WifiUplink:
         iface = saved.get('iface') or uplink_owner(self.roles)
         if not iface:
             return
-        # Records from before the onboard uplink carry only 'shared'.
         handling = saved.get('hotspot') or ('vif' if saved.get('shared') else 'none')
         if handling != 'none':
             self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
+            self.radio.record_ap()
         with locked(self.radio.channel_lock):
             self.invoke(['systemctl', 'stop', f'manet-wifi-client@{iface}.service'], timeout=30)
             self.invoke(['ip', 'link', 'set', iface, 'down'])
             self.invoke(['ip', 'addr', 'flush', 'dev', iface])
             (self.network / f'05-{iface}-wifi-uplink.network').unlink(missing_ok=True)
             (self.radio.wpa / f'wpa_supplicant-{iface}-uplink.conf').unlink(missing_ok=True)
-            if handling == 'vif':
-                if (self.radio.sysnet / AP_VIF).exists():
-                    self.invoke(['iw', 'dev', AP_VIF, 'del'])
-                (self.network / '05-manetap.network').unlink(missing_ok=True)
-            (self.network / f'05-{MOVED_AP}-hotspot.network').unlink(missing_ok=True)
-            if saved and (handling != 'none' or iface == ONBOARD):
-                for name in ('ap_interface', 'ap_mesh_band', 'no_mesh_if'):
-                    atomic_write(self.roles / name, saved.get(name, '') + '\n')
             if handling in ('vif', 'move'):
-                # Preserve local EUD SSID/password changes, and write the AP in
-                # the current format: carry the live ieee80211w, else default to
-                # PMF-optional (the EUD AP is WPA2). This keeps a restored pre-PMF
-                # snapshot from dropping PMF. rewrite_keys appends a missing key.
-                current = load_kv_file(self.hostapd)
-                original = saved.get('hostapd', '')
-                values = {key: current[key]
-                          for key in ('ssid', 'wpa_passphrase')
-                          if key in current}
-                values['ieee80211w'] = current.get('ieee80211w') or '1'
-                atomic_write(self.hostapd, rewrite_keys(original, values))
-            elif handling == 'off':
-                # With ap_interface empty, a hotspot password change reached
-                # only mesh.conf. Bring it to the restored hotspot.
-                key = self.radio.settings().get('lan_ap_key', '')
-                if 8 <= len(key.encode()) <= 63 and load_kv_file(self.hostapd).get('wpa_passphrase') != key:
-                    atomic_write(self.hostapd, rewrite_keys(self.hostapd.read_text(),
-                                                            {'wpa_passphrase': key}))
+                self.remove_ap()
+            if saved and (handling == 'vif' or iface == ONBOARD):
+                atomic_write(self.roles / 'no_mesh_if', saved.get('no_mesh_if', '') + '\n')
             (self.roles / 'wifi_uplink_if').unlink(missing_ok=True)
-            # The onboard radio has no mesh role. It stays down until the
-            # dispatcher starts its hotspot again.
-            if iface in BANDS and iface != text(self.roles / 'ap_interface'):
+            if iface in BANDS:
                 self.rejoin_mesh(iface)
-            if handling == 'move' and not (
-                    MOVED_AP in text(self.roles / 'mesh_if').split()
-                    and self.radio.attached(MOVED_AP)):
-                # A wired EUD in auto mode may already have returned it.
-                self.rejoin_mesh(MOVED_AP)
+            if handling != 'none' or iface == ONBOARD:
+                from manet_eud_ap import EudSsid
+                EudSsid(self.radio.conf, hostapd=self.hostapd).write_hostapd(self.radio, retarget=True)
             self.invoke(['networkctl', 'reload'])
             self.invoke(['networkctl', 'reconfigure', iface])
-            if handling == 'move':
-                self.invoke(['networkctl', 'reconfigure', MOVED_AP])
         self.saved.unlink(missing_ok=True)
         # AP policy runs after all locks are released by the caller.
         self.publish('disabled')
@@ -801,13 +759,13 @@ class WifiUplink:
                     and record.get('save_id') == profile.get('save_id', ''))
 
     def joining(self, profile):
-        """True while a started client has not yet completed its join."""
+        """True while the profile has a pending join attempt."""
         record = self.presence()
         return (record.get('result') == 'joining'
                 and record.get('save_id') == profile.get('save_id', ''))
 
     def attempt(self, profile):
-        """Start the join window for a client that has just started."""
+        """Start the join window for this profile."""
         self.store(self.presence_path, {'save_id': profile.get('save_id', ''),
                                         'result': 'joining', 'at': self.now()})
 
@@ -826,6 +784,25 @@ class WifiUplink:
         """Report a completed join, including any WPA key handshake."""
         output = self.invoke(['wpa_cli', '-i', iface, 'status'], optional=True)
         return 'wpa_state=COMPLETED' in output.splitlines()
+
+    def return_left(self):
+        """Seconds a lost client still has to return by itself, or None."""
+        if self.lost_at is None:
+            return None
+        return max(0.0, self.lost_at + RECONNECT_WINDOW - time.monotonic())
+
+    def lost(self, iface):
+        """Report a client that lost its link and did not return in time.
+
+        A presence check stops the client, and while the card resets it hears
+        nothing. The passes until then keep a shared hotspot off.
+        """
+        link = self.associated(iface)
+        if link:
+            self.lost_at = None
+        elif link is False and self.lost_at is None:
+            self.lost_at = time.monotonic()
+        return link is False and self.return_left() == 0
 
     def scan_rows(self, output, channels):
         """Keep records on this band, disabling radar-unavailable channels."""
@@ -851,8 +828,11 @@ class WifiUplink:
         # A moved hotspot keeps serving phones from the other radio.
         if handling == 'vif' or self.hotspot_on(iface):
             self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
+            self.radio.record_ap()
         with locked(self.radio.channel_lock):
             self.withdraw(iface)
+            if borrowed_radio(self.radio.run)[0] == iface:
+                self.radio.clear_borrow(iface)
             # A running client scans too, and the kernel refuses a second
             # scan with EBUSY.
             self.invoke(['systemctl', 'stop',
@@ -946,15 +926,16 @@ class WifiUplink:
             self.release()
             desired['save_id'] = secrets.token_hex(16)
             self.store(self.config, desired)
-            self.presence_path.unlink(missing_ok=True)
             if desired['enabled']:
                 self.activate(desired)
                 self.attempt(desired)
+            else:
+                self.presence_path.unlink(missing_ok=True)
         except Exception as error:
             try:
                 self.release()
                 self.store(self.config, old)
-                if old['enabled']:
+                if old['enabled'] and not self.gave_up(old):
                     self.activate(old)
                     self.attempt(old)
             except Exception as recovery:
@@ -1048,9 +1029,7 @@ class WifiUplink:
         """Describe interruption using live station and AP state."""
         if channels is None:
             _, channels = self.capabilities(iface)
-        ap_iface = text(self.roles / 'ap_interface')
-        was_ap = (iface == ap_iface or
-                  (iface == uplink_owner(self.roles) and ap_iface == AP_VIF))
+        was_ap = self.hotspot_on(iface)
         was_ap = was_ap and self.radio.active('hostapd.service')
         keep_ap = False
         if was_ap and self.shared() and iface == uplink_owner(self.roles):
@@ -1079,7 +1058,8 @@ class WifiUplink:
         iface = repair['iface']
         if repair['kind'] == 'mesh':
             with locked(self.radio.channel_lock):
-                if (iface in text(self.roles / 'mesh_if').split() and
+                if (iface in text(self.roles / 'mesh_if').split()
+                        and iface != borrowed_radio(self.radio.run)[0] and
                         not uplink_owned(iface, self.roles) and
                         not self.radio.disabled(iface)):
                     config = self.radio.wpa / f'wpa_supplicant-{iface}.conf'
@@ -1123,7 +1103,8 @@ class WifiUplink:
                                  'hotspot for about 15 seconds. '
                                  'Confirm and scan again.')
             owner = uplink_owner(self.roles)
-            was_mesh = iface in text(self.roles / 'mesh_if').split()
+            was_mesh = (iface in text(self.roles / 'mesh_if').split()
+                        and iface != borrowed_radio(self.radio.run)[0])
             result = None
             try:
                 if plan['interrupts_ap']:
@@ -1219,6 +1200,11 @@ class WifiUplink:
                 # Keep following the upstream even if persistence needs retry.
                 pass
         prior = json.loads(text(self.status_path, '{}'))
+        if match and self.lost_at is not None:
+            # The client returned between lost() and this reading.
+            self.lost_at = None
+            prior.pop('dfs_failed_freq', None)
+            prior.pop('dfs_attempts', None)
         associated_state = ('connected' if match and self.ipv4_address(iface)
                             else 'waiting-address')
         if not self.shared():
@@ -1323,8 +1309,8 @@ class WifiUplink:
         """Recover saved ownership and follow events using live radio state.
 
         The client starts only after listen() hears the saved access point:
-        at boot, after a client exit, and after a completed join loses its
-        association. Otherwise the band goes back to mesh/AP use.
+        at boot, after a client exit, and when a completed join loses its
+        association and does not return by itself. Otherwise the band goes back to mesh/AP use.
         """
         blocked = released = False
         with locked(self.lock), locked(self.radio.role_lock):
@@ -1366,12 +1352,22 @@ class WifiUplink:
                              and not (self.radio.sysnet / AP_VIF).exists()))
                 # During the join window the client may associate and drop
                 # (a wrong password does this). check_join judges that case.
-                lost = (not start and not self.joining(profile)
-                        and self.associated(iface) is False)
-                if start or lost:
+                if start or self.joining(profile):
+                    self.lost_at = None
+                    lost = False
+                else:
+                    lost = self.lost(iface)
+                if start and self.check_join(profile):
+                    released = True
+                elif start or lost:
+                    self.lost_at = None
                     if self.listen(profile) == 'present':
-                        self.activate(profile)
-                        self.attempt(profile)
+                        try:
+                            self.activate(profile)
+                        finally:
+                            # Failed starts and retries share one join window.
+                            if not self.joining(profile):
+                                self.attempt(profile)
                     else:
                         self.give_up()
                         released = True
@@ -1406,12 +1402,177 @@ class WifiUplink:
             self.store(self.status_path, previous)
             return False
 
-    def watch_pending(self):
-        """Exit once cleanup is complete, including interrupted scans.
+    def mesh_switch(self, iface, freq, count, *, quiet=False):
+        """Give up the AP reservation if a joint switch is unsafe or late."""
+        if self.radio.mesh_parent() != iface:
+            return
+        self.mesh_settle = time.monotonic() + RECOVERY_INTERVAL
+        overlap = self.mesh_switching
+        self.mesh_switching = True
+        # DFS CHAN_SWITCH triggers hostapd's own channel selection and CAC.
+        if (not quiet and not overlap and count >= 2
+                and freq in self.radio.csa_channels
+                and active_ap(self.run) == AP_VIF):
+            # Announce as long as the mesh does, for phones that sleep. The AP
+            # must not finish last, or it would hold back the mesh.
+            beacons = max(2, count - 1)
+            # Spend at most half a 100 TU beacon waiting for the reply.
+            he = ['he'] if self.mesh_he(iface) else []
+            reply = self.invoke([
+                'hostapd_cli', '-s', str(self.run), '-i', AP_VIF,
+                'chan_switch', str(beacons), str(freq), f'center_freq1={freq}',
+                'bandwidth=20', 'ht', 'vht', *he],
+                timeout=.05, optional=True)
+            if reply.strip() == 'OK':
+                return
+        self.invoke(['systemctl', '--no-block', 'stop', 'hostapd.service'],
+                    timeout=1, optional=True)
 
-        A profile given up for this boot needs no watcher: the next boot or
-        a new Connect (a profile write, via the path unit) starts it again.
-        """
+    def follow_mesh(self):
+        """Recheck live state after joins, CSA and hostapd lifecycle events."""
+        from manet_eud_ap import EudSsid
+        iface = self.radio.mesh_parent()
+        if not iface:
+            return
+        credentials = EudSsid(self.radio.conf).credentials()
+        freq = None
+        if self.ap_wanted() and credentials:
+            try:
+                freq = self.radio.mesh_frequency(iface)
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                # Every link event during a restart ends up here.
+                if str(error) != self.mesh_reason:
+                    self.mesh_reason = str(error)
+                    print(f'Hotspot off: {error}', file=sys.stderr)
+        if not freq:
+            self.mesh_attempt = None
+            if (active_ap(self.run) == AP_VIF and
+                    self.radio.active('hostapd.service')):
+                self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
+            return
+        ap = self.ap_status(timeout=.2)
+        state = ap.get('state')
+        if state == 'DFS' or self.mesh_cac_failed == freq:
+            self.mesh_cac_failed = freq
+            if state:
+                print('Hotspot off: unexpected radar check', file=sys.stderr)
+                self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
+            return
+        self.mesh_cac_failed = None
+        if state == 'ENABLED' and ap.get('freq') == str(freq):
+            self.mesh_attempt = None
+            self.mesh_reason = ''
+            return
+        if state and state not in ('ENABLED', 'DISABLED'):
+            # Initial country setup will emit AP-ENABLED or AP-DISABLED.
+            return
+        # Dispatcher unmasks Debian's unit and wakes us under the role lock.
+        if os.path.realpath('/etc/systemd/system/hostapd.service') == '/dev/null':
+            return
+        # Stop-post and socket churn are not fresh requests to start.
+        attempt = iface, freq, credentials
+        if attempt != self.mesh_attempt:
+            self.mesh_attempt, self.mesh_starts = attempt, 0
+        if self.mesh_starts >= 2:
+            return
+        # ExecStartPre takes this lock. Defer during tourguide and plan changes.
+        with self.radio.channel_lock.open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.mesh_settle = time.monotonic() + RECOVERY_INTERVAL
+                return
+        unit = self.invoke(['systemctl', 'show', '-p', 'ActiveState',
+                            '--value', 'hostapd.service'],
+                           optional=True, timeout=1).strip()
+        if unit in ('activating', 'deactivating'):
+            # The final hook can wake us just before the job finishes.
+            self.mesh_settle = time.monotonic() + RECOVERY_INTERVAL
+            return
+        self.mesh_starts += 1
+        # Lifecycle hooks report completion. Stay available for peer CSA.
+        self.invoke(['systemctl', 'restart' if state else 'start',
+                     'hostapd.service', '--no-block'], timeout=3)
+
+    def rejoin_dropped_mesh(self, iface, switched):
+        """Check missed CSA starts too. Give an ordinary join time to finish."""
+        def missing():
+            try:
+                info = self.radio.radio_info(iface)
+            except (OSError, subprocess.SubprocessError):
+                return False  # Let follow_mesh stop an unverifiable AP.
+            return ('type mesh point' in info and
+                    not re.search(r'^\s*channel ', info, re.M))
+
+        if not missing():
+            self.mesh_missing = None
+            return
+        unit = f'wpa_supplicant@{iface}.service'
+        with self.radio.channel_lock.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            saved = re.search(r'^\s*frequency=(\d+)\s*$', text(
+                self.radio.wpa / f'wpa_supplicant-{iface}.conf'), re.M)
+            if not saved or 5250 < int(saved[1]) < 5730:
+                return
+            # The guardian may already have saved non-DFS MHz while the
+            # blocked countdown is still running. Leave it to agreement.
+            contract = read_json(self.run / 'manet-dfs-contract.json')
+            if (contract.get('iface') == iface and contract.get('operating') and
+                    self.invoke(['wpa_cli', '-s', str(self.run), '-i', iface,
+                                 'raw', 'MANET_DFS_STATUS'], timeout=2,
+                                optional=True).strip() != 'MANET_DFS_V3 owner=0'):
+                return
+            flags = int(text(self.radio.sysnet / iface / 'flags', '0'), 0)
+            if (not flags & 1 or self.radio.disabled(iface) or not self.radio.active(unit)
+                    or self.radio.mesh_parent() != iface):
+                return
+            attempt = (iface, saved[1])
+            if self.mesh_missing == attempt:
+                return
+            if not switched and self.mesh_missing != (attempt, 'waiting'):
+                self.mesh_missing = (attempt, 'waiting')
+                self.mesh_settle = time.monotonic() + RECOVERY_INTERVAL
+                return
+            if not missing():
+                self.mesh_missing = None
+                return
+            # Keep setup, role and channel ownership until systemd finishes.
+            # A stop racing this check must not be turned into a start.
+            self.mesh_missing = attempt
+            print(f'{iface} lost its mesh channel. Joining again.', file=sys.stderr)
+            self.invoke(['systemctl', 'try-restart', unit], timeout=30)
+
+    def mesh_event(self, reasons):
+        """Let both interfaces land and avoid waiting behind a role change."""
+        from manet_eud_ap import radio_setup_lock
+        if 'mesh-joined' in reasons:
+            self.mesh_attempt = None
+        if 'mesh-landed' in reasons:
+            self.mesh_settle = time.monotonic() + .25
+        if time.monotonic() < self.mesh_settle or (not self.mesh_settle and reasons == {'safety'}):
+            return
+        self.mesh_settle = 0
+        switched, self.mesh_switching = self.mesh_switching, False
+        try:
+            with radio_setup_lock().open('a') as setup, self.radio.role_lock.open('a') as role:
+                fcntl.flock(setup, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(role, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                iface = self.radio.mesh_parent()
+                if iface:
+                    self.rejoin_dropped_mesh(iface, switched)
+                self.follow_mesh()
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            if not isinstance(error, BlockingIOError):
+                print(f'Mesh hotspot: {error}', file=sys.stderr)
+            self.mesh_switching = switched
+            self.mesh_settle = time.monotonic() + RECOVERY_INTERVAL
+
+    def watch_pending(self):
+        """A mesh hotspot still follows channels after a client gives up."""
+        return bool(self.radio.mesh_parent() or self.client_pending())
+
+    def client_pending(self):
+        """Keep the client safety timer only for client work or scan cleanup."""
         profile = self.profile()
         return ((profile['enabled'] and not self.gave_up(profile)) or
                 self.saved.exists() or bool(uplink_owner(self.roles)) or
@@ -1429,6 +1590,20 @@ class WifiUplink:
             while True:
                 profile = self.profile()
                 events.sync(profile.get('iface', ''))
+                if events.mesh:
+                    self.mesh_event(reasons)
+                else:
+                    self.mesh_settle = 0
+                    self.mesh_cac_failed = None
+                    self.mesh_missing = None
+                    self.mesh_attempt = None
+                    self.mesh_switching = False
+                if not self.client_pending():
+                    if not events.mesh:
+                        return
+                    delay = max(0, self.mesh_settle - time.monotonic()) if self.mesh_settle else None
+                    reasons = events.wait(delay)
+                    continue
                 if 'csa-start' in reasons:
                     self.defer_ap_until = time.monotonic() + RECOVERY_INTERVAL
                 if reasons & {'csa-complete', 'disconnect'}:
@@ -1452,8 +1627,10 @@ class WifiUplink:
                     if policy != last_policy:
                         self.refresh_policy()
                         last_policy = policy
-                if not self.watch_pending():
-                    return
+                if not self.client_pending():
+                    # Client release can restore a mesh parent in this pass.
+                    reasons = {'change'}
+                    continue
                 profile = self.profile()
                 events.sync(profile.get('iface', ''), probe='safety' in reasons)
                 state = json.loads(text(self.status_path, '{}'))
@@ -1463,11 +1640,13 @@ class WifiUplink:
                 if now >= safety_at:
                     safety_at = now + SAFETY_INTERVAL
                 delay = min(RECOVERY_INTERVAL, safety_at - now) if retry else safety_at - now
-                left = self.join_left()
-                if left is not None:
-                    # Wake to judge the join window. The floor keeps a
-                    # failing pass from spinning faster than the retry.
-                    delay = min(delay, max(left, RECOVERY_INTERVAL))
+                if self.mesh_settle:
+                    delay = min(delay, max(0, self.mesh_settle - now))
+                for left in (self.join_left(), self.return_left()):
+                    if left is not None:
+                        # Wake to judge the window. The floor keeps a
+                        # failing pass from spinning faster than the retry.
+                        delay = min(delay, max(left, RECOVERY_INTERVAL))
                 reasons = events.wait(delay)
                 if time.monotonic() >= safety_at:
                     reasons.add('safety')

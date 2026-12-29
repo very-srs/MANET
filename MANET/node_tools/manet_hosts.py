@@ -11,6 +11,7 @@ import shlex
 import sys
 
 from manet_config_io import atomic_write, load_kv_file
+from manet_tak_vip import HOST as TAK_HOST, address as tak_address
 
 
 BEGIN = '# === BEGIN MESH HOSTS ==='
@@ -52,23 +53,27 @@ def entries(registry, network, reserved=()):
                   if len(addresses) == 1)
 
 
-def render(hosts, rows):
+def render(hosts, rows, tak=None):
     """Replace the marked hosts block while retaining surrounding bytes."""
-    block = [BEGIN]
-    for name, address in rows:
-        aliases = name
-        if not name.endswith('.local'):
-            aliases += ' ' + name + '.local'
-        block.append(f'{address}    {aliases}')
-    block.append(END)
-    block = '\n'.join(block) + '\n'
     lines = hosts.splitlines(keepends=True)
     begins = [i for i, line in enumerate(lines)
               if line.rstrip('\r\n') == BEGIN]
     ends = [i for i, line in enumerate(lines) if line.rstrip('\r\n') == END]
-    if begins or ends:
-        if len(begins) != 1 or len(ends) != 1 or begins[0] >= ends[0]:
-            raise ValueError('Malformed mesh hosts markers; hosts left intact')
+    if (begins or ends) and (len(begins) != 1 or len(ends) != 1 or begins[0] >= ends[0]):
+        raise ValueError('Malformed mesh hosts markers; hosts left intact')
+    block = [BEGIN]
+    if rows is None and begins:
+        # Preserve peer aliases if the registry snapshot is unavailable.
+        block.extend(line.rstrip('\r\n') for line in lines[begins[0] + 1:ends[0]]
+                     if TAK_HOST not in line.split()[1:])
+    for name, address in rows or ():
+        aliases = name if name.endswith('.local') else f'{name} {name}.local'
+        block.append(f'{address}    {aliases}')
+    if tak:
+        block.append(f'{tak}    {TAK_HOST}')
+    block.append(END)
+    block = '\n'.join(block) + '\n'
+    if begins:
         return ''.join(lines[:begins[0]]) + block + ''.join(lines[ends[0] + 1:])
     if hosts and not hosts.endswith('\n'):
         hosts += '\n'
@@ -86,9 +91,7 @@ def update(registry, hosts, lock, conf=None):
         try:
             snapshot = registry.read_text()
         except FileNotFoundError:
-            return False
-        if not snapshot.strip():
-            return False
+            snapshot = ''
         if hosts.is_symlink():
             raise ValueError('Hosts file is a symlink; leaving it intact')
         original = hosts.read_bytes()
@@ -105,15 +108,15 @@ def update(registry, hosts, lock, conf=None):
             reserved.update(name.lower().rstrip('.') for name in fields[1:])
         config = load_kv_file(conf or os.environ.get('MANET_MESH_CONF', '/etc/mesh.conf'))
         network = ipaddress.IPv4Network(config.get('ipv4_network', ''), strict=False)
-        rows = entries(snapshot, network, reserved)
-        rendered = render(text, rows)
+        rows = entries(snapshot, network, reserved) if snapshot.strip() else None
+        rendered = render(text, rows, tak_address(network) if TAK_HOST not in reserved else None)
         contents = rendered.encode('utf-8', errors='surrogateescape')
         if contents == original:
             return False
         # A same-directory temporary and fsynced rename retain a complete
         # hosts file across interruption, along with its ownership and mode.
         atomic_write(hosts, contents, metadata)
-        print(f'mesh-hosts-update.sh: Updated {len(rows)} mesh host entries',
+        print(f'mesh-hosts-update.sh: Updated {len(rows or ())} mesh host entries',
               file=sys.stderr)
         return True
 

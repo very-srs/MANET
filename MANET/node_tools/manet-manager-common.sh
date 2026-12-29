@@ -3,6 +3,15 @@
 
 . "${MANET_TOOLS_DIR:-$(dirname "${BASH_SOURCE[0]}")}/manet-service-common.sh"
 
+# Read the public certificate once at node-manager startup.
+radio_cert_fingerprint() (
+    local issuer=/etc/manet/tak-pki/issuer.pem digest
+    [ -r "$issuer" ] || return 0
+    set -o pipefail
+    digest=$(openssl x509 -in "$issuer" -outform DER 2>/dev/null | sha256sum) || return 1
+    printf '%s' "${digest:0:32}"
+)
+
 # Throttle uplink reconciliation using manager-owned gateway state.
 detect_and_update_gateway_state() {
     local mono

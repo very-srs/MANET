@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EUD/AP settings stay on this node; mesh keys still go over Alfred."""
+"""The EUD mode and password stay local. The mesh carries the EUD Wi-Fi name."""
 
 import unittest
 
@@ -23,7 +23,7 @@ from mesh_config import (
 
 
 class StripLocalKeysTests(unittest.TestCase):
-    def test_drops_ap_and_eud_keeps_mesh(self):
+    def test_drops_local_ap_settings_keeps_mesh_name(self):
         cfg = {
             'lan_ap_ssid': 'mesh-ap-6b28',
             'lan_ap_key': 'secret',
@@ -34,7 +34,7 @@ class StripLocalKeysTests(unittest.TestCase):
         }
         self.assertEqual(
             strip_local_keys(cfg),
-            {'mesh_ssid': 'MANET', 'mtx': 'y'},
+            {'mesh_ssid': 'MANET', 'mtx': 'y', 'lan_ap_ssid': 'mesh-ap-6b28'},
         )
 
     def test_unknown_keys_are_left_for_the_validator(self):
@@ -45,44 +45,44 @@ class SplitConfigTests(unittest.TestCase):
     def test_local_keys_constant(self):
         self.assertEqual(
             LOCAL_KEYS,
-            frozenset({'eud', 'lan_ap_ssid', 'lan_ap_key',
-                       'max_euds_per_node', 'operator_name'}),
+            frozenset({'eud', 'lan_ap_key',
+                       'max_euds_per_node', 'device_name'}),
         )
 
 
 class LocalChangesTests(unittest.TestCase):
-    def test_operator_label_sets_clears_and_never_changes_peer_config(self):
+    def test_device_name_sets_clears_and_never_changes_peer_config(self):
         """Persist the optional label while leaving shared settings alone."""
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'mesh.conf')
-            current = {'operator_name': 'Operator'}
+            current = {'device_name': 'Truck 2'}
             for name in ('Team Lead', ''):
-                submitted = submitted_changes({'operator_name': name}, current)
+                submitted = submitted_changes({'device_name': name}, current)
                 changed = local_changes(submitted, current)
-                self.assertEqual(changed, {'operator_name': name})
+                self.assertEqual(changed, {'device_name': name})
                 self.assertEqual(mesh_changes(submitted, current), {})
                 self.assertEqual(strip_local_keys(submitted), {})
                 apply_local_to_conf(changed, path)
                 with open(path) as stream:
-                    self.assertEqual(stream.read(), f'operator_name={name}\n')
+                    self.assertEqual(stream.read(), f'device_name={name}\n')
                 payload = subprocess.check_output([
                     sys.executable, '-B',
                     str(Path(__file__).with_name('encoder.py')), 'telemetry',
                     '--timestamp', '1', '--mesh-config', path], timeout=5)
                 telemetry = NodeInfo_pb2.NodeTelemetry()
                 telemetry.ParseFromString(base64.b64decode(payload))
-                self.assertEqual(telemetry.atak_user, name)
+                self.assertEqual(telemetry.device_name, name)
                 current = changed
-            self.assertEqual(submitted_changes({'operator_name': ''}, {}), {})
+            self.assertEqual(submitted_changes({'device_name': ''}, {}), {})
 
-    def test_operator_label_uses_utf8_byte_limit_and_local_validation(self):
+    def test_device_name_uses_utf8_byte_limit_and_local_validation(self):
         """Names remain bounded configuration data, never shared settings."""
         for name in ('', 'é' * 16, 'Team Lead <A>'):
-            self.assertTrue(validate_config({'operator_name': name},
+            self.assertTrue(validate_config({'device_name': name},
                                             local=True)[0])
-            self.assertFalse(validate_config({'operator_name': name})[0])
+            self.assertFalse(validate_config({'device_name': name})[0])
         for name in ('é' * 17, 'x' * 33, 'Bad\nName', ' leading'):
-            self.assertFalse(validate_config({'operator_name': name},
+            self.assertFalse(validate_config({'device_name': name},
                                              local=True)[0])
 
     def test_only_values_that_differ_from_mesh_conf(self):
@@ -117,7 +117,7 @@ class ValidatePackageTests(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         isolate_config(self, scratch.name)
 
-    def test_mixed_package_is_accepted(self):
+    def test_eud_name_requires_valid_epoch_and_mesh_name(self):
         import importlib.util
         from pathlib import Path
         path = Path(__file__).resolve().parent / 'mesh-config-sync.py'
@@ -127,6 +127,7 @@ class ValidatePackageTests(unittest.TestCase):
         pkg = {
             'kind': 'mesh_config',
             'version': 'aabbcc',
+            'eud_ssid_epoch': 4,
             'config': {
                 'lan_ap_ssid': 'mesh-ap-6b28',
                 'mesh_ssid': 'MANET',
@@ -134,6 +135,15 @@ class ValidatePackageTests(unittest.TestCase):
         }
         ok, why = mod.validate_package(pkg)
         self.assertTrue(ok, why)
+        for epoch in (None, 0, True, '4', -1, 2**32):
+            with self.subTest(epoch=epoch):
+                self.assertFalse(mod.validate_package(dict(pkg, eud_ssid_epoch=epoch))[0])
+        self.assertFalse(mod.validate_package(dict(pkg, config={'mesh_ssid': 'MANET'}))[0])
+        for name in ('', 'é' * 14, 'bad"name', 'bad\nname', ' padded'):
+            with self.subTest(name=name):
+                self.assertFalse(mod.validate_package(dict(pkg, config={'lan_ap_ssid': name}))[0])
+        self.assertTrue(validate_config({'lan_ap_ssid': 'é' * 13 + 'A'})[0])
+        self.assertFalse(validate_config({'lan_ap_ssid': 'EUD'}, local=True)[0])
 
 
 class NetworkSizeTests(unittest.TestCase):
@@ -152,7 +162,7 @@ class MeshChangesTests(unittest.TestCase):
             'mesh_ssid': 'MANET',
             'mtx': 'n',
         }
-        self.assertEqual(mesh_changes(cfg, current), {'mtx': 'n'})
+        self.assertEqual(mesh_changes(cfg, current), {'mtx': 'n', 'lan_ap_ssid': 'new-ap'})
 
 
 class ApplyLocalToConfTests(unittest.TestCase):

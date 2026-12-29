@@ -55,6 +55,12 @@ if [ -f "$HOSTAPD_CONF" ] \
     echo "manet-update-oneshot: enabled PMF (ieee80211w=1) in $HOSTAPD_CONF"
 fi
 
+# 0.589: the hotspot shares the 5 GHz mesh radio instead of taking it out of the
+# mesh, and operator_name became device_name. Convert the recorded roles, boot
+# files and setting of a radio that was set up by an older release.
+root="${MANET_ROOT:-/}"
+python3 "${root%/}/usr/local/bin/manet-migrate-0589.py" --root "$root"
+
 # A saved Wi-Fi uplink restore snapshot needs no migration here: every path that
 # writes hostapd.conf now emits the current PMF format (radio-setup.sh, and via
 # manet_config_io.ensure_ap_pmf / a current-value carry: manet_wifi_uplink.py

@@ -112,7 +112,7 @@ class FieldTrialTests(unittest.TestCase):
         self.assertIn('root=PARTUUID=another-root', (self.boot / 'manet' / info['slot'] / 'cmdline.txt').read_text())
 
     def test_radios_detected_by_bus_ids_even_without_interfaces(self):
-        self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7916'), 'mt7915e', 'mt7915e', 2)
+        self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7906'), 'mt7915e', 'mt7915e', 2)
         self.radio('usb', '1-1', ('325b', '8100'), 'morse_usb', 'morse', 1)
         self.updater.update()
         self.trial_boot()
@@ -120,8 +120,18 @@ class FieldTrialTests(unittest.TestCase):
         self.assertFalse(self.updater.pending.exists())
         self.assertTrue(any('manet_timing' in c for c in self.calls))
 
+    def test_mt7915_primary_and_auxiliary_hif_confirm_as_one_radio(self):
+        self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7915'), 'mt7915e', 'mt7915e', 1)
+        self.radio('pci', '0000:01:00.1', ('0x14c3', '0x7916'), 'mt7915e_hif', 'mt7915e', 0)
+        self.updater.update()
+        radios = self.updater.kernel().read()['profile']['hardware']
+        self.assertEqual([(r['identity'], r['phys']) for r in radios], [('14c3:7915', 1)])
+        self.trial_boot()
+        self.updater.update(recover_only=True)
+        self.assertFalse(self.updater.pending.exists())
+
     def test_present_unbound_pci_fails_and_never_retries(self):
-        path = self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7916'), 'mt7915e', 'mt7915e', 2)
+        path = self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7906'), 'mt7915e', 'mt7915e', 2)
         (path / 'driver').unlink()
         self.updater.update()
         self.trial_boot()
@@ -134,7 +144,7 @@ class FieldTrialTests(unittest.TestCase):
         self.assertNotIn(['reboot', '0 tryboot'], self.calls)
 
     def test_missing_phy_or_timing_marker_rejects_confirmation(self):
-        self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7916'), 'mt7915e', 'mt7915e', 1)
+        self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7906'), 'mt7915e', 'mt7915e', 1)
         self.updater.update()
         self.trial_boot()
         with self.assertRaisesRegex(kernel.KernelError, 'PHY'):
@@ -310,7 +320,7 @@ class FieldTrialTests(unittest.TestCase):
                     self.assert_old()
 
     def test_radio_module_identity_is_checked(self):
-        self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7916'), 'mt7915e', 'mt7915e', 2)
+        self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7906'), 'mt7915e', 'mt7915e', 2)
         staged = self.stage_only()
         trial = self.updater.kernel()
         trial.prepare(staged)

@@ -92,7 +92,7 @@ def stop_dfs(root=Path('/')):
         if not frequency and iface not in (mesh5, contract.get('iface')):
             continue  # An idle HaLow/2.4 GHz interface is not our DFS owner.
         try:
-            if safety_command(['wpa_cli', '-i', iface, 'raw', 'MANET_DFS_STATUS']).strip() == 'MANET_DFS_V3 owner=0':
+            if safety_command(['wpa_cli', '-s', '/run', '-i', iface, 'raw', 'MANET_DFS_STATUS']).strip() == 'MANET_DFS_V3 owner=0':
                 continue  # This BSS retains native evacuation without a guardian.
         except (OSError, subprocess.SubprocessError):
             pass

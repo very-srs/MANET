@@ -210,13 +210,13 @@ function New-GroupBox {
 
 # Window state
 
-$Script:PageOrder   = @('Hardware', 'Prereqs', 'Config', 'Scripts', 'Target', 'Confirm', 'Flash', 'Done')
+$Script:PageOrder   = @('Config', 'Hardware', 'Prereqs', 'Scripts', 'Target', 'Confirm', 'Flash', 'Done')
 $Script:PageIndex   = 0
 $Script:Pages       = @{}
 $Script:PageTitles  = @{
     Hardware = 'Which radio are you building?'
     Prereqs  = 'Checking what this computer needs'
-    Config   = 'Mesh settings'
+    Config   = 'Set up a new mesh or choose an existing mesh'
     Scripts  = 'Your own setup scripts'
     Target   = 'Which card to write to'
     Confirm  = 'Last chance to check'
@@ -252,6 +252,8 @@ $Script:ScriptReport  = $null
 $Script:CandidateList = @()
 $Script:R3aTempImage  = ''
 $Script:LoadedConfig  = ''
+$Script:LegacyMeshSelected = $false
+$Script:TemporaryFirstRun = $null
 
 # Routing the engine's output into the window
 #
@@ -878,7 +880,7 @@ $Script:RawWriteStep = {
     return $true
 }
 
-# Page 1: hardware
+# Page 2: hardware
 
 $Script:CONTENT_W = 838
 $Script:CONTENT_H = 424
@@ -936,7 +938,7 @@ function Get-SelectedHardware {
     return @{ Model = 'rpi4'; IsCm4 = $true }     # CM4 flashes as rpi4, same as the console flow
 }
 
-# Page 2: prerequisites
+# Page 3: prerequisites
 
 function Build-PrereqPage {
     $p = New-ContentPanel
@@ -1206,7 +1208,7 @@ $Script:AfterPrereqInstall = {
     Start-NextInstaller
 }
 
-# Page 3: mesh settings
+# Page 1: mesh settings
 
 function Build-ConfigPage {
     $p = New-ContentPanel
@@ -1214,16 +1216,16 @@ function Build-ConfigPage {
     $p.AutoScroll = $true
 
     # --- saved configurations -------------------------------------------
-    $g1 = New-GroupBox 'Load or create a configuration' 16 6 794 82
-    $g1.Controls.Add((New-Text 'Load saved settings' 12 20 360 20 $Script:UI.FontBold))
+    $g1 = New-GroupBox 'New mesh or existing mesh' 16 6 794 82
+    $g1.Controls.Add((New-Text 'Provision a radio on an existing mesh' 12 20 360 20 $Script:UI.FontBold))
     $Script:CmbSaved = New-Combo 12 44 250 @()
     $Script:CmbSaved.AccessibleName = 'Saved configuration'
     $g1.Controls.Add($Script:CmbSaved)
-    $Script:BtnLoadConfig = New-Btn 'Load' 270 43 112 26 { Load-SelectedConfig }
+    $Script:BtnLoadConfig = New-Btn 'Select mesh' 270 43 112 26 { Load-SelectedConfig }
     $g1.Controls.Add($Script:BtnLoadConfig)
-    $g1.Controls.Add((New-Text 'Create new settings' 410 20 360 20 $Script:UI.FontBold))
-    $g1.Controls.Add((New-Btn 'New configuration' 410 43 170 26 { New-Configuration }))
-    $Script:LblProfileEmpty = New-Text 'No saved settings yet.' 590 47 190 20 $Script:UI.FontSmall $Script:UI.Muted
+    $g1.Controls.Add((New-Text 'Set up a new mesh' 410 20 360 20 $Script:UI.FontBold))
+    $g1.Controls.Add((New-Btn 'New mesh' 410 43 170 26 { New-Configuration }))
+    $Script:LblProfileEmpty = New-Text 'No saved meshes yet.' 590 47 190 20 $Script:UI.FontSmall $Script:UI.Muted
     $g1.Controls.Add($Script:LblProfileEmpty)
     $p.Controls.Add($g1)
 
@@ -1271,7 +1273,7 @@ function Build-ConfigPage {
     # --- services --------------------------------------------------------
     $Script:AdvancedPanel = New-Object System.Windows.Forms.Panel
     $Script:AdvancedPanel.Location = New-Object System.Drawing.Point((S 0), (S 488))
-    $Script:AdvancedPanel.Size = New-Object System.Drawing.Size((S 818), (S 158))
+    $Script:AdvancedPanel.Size = New-Object System.Drawing.Size((S 818), (S 302))
     $Script:AdvancedPanel.Visible = $false
     $p.Controls.Add($Script:AdvancedPanel)
     $g3 = New-GroupBox 'Services on the radio' 424 0 386 126
@@ -1326,6 +1328,30 @@ function Build-ConfigPage {
     $g5.Controls.Add((New-Text 'Private network range, /16 to /26; for example 10.30.2.0/24.' 12 104 372 40 $Script:UI.FontSmall $Script:UI.Muted))
     $Script:AdvancedPanel.Controls.Add($g5)
 
+    $ots = New-GroupBox 'OpenTAKServer mesh settings' 16 156 794 138
+    $Script:ChkOts = New-Check 'Run OpenTAKServer on this mesh?' 12 22 760 $false
+    $ots.Controls.Add($Script:ChkOts)
+    $ots.Controls.Add((New-Text 'Installs on every radio flashed with this profile. Choose the host later in the web admin page.' 12 48 760 18 $Script:UI.FontSmall $Script:UI.Muted))
+    $ots.Controls.Add((New-Text 'TAK clients connect to tak.mesh.local.' 12 76 740 20))
+    $ots.Controls.Add((New-Text 'SHA-256 of OTS SHA256SUMS' 12 108 224 20))
+    $Script:TxtOtsDigest = New-Input 242 104 498
+    $ots.Controls.Add($Script:TxtOtsDigest)
+    $Script:ChkOts.Add_CheckedChanged({
+        $Script:TxtOtsDigest.Enabled = $Script:ChkOts.Checked
+        # A run started offline can take the digest from the bundle it will
+        # carry. The whole bundle is checked before any card is written.
+        if ($env:MANET_OFFLINE -ne '1') { return }
+        $bundle = Get-OtsBundleDir
+        if ($Script:ChkOts.Checked -and -not $Script:TxtOtsDigest.Text.Trim() -and $bundle) {
+            $sums = Join-Path $bundle 'SHA256SUMS'
+            if (Test-Path -LiteralPath $sums) {
+                $Script:TxtOtsDigest.Text = (Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+        }
+    })
+    $Script:TxtOtsDigest.Enabled = $false
+    $Script:AdvancedPanel.Controls.Add($ots)
+
     # --- SSH account -----------------------------------------------------
     $g6 = New-GroupBox 'SSH login' 16 218 398 94
     $g6.Controls.Add((New-Text 'SSH username' 12 27 124 20))
@@ -1354,7 +1380,7 @@ function Build-ConfigPage {
     # The save controls are hosted in the fixed footer, outside the scroll viewport.
     $Script:ConfigSaveBar = New-Object System.Windows.Forms.Panel
     $Script:ConfigSaveBar.Size = New-Object System.Drawing.Size((S 838), (S 56))
-    $Script:ConfigSaveBar.Controls.Add((New-Text 'Save settings as' 20 18 110 20))
+    $Script:ConfigSaveBar.Controls.Add((New-Text 'Mesh name' 20 18 110 20))
     $Script:TxtSaveName = New-Input 132 14 180
     $Script:TxtSaveName.AccessibleName = 'Configuration file name'
     $Script:ConfigSaveBar.Controls.Add($Script:TxtSaveName)
@@ -1366,6 +1392,7 @@ function Build-ConfigPage {
         CmbEud='EUD connection type'; TxtApSsid='EUD Wi-Fi name'; TxtApKey='EUD Wi-Fi password'; NumEuds='EUDs per radio'
         TxtRadioUser='SSH username'; TxtRadioPw='SSH password'; TxtAdminPw='Web interface admin password'
         TxtCidr='Network CIDR'; ChkMtx='MediaMTX video server'; ChkMumble='Mumble voice server'; ChkVoice='Mesh push-to-talk'; ChkUpdate='Automatic MANET updates'
+        ChkOts='Run OpenTAKServer on this mesh?'; TxtOtsDigest='SHA-256 of OTS SHA256SUMS'
     }
     $Script:ConfigErrors = New-Object System.Windows.Forms.ErrorProvider
     $Script:ConfigErrors.ContainerControl = $Script:Form
@@ -1467,7 +1494,7 @@ function Update-CapacityLabel {
 function Toggle-AdvancedSettings {
     $Script:AdvancedPanel.Visible = -not $Script:AdvancedPanel.Visible
     $Script:BtnAdvanced.Text = if ($Script:AdvancedPanel.Visible) { 'Hide services and addressing' } else { 'Show services and addressing' }
-    $height = if ($Script:AdvancedPanel.Visible) { S 646 } else { S 480 }
+    $height = if ($Script:AdvancedPanel.Visible) { $Script:AdvancedPanel.Bottom } else { S 480 }
     $Script:Pages.Config.AutoScrollMinSize = New-Object System.Drawing.Size((S 818), $height)
     $Script:Pages.Config.PerformLayout()
     if ($Script:AdvancedPanel.Visible) { $Script:Pages.Config.ScrollControlIntoView($Script:AdvancedPanel) }
@@ -1518,7 +1545,11 @@ function New-Configuration {
             else { $control.Text = $value }
         }
         $Script:TxtSaveName.Clear()
+        $Script:TxtSaveName.ReadOnly = $false
         $Script:LoadedConfig = $null
+        $Script:MESH_PROFILE = $null
+        $Script:LegacyMeshSelected = $false
+        if ($Script:MESH_CA_PASSWORD) { $Script:MESH_CA_PASSWORD.Dispose(); $Script:MESH_CA_PASSWORD = $null }
         $Script:SavedConfigSnapshot = $null
         Update-ConfigEnablement
         Update-DomainNote
@@ -1529,11 +1560,12 @@ function New-Configuration {
 }
 
 function Update-SavedConfigList {
-    if (-not (Test-Path $CONFIG_DIR)) { New-Item -ItemType Directory -Path $CONFIG_DIR | Out-Null }
     $selected = [string]$Script:CmbSaved.SelectedItem
     $Script:CmbSaved.Items.Clear()
-    foreach ($f in @(Get-ChildItem -Path $CONFIG_DIR -Filter '*.conf' -ErrorAction SilentlyContinue)) {
-        [void]$Script:CmbSaved.Items.Add($f.BaseName)
+    $Script:MeshProfiles = @{}
+    foreach ($profile in @(Get-MeshProfiles)) {
+        $Script:MeshProfiles[$profile.Label] = $profile
+        [void]$Script:CmbSaved.Items.Add($profile.Label)
     }
     $hasSaved = $Script:CmbSaved.Items.Count -gt 0
     $Script:CmbSaved.Enabled = $hasSaved
@@ -1548,19 +1580,24 @@ function Update-SavedConfigList {
 function Load-SelectedConfig {
     $name = [string]$Script:CmbSaved.SelectedItem
     if (-not $name) { return }
-    $file = Join-Path $CONFIG_DIR "$name.conf"
-    if (-not (Test-Path $file)) { return }
+    $profile = $Script:MeshProfiles[$name]
+    if (-not $profile) { return }
 
     if (-not (Confirm-ReplaceConfig)) { return }
     $Script:ConfigUpdating = $true
     try {
-        Load-Config -ConfigFile $file
+        Load-Config -ConfigFile $profile.Config
         Copy-EngineToPage
     } finally { $Script:ConfigUpdating = $false }
+    if ($Script:MESH_CA_PASSWORD) { $Script:MESH_CA_PASSWORD.Dispose(); $Script:MESH_CA_PASSWORD = $null }
+    $Script:MESH_PROFILE = $profile.Directory
+    $Script:LegacyMeshSelected = -not $profile.Directory
+    $name = $profile.Name
     $Script:ConfigErrors.Clear()
     $Script:SavedConfigSnapshot = ConvertTo-Json -InputObject (Get-ConfigState) -Compress
     $Script:LoadedConfig = $name
     $Script:TxtSaveName.Text = $name
+    $Script:TxtSaveName.ReadOnly = [bool]$profile.Directory
     $Script:LblSaveNote.Text = "Loaded '$name'."
     $Script:LblSaveNote.ForeColor = $Script:UI.Good
 }
@@ -1579,6 +1616,7 @@ function Show-ConfigProblems {
             'mesh needs' { 'TxtMeshSsid'; break }
             'mesh password' { 'TxtMeshKey'; break }
             'country' { 'CmbDomain'; break }
+            'OTS requires' { 'TxtOtsDigest'; break }
             'range|prefix|address' { 'TxtCidr'; break }
             default { 'TxtRadioUser' }
         }
@@ -1593,6 +1631,54 @@ function Show-ConfigProblems {
         if ($Script:AdvancedPanel.Contains($first) -and -not $Script:AdvancedPanel.Visible) { Toggle-AdvancedSettings }
         $Script:Pages.Config.ScrollControlIntoView($first.Parent)
         [void]$first.Focus()
+    }
+}
+
+function Read-MeshCaPasswordForGui {
+    param([switch]$NewMesh)
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = if ($NewMesh) { 'Set the mesh CA password' } else { 'Unlock the mesh CA' }
+    $dialog.ClientSize = New-Object System.Drawing.Size((S 420), (S 160))
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $dialog.Controls.Add((New-Text 'Mesh CA password' 12 20 145 22))
+    $password = New-Input 160 17 245
+    $password.UseSystemPasswordChar = $true
+    $password.AccessibleName = 'Mesh CA password'
+    $dialog.Controls.Add($password)
+    if ($NewMesh) {
+        $dialog.Controls.Add((New-Text 'Repeat password' 12 55 145 22))
+        $repeat = New-Input 160 52 245
+        $repeat.UseSystemPasswordChar = $true
+        $repeat.AccessibleName = 'Repeat mesh CA password'
+        $dialog.Controls.Add($repeat)
+    }
+    $confirm = {
+        if ($password.Text.Length -lt 12) {
+            [void][System.Windows.Forms.MessageBox]::Show($dialog, 'Use at least 12 characters.', 'Mesh CA password')
+        } elseif ($NewMesh -and $password.Text -cne $repeat.Text) {
+            [void][System.Windows.Forms.MessageBox]::Show($dialog, 'The passwords do not match.', 'Mesh CA password')
+        } else {
+            $dialog.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        }
+    }
+    $ok = New-Btn 'OK' 230 109 82 29 ($confirm.GetNewClosure())
+    $cancel = New-Btn 'Cancel' 321 109 82 29 {}
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dialog.Controls.Add($ok)
+    $dialog.Controls.Add($cancel)
+    $dialog.AcceptButton = $ok
+    $dialog.CancelButton = $cancel
+    try {
+        if ($dialog.ShowDialog($Script:Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+            return ConvertTo-SecureString $password.Text -AsPlainText -Force
+        }
+    } finally {
+        $password.Clear()
+        if ($NewMesh) { $repeat.Clear() }
+        $dialog.Dispose()
     }
 }
 
@@ -1621,38 +1707,42 @@ function Save-ConfigFromPage {
         return $false
     }
 
-    if (-not (Test-Path $CONFIG_DIR)) { New-Item -ItemType Directory -Path $CONFIG_DIR | Out-Null }
-    $file = Join-Path $CONFIG_DIR "$name.conf"
-
-    # Written by hand rather than through Save-Config, which asks two questions
-    # on the console. Same keys, same order, same quoting: flash-a-radio.sh reads these.
-    $content = @"
-# Mesh Config: $name
-EUD_CONNECTION="$($Script:EUD_CONNECTION)"
-LAN_AP_SSID="$($Script:LAN_AP_SSID)"
-LAN_AP_KEY="$($Script:LAN_AP_KEY)"
-MAX_EUDS_PER_NODE="$($Script:MAX_EUDS_PER_NODE)"
-INSTALL_MEDIAMTX="$($Script:INSTALL_MEDIAMTX)"
-INSTALL_MUMBLE="$($Script:INSTALL_MUMBLE)"
-VOICE_ENABLED="$($Script:VOICE_ENABLED)"
-REGULATORY_DOMAIN="$($Script:REGULATORY_DOMAIN)"
-HALOW_REGULATORY_DOMAIN="$($Script:HALOW_REGULATORY_DOMAIN)"
-MESH_SSID="$($Script:MESH_SSID)"
-MESH_SAE_KEY="$($Script:MESH_SAE_KEY)"
-LAN_CIDR_BLOCK="$($Script:LAN_CIDR_BLOCK)"
-AUTO_CHANNEL="$($Script:AUTO_CHANNEL)"
-RADIO_USER="$($Script:RADIO_USER)"
-RADIO_PW="$($Script:RADIO_PW)"
-ADMIN_PW="$($Script:ADMIN_PW)"
-AUTO_UPDATE="$($Script:AUTO_UPDATE)"
-"@
-    try { [System.IO.File]::WriteAllText($file, $content.Replace("`r`n", "`n")) }
-    catch {
+    try {
+        $directory = Get-MeshProfilePath $name
+        if ($Script:MESH_PROFILE -and $directory -ne $Script:MESH_PROFILE) {
+            throw 'Keep the selected mesh name, or choose New mesh to create a separate CA.'
+        }
+        if ($directory -eq $Script:MESH_PROFILE) {
+            $file = Join-Path $directory 'config.conf'
+            $stage = Join-Path $directory ('.settings-' + [guid]::NewGuid().ToString('N'))
+            try {
+                Save-Config -ConfigFile $stage
+                [IO.File]::Replace($stage, $file, $null)
+            } finally {
+                if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+            }
+        } else {
+            if (Test-Path -LiteralPath $directory) { throw 'Select that existing mesh before editing its settings.' }
+            if ($Script:LegacyMeshSelected) {
+                $result = [System.Windows.Forms.MessageBox]::Show($Script:Form,
+                    "This legacy profile has settings only. If a CA already exists, restore its mesh folder.`r`n`r`nInitialize the first CA for this mesh?",
+                    'Import legacy mesh', 'YesNo', 'Question')
+                if ($result -ne 'Yes') { return $false }
+            }
+            $secret = Read-MeshCaPasswordForGui -NewMesh
+            if (-not $secret) { return $false }
+            if ($Script:MESH_CA_PASSWORD) { $Script:MESH_CA_PASSWORD.Dispose(); $Script:MESH_CA_PASSWORD = $null }
+            try { Initialize-MeshProfile -Name $name -Password $secret }
+            catch { $secret.Dispose(); throw }
+            $Script:LegacyMeshSelected = $false
+        }
+    } catch {
         $Script:LblSaveNote.Text = "Could not save: $($_.Exception.Message)"
         $Script:LblSaveNote.ForeColor = $Script:UI.Bad
         return $false
     }
     $Script:LoadedConfig = $name
+    $Script:TxtSaveName.ReadOnly = $true
     $Script:SavedConfigSnapshot = ConvertTo-Json -InputObject (Get-ConfigState) -Compress
     $Script:ConfigErrors.Clear()
     Update-SavedConfigList
@@ -1686,6 +1776,14 @@ function Copy-PageToEngine {
 
     $Script:INSTALL_MEDIAMTX = if ($Script:ChkMtx.Checked)    { 'y' } else { 'n' }
     $Script:INSTALL_MUMBLE   = if ($Script:ChkMumble.Checked) { 'y' } else { 'n' }
+    $Script:OTS_HOST = ''
+    $Script:OTS_BUNDLE_HASH = ''
+    if ($Script:ChkOts.Checked) {
+        $Script:OTS_HOST = 'tak.mesh.local'
+        $Script:OTS_BUNDLE_HASH = $Script:TxtOtsDigest.Text.Trim()
+        try { Test-MeshOtsOptions $Script:OTS_HOST $Script:OTS_BUNDLE_HASH }
+        catch { [void]$problems.Add($_.Exception.Message) }
+    }
     $Script:VOICE_ENABLED    = if ($Script:ChkVoice.Checked)  { 'y' } else { 'n' }
     $Script:AUTO_UPDATE      = if ($Script:ChkUpdate.Checked) { 'y' } else { 'n' }
     $Script:AUTO_CHANNEL     = if ($Script:ChkAcs.Checked -and $Script:EUD_CONNECTION -ne 'wireless') { 'y' } else { 'n' }
@@ -1752,6 +1850,8 @@ function Copy-EngineToPage {
     }
     $Script:ChkMtx.Checked    = ($Script:INSTALL_MEDIAMTX -eq 'y')
     $Script:ChkMumble.Checked = ($Script:INSTALL_MUMBLE   -eq 'y')
+    $Script:ChkOts.Checked = [bool]($Script:OTS_HOST -or $Script:OTS_BUNDLE_HASH)
+    $Script:TxtOtsDigest.Text = $Script:OTS_BUNDLE_HASH
     $Script:ChkVoice.Checked  = ($Script:VOICE_ENABLED    -eq 'y')
     $Script:ChkUpdate.Checked = ($Script:AUTO_UPDATE      -ne 'n')
     $Script:TxtMeshSsid.Text  = $Script:MESH_SSID
@@ -2367,7 +2467,7 @@ function Complete-RpiFlashOffline {
     if (-not $Script:OFFLINE) { Complete-Flash $true ''; return }
     $Script:LblFlashStatus.Text = 'Copying the offline setup files to the card...'
     [System.Windows.Forms.Application]::DoEvents()
-    $problem = Copy-FilesToCard -DiskNumber $Script:TARGET_DEVICE -Files $Script:OFFLINE_FILES
+    $problem = Copy-OfflineToCard -DiskNumber $Script:TARGET_DEVICE
     if ($problem) {
         Complete-Flash $false ("The card was written but is NOT ready for offline setup: $problem. " +
                                "Without internet it cannot set itself up. Flash it again.")
@@ -2384,6 +2484,13 @@ function Get-OfflineFilesForGui {
     foreach ($file in (Get-OfflineFiles)) { Add-Log "Offline setup file: $($file.Path)" }
 }
 
+function Clear-TemporaryFirstRun {
+    if ($Script:TemporaryFirstRun) {
+        Remove-Item -LiteralPath $Script:TemporaryFirstRun -Force -ErrorAction SilentlyContinue
+        $Script:TemporaryFirstRun = $null
+    }
+}
+
 function Start-RpiFlash {
     $Script:OFFLINE = $Script:ChkOffline.Checked
     $imager = ($Script:PrereqItems | Where-Object { $_.Key -eq 'rpi-imager' } | Select-Object -First 1).Path
@@ -2392,9 +2499,11 @@ function Start-RpiFlash {
         if ($Script:OFFLINE) {
             Assert-ImagerKeepsCard
             Get-OfflineFilesForGui
+            if ($Script:OTS_HOST) { Assert-OtsCardSize -DiskNumber $Script:TARGET_DEVICE }
         }
         $content    = Build-ProvisioningScript -TemplatePath $TEMPLATE_FILE
-        $tempScript = Join-Path $ScriptDir 'firstrun.sh'
+        $Script:TemporaryFirstRun = [IO.Path]::GetTempFileName()
+        $tempScript = $Script:TemporaryFirstRun
         [System.IO.File]::WriteAllText($tempScript, $content.Replace("`r`n", "`n"))
         Add-Log "First-boot script written to $tempScript"
     } catch {
@@ -2453,7 +2562,7 @@ function Start-RpiFlash {
     $Script:FlashProgress.Style = 'Blocks'
     Add-Log "Raspberry Pi Imager finished. Exit code: $(if ($null -ne $code) { $code } else { 'could not be read' })"
 
-    Remove-Item (Join-Path $ScriptDir 'firstrun.sh') -Force -ErrorAction SilentlyContinue
+    Clear-TemporaryFirstRun
 
     # The exit code is the answer when there is one. The imager writes, then
     # verifies, then ejects, and zero after all of that means it worked.
@@ -2504,11 +2613,10 @@ function Start-Rock3aFlash {
                 return
             }
         }
-        if (-not $Script:R3aTempImage) {
-            $Script:LblFlashStatus.Text = 'Preparing the image (this mounts it and writes the config into it)...'
-            [System.Windows.Forms.Application]::DoEvents()
-            $Script:R3aTempImage = New-Rock3aCustomImage
-        }
+        if ($Script:R3aTempImage) { Remove-Item -LiteralPath $Script:R3aTempImage -Force; $Script:R3aTempImage = $null }
+        $Script:LblFlashStatus.Text = 'Preparing the image (this mounts it and writes the config into it)...'
+        [System.Windows.Forms.Application]::DoEvents()
+        $Script:R3aTempImage = New-Rock3aCustomImage
     } catch {
         Complete-Flash $false $_.Exception.Message
         return
@@ -2521,6 +2629,8 @@ function Start-Rock3aFlash {
         -Bar $Script:FlashProgress -StatusLabel $Script:LblFlashStatus `
         -OnDone {
             param($job, $ok, $err)
+            Remove-Item -LiteralPath $Script:R3aTempImage -Force -ErrorAction SilentlyContinue
+            $Script:R3aTempImage = $null
             if ($ok) { Complete-Flash $true '' } else { Complete-Flash $false $err }
         })
 }
@@ -2552,6 +2662,7 @@ function Get-ArmbianImageForGui {
 function Complete-Flash {
     param([bool]$Ok, [string]$Reason)
 
+    Clear-TemporaryFirstRun
     $Script:FlashProgress.Style = 'Blocks'
     if ($Ok) {
         $Script:FlashCount++
@@ -2701,7 +2812,7 @@ function Go-Page {
 
     $Script:LblTitle.Text = $Script:PageTitles[$Name]
     $Script:LblBlurb.Text = $Script:PageBlurbs[$Name]
-    $stages = @('Hardware', 'Tools', 'Settings', 'Scripts', 'Target', 'Review', 'Write', 'Done')
+    $stages = @('Mesh', 'Hardware', 'Tools', 'Scripts', 'Target', 'Review', 'Write', 'Done')
     $parts = for ($i = 0; $i -lt $stages.Count; $i++) {
         if ($i -eq $Script:PageIndex) { "[$($stages[$i])]" } else { $stages[$i] }
     }
@@ -2725,7 +2836,7 @@ function Update-Nav {
     $name = $Script:PageOrder[$Script:PageIndex]
     $busy = ($Script:Jobs.Count -gt 0)
 
-    $Script:BtnBack.Visible = $name -notin @('Hardware', 'Flash', 'Done')
+    $Script:BtnBack.Visible = $name -notin @('Config', 'Flash', 'Done')
     $Script:BtnBack.Enabled = -not $busy
 
     switch ($name) {
@@ -2768,18 +2879,43 @@ function Invoke-Next {
             $Script:PrereqItems = $null
             Go-Page 'Prereqs'
         }
-        'Prereqs' { Go-Page 'Config' }
+        'Prereqs' { Go-Page 'Scripts' }
         'Config'  {
             $problems = @(Copy-PageToEngine)
             if ($problems.Count -gt 0) { Show-ConfigProblems $problems; return }
-            if (Test-ConfigUnsaved) {
-                $r = [System.Windows.Forms.MessageBox]::Show($Script:Form,
-                    "Save these settings before continuing?`r`n`r`nYes: save and continue. No: continue without saving. Cancel: keep editing.",
-                    'Unsaved settings', 'YesNoCancel', 'Question')
-                if ($r -eq 'Cancel') { return }
-                if ($r -eq 'Yes' -and -not (Save-ConfigFromPage)) { return }
+            if (-not $Script:MESH_PROFILE -or $Script:TxtSaveName.Text.Trim() -ne $Script:LoadedConfig) {
+                if (-not (Save-ConfigFromPage)) { return }
+            } elseif (Test-ConfigUnsaved) {
+                $saved = ConvertFrom-Json -InputObject $Script:SavedConfigSnapshot
+                if ($saved.ChkOts -ne $Script:ChkOts.Checked -or
+                    ($Script:ChkOts.Checked -and ([string]$saved.TxtOtsDigest).Trim() -cne $Script:OTS_BUNDLE_HASH)) {
+                    $saveOts = [System.Windows.Forms.MessageBox]::Show($Script:Form,
+                        'Save the OpenTAKServer changes to this mesh profile before continuing?',
+                        'OpenTAKServer mesh settings', 'YesNo', 'Question')
+                    if ($saveOts -ne 'Yes' -or -not (Save-ConfigFromPage)) { return }
+                }
             }
-            Go-Page 'Scripts'
+            if (Test-ConfigUnsaved) {
+                $save = [System.Windows.Forms.MessageBox]::Show($Script:Form,
+                    "Save these settings to the selected mesh profile?`r`n`r`nYes: save and continue. No: use them for this flash only. Cancel: keep editing.",
+                    'Unsaved settings', 'YesNoCancel', 'Question')
+                if ($save -eq 'Cancel' -or ($save -eq 'Yes' -and -not (Save-ConfigFromPage))) { return }
+            }
+            if (-not $Script:MESH_CA_PASSWORD) {
+                $Script:MESH_CA_PASSWORD = Read-MeshCaPasswordForGui
+                if (-not $Script:MESH_CA_PASSWORD) { return }
+                try {
+                    $unlocked = Open-MeshRoot -Directory $Script:MESH_PROFILE -Password $Script:MESH_CA_PASSWORD
+                    $unlocked.Root.Dispose()
+                } catch {
+                    $Script:MESH_CA_PASSWORD.Dispose()
+                    $Script:MESH_CA_PASSWORD = $null
+                    [void][System.Windows.Forms.MessageBox]::Show($Script:Form,
+                        "Unable to unlock mesh CA: $($_.Exception.Message)", 'Mesh CA password', 'OK', 'Error')
+                    return
+                }
+            }
+            Go-Page 'Hardware'
         }
         'Scripts' { Go-Page 'Target' }
         'Target'  { Go-Page 'Confirm' }
@@ -2797,9 +2933,9 @@ function Invoke-Next {
 function Invoke-Back {
     $name = $Script:PageOrder[$Script:PageIndex]
     switch ($name) {
+        'Hardware' { Go-Page 'Config' }
         'Prereqs' { Go-Page 'Hardware' }
-        'Config'  { Go-Page 'Prereqs' }
-        'Scripts' { Go-Page 'Config' }
+        'Scripts' { Go-Page 'Prereqs' }
         'Target'  { Go-Page 'Scripts' }
         'Confirm' { Go-Page 'Target' }
     }
@@ -2954,7 +3090,8 @@ function Build-Window {
         if ($Script:R3aTempImage -and (Test-Path $Script:R3aTempImage)) {
             Remove-Item $Script:R3aTempImage -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item (Join-Path $ScriptDir 'firstrun.sh') -Force -ErrorAction SilentlyContinue
+        Clear-TemporaryFirstRun
+        if ($Script:MESH_CA_PASSWORD) { $Script:MESH_CA_PASSWORD.Dispose(); $Script:MESH_CA_PASSWORD = $null }
     })
 
     return $form
@@ -2990,7 +3127,7 @@ $Script:FlashFailed     = $false
 # the console back, where the stack trace still is.
 try {
     $form = Build-Window
-    Go-Page 'Hardware'
+    Go-Page 'Config'
     [void]$form.ShowDialog()
     $form.Dispose()
 } catch {

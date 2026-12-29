@@ -101,6 +101,17 @@ def read_config(path):
     return result
 
 
+def export_config(source, target):
+    """Expose only positioning policy to the unprivileged systemd service."""
+    from manet_config_io import atomic_write
+
+    settings = read_config(source)
+    keys = ('positioning', 'positioning_node_id', 'positioning_radio', 'positioning_interface',
+            'positioning_gnss_sigma_m', 'positioning_vertical_sigma_m',
+            'positioning_phone_best_guess', 'positioning_mark_priority')
+    atomic_write(target, ''.join(f'{key}={settings[key]}\n' for key in keys if key in settings), mode=0o644)
+
+
 @dataclass(frozen=True)
 class Config:
     """Hold positioning policy, uncertainty assumptions and solve limits."""
@@ -1134,7 +1145,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default='/etc/mesh.conf')
     parser.add_argument('--simulate', type=int, metavar='N')
+    parser.add_argument('--export-config', metavar='PATH')
     args = parser.parse_args()
+    if args.export_config:
+        export_config(args.config, args.export_config)
+        return
     if args.simulate is not None:
         print(json.dumps(simulate(args.simulate), indent=2, allow_nan=False))
         return

@@ -361,7 +361,7 @@ shutil.copyfile(os.environ['TEST_PAYLOAD'], destination)
                 self.assertGreater(position, content.index('# The flasher pins setup'))
                 self.assertGreater(position, content.index(APT_CLEANUP))
                 self.assertGreater(position, disable)
-                self.assertIn('\nsync\n', content[disable:position])
+                self.assertRegex(content[disable:position], r'(?m)^sync(?: \|\| exit 1)?$')
 
     def readiness_fixture(self):
         """Model monotonic time, resource replies and base-image LEDs."""

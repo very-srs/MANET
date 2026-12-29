@@ -278,7 +278,7 @@ if sys.argv[1] == 'is-active' and sys.argv[-1] == 'mesh-config-apply.service':
         for name in ('mesh-config-sync.py', 'manet_config_journal.py',
                      'manet_admin.py', 'manet_admin_limits.py', 'manet_clock.py',
                      'manet_config_io.py', 'mesh_config.py',
-                     'manet_supplicant.py'):
+                     'manet_supplicant.py', 'manet_eud_ap.py', 'manet_registry.py'):
             self.members['usr/local/bin/' + name] = (
                 (tools / name).read_bytes(), 0o755)
         package = {'version': 'abc123', 'activate_at': 1,
@@ -407,11 +407,14 @@ if sys.argv[1] == 'is-active' and sys.argv[-1] == 'mesh-config-apply.service':
 
     def test_runtime_list_covers_shipped_resident_units_and_excludes_oneshots(self):
         units = Path(__file__).parents[1] / 'systemd'
+        restart_parents = update.RUNTIME_SERVICES + ('node-manager.service',)
         residents = set()
         for unit in units.glob('*.service'):
             source = unit.read_text()
+            part_of = {parent for line in source.splitlines() if line.startswith('PartOf=')
+                       for parent in line.removeprefix('PartOf=').split()}
             if ('@' not in unit.name and 'Type=simple' in source and '/usr/local/bin/' in source
-                    and 'PartOf=node-manager.service' not in source):
+                    and part_of.isdisjoint(restart_parents)):
                 residents.add(unit.name)
         self.assertEqual(set(update.RUNTIME_SERVICES), residents)
 
@@ -1418,6 +1421,15 @@ class ReleaseOneshotTests(unittest.TestCase):
         self.members = {self.NAME: member}
         self.hostapd = self.root / 'etc/hostapd/hostapd.conf'
         self.updater = update.Updater(self.root)
+        self.install_migration()
+
+    def install_migration(self):
+        for name in ('manet-migrate-0589.py', 'manet_config_io.py'):
+            target = self.root / 'usr/local/bin' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(__file__).with_name(name), target)
+        (self.root / 'run/manet-eud-ap').mkdir(parents=True, exist_ok=True)
+        (self.root / 'run/manet-eud-ap/interface').write_text('manetap\n')
 
     def run_hook(self, members=None):
         self.updater.run_release_oneshot(self.staged,
@@ -1425,7 +1437,6 @@ class ReleaseOneshotTests(unittest.TestCase):
 
     def test_absent_from_release_does_not_run_a_stale_on_disk_script(self):
         # A ledger left on disk from a newer release must not run on rollback.
-        (self.root / 'usr/local/bin').mkdir(parents=True)
         shutil.copyfile(Path(__file__).with_name('manet-update-oneshot.sh'),
                         self.root / self.NAME)
         self.hostapd.write_text('wpa=2\nwpa_passphrase=x\n')

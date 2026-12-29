@@ -677,6 +677,9 @@ def validate_wifi_channel(band, channel):
         iface = (roles / ('mesh_24_if' if band == '2.4' else 'mesh_5_if')).read_text().strip()
     except FileNotFoundError:
         iface = ''
+    from manet_ap_mesh import borrowed_radio
+    if iface == borrowed_radio()[0]:
+        iface = ''
     if iface and not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', iface):
         raise ValueError('Invalid Wi-Fi mesh role on this node')
     if type(channel) is bool or not str(channel).isdigit():

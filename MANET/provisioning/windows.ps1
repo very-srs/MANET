@@ -46,6 +46,15 @@ $TEMPLATE_FILE      = Join-Path $ScriptDir "firstrun.sh.template"
 $ROCK3A_TEMPLATE    = Join-Path $ScriptDir "rock3a-provision.sh.template"
 $WorkDir            = if ($env:MANET_FLASHER_WORK) { $env:MANET_FLASHER_WORK } else { $ScriptDir }
 $CONFIG_DIR         = Join-Path $WorkDir ".mesh-configs"
+$profileHome = [Environment]::GetFolderPath('LocalApplicationData')
+if (-not $profileHome) { $profileHome = Join-Path $HOME '.config' }
+$MESH_PROFILE_DIR = if ($env:MANET_MESH_PROFILE_DIR) { $env:MANET_MESH_PROFILE_DIR } else { Join-Path $profileHome 'MANET/meshes' }
+$Script:MESH_PROFILE = $null
+$Script:MESH_CA_PASSWORD = $null
+$Script:OTS_HOST = ''
+$Script:OTS_BUNDLE_HASH = ''
+. (Join-Path $ScriptDir 'mesh-pki.ps1')
+
 
 # Operator-supplied setup scripts. Anything dropped in here is baked into the
 # generated firstrun.sh and runs once on the node after radio-setup finishes.
@@ -2085,14 +2094,17 @@ function Ask-Questions {
 }
 
 function Save-Config {
-    Write-Host ""
-    $save_choice = Read-Host "Save this configuration? (Y/n)"
-    if (-not ([string]::IsNullOrWhiteSpace($save_choice) -or $save_choice -match "^[Yy]")) { return }
-
-    $config_name = Read-Host "Enter a name for this config"
-    if ([string]::IsNullOrWhiteSpace($config_name)) { Write-Host "Invalid name, skipping save."; return }
-
-    $CONFIG_FILE = Join-Path $CONFIG_DIR "$config_name.conf"
+    param([string]$ConfigFile)
+    if (-not $ConfigFile) {
+        Write-Host ""
+        $save_choice = Read-Host "Save this configuration? (Y/n)"
+        if (-not ([string]::IsNullOrWhiteSpace($save_choice) -or $save_choice -match "^[Yy]")) { return }
+        $config_name = Read-Host "Enter a name for this config"
+        if ([string]::IsNullOrWhiteSpace($config_name)) { return }
+        $ConfigFile = Join-Path $CONFIG_DIR "$config_name.conf"
+    } else {
+        $config_name = Split-Path -Leaf (Split-Path -Parent $ConfigFile)
+    }
     $content = @"
 # Mesh Config: $config_name
 EUD_CONNECTION="$($Script:EUD_CONNECTION)"
@@ -2101,6 +2113,7 @@ LAN_AP_KEY="$($Script:LAN_AP_KEY)"
 MAX_EUDS_PER_NODE="$($Script:MAX_EUDS_PER_NODE)"
 INSTALL_MEDIAMTX="$($Script:INSTALL_MEDIAMTX)"
 INSTALL_MUMBLE="$($Script:INSTALL_MUMBLE)"
+OTS_BUNDLE_HASH="$($Script:OTS_BUNDLE_HASH)"
 VOICE_ENABLED="$($Script:VOICE_ENABLED)"
 REGULATORY_DOMAIN="$($Script:REGULATORY_DOMAIN)"
 HALOW_REGULATORY_DOMAIN="$($Script:HALOW_REGULATORY_DOMAIN)"
@@ -2113,8 +2126,107 @@ RADIO_PW="$($Script:RADIO_PW)"
 ADMIN_PW="$($Script:ADMIN_PW)"
 AUTO_UPDATE="$($Script:AUTO_UPDATE)"
 "@
-    [System.IO.File]::WriteAllText($CONFIG_FILE, $content.Replace("`r`n", "`n"))
-    Write-Host "Configuration saved to $CONFIG_FILE"
+    [System.IO.File]::WriteAllText($ConfigFile, $content.Replace("`r`n", "`n"))
+    Write-Host "Configuration saved to $ConfigFile"
+}
+
+function Get-MeshProfiles {
+    $matched = @{}
+    foreach ($directory in @(Get-ChildItem -LiteralPath $MESH_PROFILE_DIR -Directory -ErrorAction SilentlyContinue)) {
+        $config = Join-Path $directory.FullName 'config.conf'
+        if (-not (Test-Path -LiteralPath $config -PathType Leaf)) { continue }
+        $matched[$directory.Name] = $true
+        [PSCustomObject]@{ Name = $directory.Name; Label = $directory.Name; Config = $config; Directory = $directory.FullName }
+    }
+    foreach ($file in @(Get-ChildItem -LiteralPath $CONFIG_DIR -Filter '*.conf' -File -ErrorAction SilentlyContinue)) {
+        if ($matched.ContainsKey($file.BaseName)) { continue }
+        [PSCustomObject]@{ Name = $file.BaseName; Label = "$($file.BaseName) (legacy settings)"; Config = $file.FullName; Directory = $null }
+    }
+}
+
+function Get-MeshProfilePath {
+    param([string]$Name)
+    if ($Name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9 _-]{0,62}\z' -or $Name.EndsWith(' ') -or
+        $Name -match '\A(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z') {
+        throw 'Use a mesh name with letters, numbers, spaces, hyphens or underscores.'
+    }
+    return Join-Path $MESH_PROFILE_DIR $Name
+}
+
+function Initialize-MeshProfile {
+    param([string]$Name, [Security.SecureString]$Password)
+    if (-not $Password -or $Password.Length -lt 12) { throw 'The mesh CA password must be at least 12 characters.' }
+    $directory = Get-MeshProfilePath $Name
+    if (Test-Path -LiteralPath $directory) { throw 'A mesh profile with that name already exists.' }
+    [void][IO.Directory]::CreateDirectory($MESH_PROFILE_DIR)
+    $stage = Join-Path $MESH_PROFILE_DIR ('.new-mesh-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($stage)
+    try {
+        Save-Config -ConfigFile (Join-Path $stage 'config.conf')
+        New-MeshRoot -Directory $stage -Password $Password
+        [IO.Directory]::Move($stage, $directory)
+    } finally {
+        if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
+    }
+    $Script:MESH_PROFILE = $directory
+    $Script:MESH_CA_PASSWORD = $Password
+    Write-Host "Mesh profile saved in $directory"
+}
+
+function Select-MeshProfileConsole {
+    $profiles = @(Get-MeshProfiles)
+    :meshMenu while ($true) {
+        Write-Host 'Are you setting up a new mesh or provisioning a radio on an existing mesh?'
+        Write-Host '1. Set up a new mesh'
+        Write-Host '2. Provision a radio on an existing mesh'
+        Write-Host '3. Cancel'
+        switch (Read-Host 'Select mesh setup') {
+            '1' { Ask-Questions; break }
+            '2' {
+                if ($profiles.Count -eq 0) {
+                    Write-Host "No existing profiles in $MESH_PROFILE_DIR. Restore the original profile or choose a new mesh."
+                    continue meshMenu
+                }
+                for ($i = 0; $i -lt $profiles.Count; $i++) { Write-Host "$($i + 1). $($profiles[$i].Label)" }
+                $number = 0
+                if (-not [int]::TryParse((Read-Host 'Select a mesh'), [ref]$number) -or
+                    $number -lt 1 -or $number -gt $profiles.Count) { continue meshMenu }
+                $profile = $profiles[$number - 1]
+                Load-Config -ConfigFile $profile.Config
+                if ($profile.Directory) {
+                    $Script:MESH_PROFILE = $profile.Directory
+                    $Script:MESH_CA_PASSWORD = Read-Host 'Mesh CA password' -AsSecureString
+                    try {
+                        $unlocked = Open-MeshRoot -Directory $Script:MESH_PROFILE -Password $Script:MESH_CA_PASSWORD
+                        $unlocked.Root.Dispose()
+                    } catch {
+                        Write-Host ("Unable to unlock mesh CA: " + $_.Exception.Message) -ForegroundColor Red
+                        $Script:MESH_CA_PASSWORD.Dispose()
+                        $Script:MESH_CA_PASSWORD = $null
+                        continue meshMenu
+                    }
+                    return $true
+                }
+                Write-Host 'This legacy profile has settings only. If a CA already exists, restore its mesh folder.'
+                if ((Read-Host 'Initialize the first CA for this legacy mesh? (y/N)') -notmatch '^y$') { return $false }
+                break
+            }
+            '3' { return $false }
+            default { continue meshMenu }
+        }
+        Read-MeshOtsOptions
+        $name = Read-Host 'Name for the mesh profile'
+        $password = Read-Host 'Set a mesh CA password (at least 12 characters)' -AsSecureString
+        $repeat = Read-Host 'Repeat mesh CA password' -AsSecureString
+        try {
+            if ([PSCredential]::new('mesh', $password).GetNetworkCredential().Password -cne
+                [PSCredential]::new('mesh', $repeat).GetNetworkCredential().Password) {
+                throw 'CA passwords do not match.'
+            }
+            Initialize-MeshProfile -Name $name -Password $password
+        } finally { $repeat.Dispose() }
+        return $true
+    }
 }
 
 $Script:SshUsernameHelp = 'SSH username: use 1-32 lowercase letters, digits, underscores or hyphens; start with a letter or underscore. The names root and nobody are reserved.'
@@ -2128,9 +2240,11 @@ function Load-Config {
     Write-Host "Loading config from $ConfigFile..."
     # Reset for every load, including older files loaded after a custom user.
     $Script:RADIO_USER = 'radio'
+    $Script:OTS_HOST = ''
+    $Script:OTS_BUNDLE_HASH = ''
 
     Get-Content $ConfigFile | ForEach-Object {
-        if ($_ -match '^([^=]+)="([^"]*)"') {
+        if ($_ -match '^([A-Z_]+)="(.*)"\s*$') {
             switch ($Matches[1]) {
                 "EUD_CONNECTION"          { $Script:EUD_CONNECTION          = $Matches[2] }
                 "LAN_AP_SSID"             { $Script:LAN_AP_SSID             = $Matches[2] }
@@ -2138,6 +2252,7 @@ function Load-Config {
                 "MAX_EUDS_PER_NODE"       { $Script:MAX_EUDS_PER_NODE        = [int]$Matches[2] }
                 "INSTALL_MEDIAMTX"        { $Script:INSTALL_MEDIAMTX         = $Matches[2] }
                 "INSTALL_MUMBLE"          { $Script:INSTALL_MUMBLE            = $Matches[2] }
+                "OTS_BUNDLE_HASH"         { $Script:OTS_BUNDLE_HASH           = $Matches[2] }
                 # Absent from configs saved before voice existed; the defaults
                 # at the top of the script stand in that case.
                 "VOICE_ENABLED"           { $Script:VOICE_ENABLED             = $Matches[2] }
@@ -2168,6 +2283,8 @@ function Load-Config {
     }
     Write-Host "  Install MediaMTX: $($Script:INSTALL_MEDIAMTX)"
     Write-Host "  Install Mumble: $($Script:INSTALL_MUMBLE)"
+    if ($Script:OTS_BUNDLE_HASH) { $Script:OTS_HOST = 'tak.mesh.local' }
+    if ($Script:OTS_HOST) { Write-Host "  OpenTAKServer mesh endpoint: $($Script:OTS_HOST)" }
     Write-Host "  Mesh PTT voice: $($Script:VOICE_ENABLED)"
     Write-Host "  Regulatory Domain: $($Script:REGULATORY_DOMAIN)"
     Write-Host "  HaLow Regulatory Region: $($Script:HALOW_REGULATORY_DOMAIN)"
@@ -2270,36 +2387,31 @@ function Build-ProvisioningScript {
     $content = [System.IO.File]::ReadAllText($TemplatePath)
     $content = Expand-ProvisioningTokens -Content $content
     $content = $content.Replace("`r`n", "`n")
+    if ($Script:MESH_PROFILE) {
+        $content = Add-MeshPkiBlock -Content $content -Directory $Script:MESH_PROFILE `
+            -Password $Script:MESH_CA_PASSWORD -Fragment (Join-Path $ScriptDir 'mesh-pki-install.sh') `
+            -OtsHost $Script:OTS_HOST -BundleHash $Script:OTS_BUNDLE_HASH
+    }
     return (Add-AdditionalScriptsBlock -Content $content)
 }
 
-function Build-MeshConf {
-    $meshConf = @"
-# Mesh Network Configuration
-# Generated by provisioning script
-hardware_model=$($Script:HARDWARE_MODEL)
-ssh_user=$($Script:RADIO_USER)
-eud=$($Script:EUD_CONNECTION)
-lan_ap_ssid=$($Script:LAN_AP_SSID)
-lan_ap_key=$($Script:LAN_AP_KEY)
-max_euds_per_node=$($Script:MAX_EUDS_PER_NODE)
-mtx=$($Script:INSTALL_MEDIAMTX)
-mumble=$($Script:INSTALL_MUMBLE)
-# ATAK runs by default; set atak=n to opt out on this node.
-atak=y
-voice=$($Script:VOICE_ENABLED)
-# Every node ships on talk group 1; changed from the web UI, not at flash time.
-voice_channel=1
-mesh_ssid=$($Script:MESH_SSID)
-mesh_key=$($Script:MESH_SAE_KEY)
-ipv4_network=$($Script:LAN_CIDR_BLOCK)
-acs=$($Script:AUTO_CHANNEL)
-regulatory_domain=$($Script:REGULATORY_DOMAIN)
-halow_regulatory_domain=$($Script:HALOW_REGULATORY_DOMAIN)
-admin_password=$($Script:ADMIN_PW)
-auto_update=$($Script:AUTO_UPDATE)
-"@
-    return $meshConf.Replace("`r`n", "`n")
+function Read-MeshOtsOptions {
+    $Script:OTS_HOST = ''
+    $Script:OTS_BUNDLE_HASH = ''
+    if ((Read-Host 'Run OpenTAKServer on this mesh? (y/N)') -notmatch '^y$') { return }
+    $Script:OTS_HOST = 'tak.mesh.local'
+    # An offline flash carries the bundle, so its digest comes from there.
+    if ($Script:OFFLINE -and (Get-OtsBundleDir)) {
+        Assert-OtsBundle
+        Write-Host 'OTS will be installed on every radio flashed with this profile, from the bundle each card carries. Choose the host later in the web admin page.'
+        return
+    }
+    Write-Host 'OTS will be installed on every radio flashed with this profile. Use the MANET_OTS USB drive at each first boot and choose the host later in the web admin page.'
+    while ($true) {
+        $Script:OTS_BUNDLE_HASH = Read-Host 'SHA-256 of the OTS bundle SHA256SUMS file'
+        try { Test-MeshOtsOptions $Script:OTS_HOST $Script:OTS_BUNDLE_HASH; return }
+        catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
+    }
 }
 
 # Find or download one release file and check its digest. A run from an
@@ -2352,6 +2464,9 @@ function Get-OfflineFiles {
     $Script:OFFLINE_FILES = @(
         [pscustomobject]@{ Path = (Get-ReleaseFile $install.Name $install.Url $install.Sha256); Sha256 = $install.Sha256 },
         [pscustomobject]@{ Path = (Get-ReleaseFile $install.OfflineName $install.OfflineUrl $install.OfflineSha256); Sha256 = $install.OfflineSha256 })
+    # Before the first-boot script is built: the radio's certificates name the
+    # digest of the OTS bundle the card carries.
+    if ($Script:OTS_HOST) { Assert-OtsBundle }
     return $Script:OFFLINE_FILES
 }
 
@@ -2458,11 +2573,180 @@ function Copy-FilesToCard {
     }
 }
 
+# --- OpenTAKServer on an offline card ---------------------------------------
+# The OTS bundle (about 500 MB) does not fit in the boot partition, and
+# Windows cannot write the root filesystem, so an offline flash puts the
+# bundle in a FAT32 partition labelled MANET_OTS at the end of the card. First
+# boot grows root up to it, installs OTS from it, then deletes it and grows
+# root to the end of the card. See "card root growth" in firstrun.sh.template.
+# The bundle is the folder build-bundle.sh made: the one MANET_OTS_BUNDLE
+# names, otherwise ots-bundle in the offline kit.
+$Script:OtsBundleChecked = ''
+# Root keeps at least 8 GiB in front of the partition: the system, MANET, and
+# the 3 GiB the OTS installer asks for.
+$OTS_ROOT_MIN_BYTES = 8GB
+# The pinned Raspberry Pi OS image starts root at 520 MiB.
+$PI_OS_ROOT_START_BYTES = 520MB
+
+function Get-OtsBundleDir {
+    if ($env:MANET_OTS_BUNDLE) { return $env:MANET_OTS_BUNDLE }
+    if ($env:MANET_KIT_DIR) {
+        $dir = Join-Path $env:MANET_KIT_DIR 'ots-bundle'
+        if (Test-Path -LiteralPath $dir -PathType Container) { return $dir }
+    }
+    return ''
+}
+
+# The files SHA256SUMS lists, with their digests.
+function Get-OtsBundleFiles {
+    param([string]$Dir)
+    $files = @()
+    foreach ($line in [IO.File]::ReadAllLines((Join-Path $Dir 'SHA256SUMS'))) {
+        if ($line -notmatch '^([0-9a-fA-F]{64}) [ *]([A-Za-z0-9_.~%/+-]+)$' -or $Matches[2] -match '(^|/)\.\.(/|$)') {
+            throw 'The OTS bundle''s SHA256SUMS is damaged. Build or copy the bundle again.'
+        }
+        $files += [pscustomobject]@{ Name = $Matches[2]; Sha256 = $Matches[1] }
+    }
+    if (-not $files) { throw 'The OTS bundle''s SHA256SUMS is empty.' }
+    foreach ($required in @('VERSION', 'images.tar.gz', 'debs/Packages')) {
+        if ($required -cnotin $files.Name) { throw "The OTS bundle's SHA256SUMS does not list $required." }
+    }
+    return $files
+}
+
+# Check the bundle once per run and set OTS_BUNDLE_HASH to its digest, the
+# SHA-256 of its SHA256SUMS, which the radio checks again before installing.
+# The radio's certificates name that digest. Throws when the bundle is
+# missing or damaged.
+function Assert-OtsBundle {
+    if ($Script:OtsBundleChecked) { $Script:OTS_BUNDLE_HASH = $Script:OtsBundleChecked; return }
+    $dir = Get-OtsBundleDir
+    if (-not $dir -or -not (Test-Path -LiteralPath (Join-Path $dir 'SHA256SUMS') -PathType Leaf)) {
+        throw ('Offline setup with OpenTAKServer needs an OTS bundle with SHA256SUMS, in the kit''s ots-bundle ' +
+               'folder or the folder MANET_OTS_BUNDLE names.')
+    }
+    Write-Host "Checking the OTS bundle in $dir..."
+    foreach ($file in (Get-OtsBundleFiles $dir)) {
+        $path = Join-Path $dir ($file.Name -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $file.Sha256) {
+            throw "The OTS bundle in $dir is damaged: $($file.Name). Build or copy it again."
+        }
+    }
+    $version = [IO.File]::ReadAllText((Join-Path $dir 'VERSION')).TrimEnd("`r", "`n")
+    if ($version -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+~-]*:arm64\z') {
+        throw "The OTS bundle's VERSION must have the form <version>:arm64."
+    }
+    $Script:OtsBundleChecked = (Get-FileHash -LiteralPath (Join-Path $dir 'SHA256SUMS') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Script:OTS_BUNDLE_HASH = $Script:OtsBundleChecked
+}
+
+function Get-OtsPartitionSize {
+    param([string]$Dir, [object[]]$Files)
+    $bytes = (Get-Item -LiteralPath (Join-Path $Dir 'SHA256SUMS') -ErrorAction Stop).Length
+    foreach ($file in $Files) {
+        $bytes += (Get-Item -LiteralPath (Join-Path $Dir ($file.Name -replace '/', '\')) -ErrorAction Stop).Length
+    }
+    # FAT32 overhead and cluster slack, rounded up to whole MiB.
+    return [int64][math]::Ceiling(($bytes + [math]::Floor($bytes / 20) + 32MB) / 1MB) * 1MB
+}
+
+function Assert-OtsCardSize {
+    param([int]$DiskNumber)
+    $dir = Get-OtsBundleDir
+    $size = Get-OtsPartitionSize $dir (Get-OtsBundleFiles $dir)
+    $disk = Get-Disk -Number $DiskNumber -ErrorAction Stop
+    if ($disk.Size -lt ($PI_OS_ROOT_START_BYTES + $OTS_ROOT_MIN_BYTES + $size)) {
+        throw 'The card is too small for OpenTAKServer. Use one of 16 GB or more.'
+    }
+}
+
+# Add the MANET_OTS partition to a card rpi-imager has just written and copy
+# the checked bundle onto it. On failure the partition is deleted again.
+# Returns '' on success, otherwise the reason.
+function Add-OtsPartition {
+    param([int]$DiskNumber)
+
+    $partition = $null
+    try {
+        $dir = Get-OtsBundleDir
+        $files = @(Get-OtsBundleFiles $dir)
+        $size = Get-OtsPartitionSize $dir $files
+        $files += [pscustomobject]@{ Name = 'SHA256SUMS'; Sha256 = $Script:OtsBundleChecked }
+
+        $disk = Get-Disk -Number $DiskNumber -ErrorAction Stop
+        $partitions = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction Stop)
+        if (($partitions.PartitionNumber | Sort-Object) -join ',' -ne '1,2') {
+            return 'the imaged card must have exactly two partitions, boot and root, before MANET_OTS can be added'
+        }
+        $root = $partitions | Where-Object PartitionNumber -eq 2
+        $offset = [int64][math]::Floor(($disk.Size - $size) / 1MB) * 1MB
+        if ($offset - $root.Offset -lt $OTS_ROOT_MIN_BYTES) {
+            return 'the card is too small for OpenTAKServer. Use one of 16 GB or more'
+        }
+
+        Write-Host 'Adding the OpenTAKServer bundle to the card...'
+        $partition = New-Partition -DiskNumber $DiskNumber -Offset $offset -Size $size -MbrType FAT32 -ErrorAction Stop
+        $null = Format-Volume -Partition $partition -FileSystem FAT32 -NewFileSystemLabel 'MANET_OTS' `
+            -Confirm:$false -Force -ErrorAction Stop
+        $letter = (Get-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber -ErrorAction Stop).DriveLetter
+        $added = -not $letter -or $letter -eq "`0"
+        if ($added) {
+            Add-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber `
+                -AssignDriveLetter -ErrorAction Stop
+            Start-Sleep -Seconds 2
+            $letter = (Get-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber -ErrorAction Stop).DriveLetter
+            if (-not $letter -or $letter -eq "`0") { throw 'Windows did not give the MANET_OTS partition a drive letter' }
+        }
+        foreach ($file in $files) {
+            $relative = $file.Name -replace '/', '\'
+            $target = "${letter}:\$relative"
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) -ErrorAction Stop
+            Copy-Item -LiteralPath (Join-Path $dir $relative) -Destination $target -Force -ErrorAction Stop
+        }
+        Write-VolumeCache -DriveLetter $letter -ErrorAction SilentlyContinue
+        foreach ($file in $files) {
+            if ((Get-FileHash -LiteralPath "${letter}:\$($file.Name -replace '/', '\')" -Algorithm SHA256 -ErrorAction Stop).Hash -ne $file.Sha256) {
+                throw "$($file.Name) on the card does not match the OTS bundle"
+            }
+        }
+        if ($added) {
+            Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber `
+                -AccessPath "${letter}:\" -ErrorAction Stop
+        }
+        return ''
+    } catch {
+        $problem = $_.Exception.Message
+        if ($partition) {
+            try {
+                Remove-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber `
+                    -Confirm:$false -ErrorAction Stop
+            } catch {
+                $problem += ". Could not remove the MANET_OTS partition: $($_.Exception.Message)"
+            }
+        }
+        return $problem
+    }
+}
+
+# Everything an offline card gets after rpi-imager: the offline files, and the
+# OTS bundle when the mesh runs OpenTAKServer. Returns '' or the reason.
+function Copy-OfflineToCard {
+    param([int]$DiskNumber)
+    $problem = Copy-FilesToCard -DiskNumber $DiskNumber -Files $Script:OFFLINE_FILES
+    if (-not $problem -and $Script:OTS_HOST) { $problem = Add-OtsPartition -DiskNumber $DiskNumber }
+    return $problem
+}
+
 # One card, one rpi-imager run. Returns a result rather than printing a verdict
 # so a caller with a window can show it its own way. Dropping a bad remembered
 # path stays here: it must happen however the flash was started.
 function Invoke-RpiImagerFlash {
     param([int]$DiskNumber, [string]$ScriptPath)
+
+    if ($Script:OFFLINE -and $Script:OTS_HOST) {
+        try { Assert-OtsCardSize -DiskNumber $DiskNumber }
+        catch { return [pscustomobject]@{ Ok = $false; Error = $_.Exception.Message } }
+    }
 
     $targetDrive = "\\.\PhysicalDrive$DiskNumber"
     $imagerArgs  = @('--cli')
@@ -2583,10 +2867,9 @@ function Initialize-Rock3aSshAccount {
 
 }
 
-# Copy the Armbian image, mount its ext4 root through Ext2Fsd, write the mesh
-# config and the provisioning unit into it, and hand back the path to the
-# customised copy. The caller writes that copy to as many cards as it likes and
-# is responsible for deleting it. Throws rather than exiting so a window can
+# Copy the Armbian image, mount its ext4 root through Ext2Fsd, install the
+# provisioning script and unit, and hand back the path to the
+# customised copy. The caller writes it to one card and deletes it. Throws rather than exiting so a window can
 # report the failure and stay open.
 function New-Rock3aCustomImage {
     if (-not (Test-SshUsername $Script:RADIO_USER)) { throw $Script:SshUsernameHelp }
@@ -2623,9 +2906,6 @@ function New-Rock3aCustomImage {
             throw "Cannot access /etc on mounted partition. Ext2Fsd may not be working correctly."
         }
 
-        Write-Host "Writing /etc/mesh.conf..."
-        [System.IO.File]::WriteAllText((Join-Path $rootPath "etc\mesh.conf"), (Build-MeshConf))
-
         Write-Host "Removing .not_logged_in_yet to bypass interactive setup..."
         $notLoggedIn = Join-Path $rootPath "root\.not_logged_in_yet"
         if (Test-Path $notLoggedIn) { Remove-Item $notLoggedIn -Force }
@@ -2650,9 +2930,9 @@ function New-Rock3aCustomImage {
         Write-Host "Installing provisioning script from template..."
         $provisionScript = Build-ProvisioningScript -TemplatePath $ROCK3A_TEMPLATE
 
-        $usrLocalBin = Join-Path $rootPath "usr\local\bin"
-        if (-not (Test-Path $usrLocalBin)) { New-Item -ItemType Directory -Path $usrLocalBin | Out-Null }
-        [System.IO.File]::WriteAllText((Join-Path $usrLocalBin "provision-mesh.sh"), $provisionScript)
+        # The ext4 driver controls file modes. Keep the staged private key
+        # under Armbian's root-only home and let Bash open the script.
+        [System.IO.File]::WriteAllText((Join-Path $rootPath "root\provision-mesh.sh"), $provisionScript)
 
         Write-Host "Creating mesh-provision systemd service..."
         $serviceContent = @"
@@ -2664,7 +2944,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/provision-mesh.sh
+ExecStart=/bin/bash /root/provision-mesh.sh
 ExecStartPost=/bin/rm -f /root/.mesh-not-provisioned
 RemainAfterExit=yes
 StandardOutput=journal+console
@@ -2715,6 +2995,7 @@ function Invoke-Main {
 
     Write-Host "Script directory: $ScriptDir"
 
+    if (-not (Select-MeshProfileConsole)) { return }
     Select-HardwareAndTargetDevice
 
     # Offline bundles are built for the CM4's Raspberry Pi OS image only.
@@ -2730,50 +3011,6 @@ function Invoke-Main {
     if ($Script:HARDWARE_MODEL -eq "r3a" -and -not (Test-Path $ROCK3A_TEMPLATE)) {
         Write-Host "ERROR: Rock 3A template '$ROCK3A_TEMPLATE' not found." -ForegroundColor Red
         exit 1
-    }
-
-    if (-not (Test-Path $CONFIG_DIR)) {
-        New-Item -ItemType Directory -Path $CONFIG_DIR | Out-Null
-    }
-
-    $configFiles = Get-ChildItem -Path $CONFIG_DIR -Filter "*.conf" -ErrorAction SilentlyContinue
-
-    if ($configFiles.Count -gt 0) {
-        Write-Host "Found $($configFiles.Count) saved configuration(s)."
-        Write-Host "What would you like to do?"
-        Write-Host "1. Load a saved configuration"
-        Write-Host "2. Create a new configuration"
-
-        do {
-            $choice = Read-Host "Enter choice (1-2)"
-            if ($choice -eq "1") {
-                Write-Host "`nPlease select a configuration to load:"
-                $i = 1; $configMap = @{}
-                foreach ($file in $configFiles) {
-                    Write-Host "$i. $($file.BaseName)"
-                    $configMap[$i] = $file.FullName; $i++
-                }
-                Write-Host "$i. Cancel"
-                do {
-                    $cc = Read-Host "Enter number (1-$i)"
-                    $cn = 0
-                    if ([int]::TryParse($cc, [ref]$cn)) {
-                        if ($cn -eq $i) { Write-Host "Aborting."; exit 0 }
-                        if ($configMap.ContainsKey($cn)) { Load-Config -ConfigFile $configMap[$cn]; break }
-                    }
-                    Write-Host "Invalid selection." -ForegroundColor Red
-                } while ($true)
-                break
-            } elseif ($choice -eq "2") {
-                Ask-Questions
-                Save-Config
-                break
-            }
-        } while ($choice -notmatch "^[12]$")
-    } else {
-        Write-Host "No saved configs found. Starting new setup."
-        Ask-Questions
-        Save-Config
     }
 
     # Validate operator setup scripts before anything is written to any card: a
@@ -2832,13 +3069,6 @@ function Invoke-Main {
         }
         Write-Host "Ext2Fsd service is running." -ForegroundColor Green
 
-        try {
-            $tempImage = New-Rock3aCustomImage
-        } catch {
-            Write-Host "ERROR during image customisation: $($_.Exception.Message)" -ForegroundColor Red
-            exit 1
-        }
-
         $r3aFlashCount = 0
         $r3aKeepFlashing = $true
         while ($r3aKeepFlashing) {
@@ -2853,11 +3083,16 @@ function Invoke-Main {
 
             Confirm-Flash -DiskNumber $Script:TARGET_DEVICE
 
-            Write-Host "Wiping target disk..."
-            Clear-Disk -Number $Script:TARGET_DEVICE -RemoveData -Confirm:$false -ErrorAction SilentlyContinue
-
-            Write-Host "Flashing image to Disk $($Script:TARGET_DEVICE)..."
-            Write-RawImageToDisk -ImagePath $tempImage -DiskNumber $Script:TARGET_DEVICE
+            $tempImage = $null
+            try {
+                $tempImage = New-Rock3aCustomImage
+                Write-Host "Wiping target disk..."
+                Clear-Disk -Number $Script:TARGET_DEVICE -RemoveData -Confirm:$false -ErrorAction SilentlyContinue
+                Write-Host "Flashing image to Disk $($Script:TARGET_DEVICE)..."
+                Write-RawImageToDisk -ImagePath $tempImage -DiskNumber $Script:TARGET_DEVICE
+            } finally {
+                if ($tempImage) { Remove-Item -LiteralPath $tempImage -Force -ErrorAction SilentlyContinue }
+            }
 
             $r3aFlashCount++
             Write-Host ""
@@ -2887,7 +3122,6 @@ function Invoke-Main {
             if ($again -notmatch "^[Yy]") { $r3aKeepFlashing = $false }
         }
 
-        Remove-Item $tempImage -Force -ErrorAction SilentlyContinue
         Write-Host ""
         Write-Host "=============================================="
         Write-Host "  Done. $r3aFlashCount Rock 3A card(s) flashed."
@@ -2898,34 +3132,27 @@ function Invoke-Main {
 
     } else {
 
-        Write-Host "Generating firstrun script from template..."
-        $templateContent = Build-ProvisioningScript -TemplatePath $TEMPLATE_FILE
-
         $flashCount = 0
         $keepFlashing = $true
 
         while ($keepFlashing) {
 
-            $tempScript = Join-Path $ScriptDir "firstrun.sh"
-            Write-Host "Writing firstrun script to: $tempScript"
-            [System.IO.File]::WriteAllText($tempScript, $templateContent.Replace("`r`n", "`n"))
-
-            if (-not (Test-Path $tempScript)) {
-                Write-Host "ERROR: Failed to write firstrun script!" -ForegroundColor Red
-                exit 1
-            }
-
             Confirm-Flash -DiskNumber $Script:TARGET_DEVICE
-
-            Write-Host "Running Raspberry Pi Imager..."
-            $result = Invoke-RpiImagerFlash -DiskNumber $Script:TARGET_DEVICE -ScriptPath $tempScript
-
-            Remove-Item $tempScript -Force -ErrorAction SilentlyContinue
+            $tempScript = [IO.Path]::GetTempFileName()
+            try {
+                Write-Host "Generating firstrun script from template..."
+                $templateContent = Build-ProvisioningScript -TemplatePath $TEMPLATE_FILE
+                [IO.File]::WriteAllText($tempScript, $templateContent)
+                Write-Host "Running Raspberry Pi Imager..."
+                $result = Invoke-RpiImagerFlash -DiskNumber $Script:TARGET_DEVICE -ScriptPath $tempScript
+            } finally {
+                Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue
+            }
 
             $offlineProblem = ''
             if ($result.Ok -and $Script:OFFLINE) {
                 Write-Host "Copying the offline setup files to the card..."
-                $offlineProblem = Copy-FilesToCard -DiskNumber $Script:TARGET_DEVICE -Files $Script:OFFLINE_FILES
+                $offlineProblem = Copy-OfflineToCard -DiskNumber $Script:TARGET_DEVICE
             }
 
             if ($offlineProblem) {

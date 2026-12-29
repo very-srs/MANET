@@ -65,8 +65,7 @@ restart_dead_ap_if_needed() (
     flock -n 9 || return 0
     local ap now last cooldown_file strikes_file strikes
 
-    ap=""
-    [ ! -r /var/lib/ap_interface ] || read -r ap < /var/lib/ap_interface
+    ap=$(active_eud_ap)
     [ -n "$ap" ] || return 0
     systemctl is-active --quiet hostapd.service || return 0
     ip link show "$ap" >/dev/null 2>&1 || return 0
@@ -179,7 +178,7 @@ while true; do
     flock -n 8 || continue
     HALOW_IFS=""; MESH_IFS=""
     [ ! -r /var/lib/halow_if ] || HALOW_IFS=$(</var/lib/halow_if)
-    [ ! -r /var/lib/mesh_if ] || MESH_IFS=$(</var/lib/mesh_if)
+    MESH_IFS=$(active_mesh_role /var/lib/mesh_if)
     # One membership snapshot per check, refreshed after a successful add.
     BAT_MEMBERS=$(batctl bat0 if 2>/dev/null) || BAT_MEMBERS=""
 

@@ -179,7 +179,7 @@ element('uplink-wifi-radio').value = 'wlan1';
         self.assertFalse(self.value("element('uplink-wifi-hotspot-row').hidden"))
         self.assertEqual(self.value("element('uplink-wifi-hotspot').children.map(o => o.value)"),
                          ['move', 'off'])
-        self.assertIn('5 GHz mesh radio stops carrying mesh traffic',
+        self.assertIn('The hotspot shares the 5 GHz mesh channel',
                       self.value("element('uplink-wifi-hotspot-note').textContent"))
         self.js.evaluate("element('uplink-wifi-hotspot').value = 'off'; updateUplinkControls();")
         self.assertIn('Wired devices still can',

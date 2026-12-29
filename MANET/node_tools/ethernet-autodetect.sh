@@ -433,11 +433,7 @@ case "$EUD_MODE" in
 esac
 
 # Read AP interface if configured
-AP_INTERFACE=""
-if [ -f /var/lib/ap_interface ]; then
-    AP_INTERFACE=$(cat /var/lib/ap_interface)
-    log "AP interface: $AP_INTERFACE"
-fi
+AP_INTERFACE=$(active_eud_ap)
 
 # Get existing IP if any
 # Extract the first dotted IPv4 after inet, leaving off the CIDR mask.
@@ -462,7 +458,7 @@ if [ "$DETECTED_MODE" == "gateway" ]; then
 
     # Preserve the detector's boot/rename repair for an active but unbound
     # AP. The dispatcher decides whether AP service is wanted at all.
-    if [ -n "$AP_INTERFACE" ] && systemctl is-active --quiet hostapd.service; then
+    if systemctl is-active --quiet hostapd.service; then
         start_hostapd_checked || { log "AP start failed"; exit 1; }
     fi
     systemctl --no-block start one-shot-time-sync.service 2>/dev/null || true

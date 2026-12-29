@@ -6,7 +6,7 @@ an authenticated ACK for the UI gate. /var/run/mesh_config_ack_version feeds
 informational telemetry only. Stage uses activate_at=0, then Apply sets the
 shared activation time for mesh-config-apply.sh.
 Validate values destined for /etc/mesh.conf and wpa_supplicant configs.
-Strip per-node eud, lan_ap_ssid, lan_ap_key and max_euds_per_node settings.
+Strip per-node eud, lan_ap_key and max_euds_per_node settings.
 """
 
 import json
@@ -16,9 +16,11 @@ import subprocess
 import sys
 import time
 
-from mesh_config import strip_local_keys, valid_value, validate_config
-from manet_admin import AdminTransport, CONFIG_ACK_TYPE, clock_ready
+from mesh_config import package_eud_ssid, strip_local_keys, valid_value, validate_config
+from manet_admin import AdminError, AdminTransport, CONFIG_ACK_TYPE, clock_ready, password_from_conf
 from manet_config_journal import ConfigJournal
+from manet_eud_ap import EudSsid
+from manet_registry import parse_registry
 
 ALFRED_CONFIG_TYPE = 70
 # None lets ConfigJournal resolve environment defaults at each invocation.
@@ -100,6 +102,10 @@ def validate_package(pkg):
     ok, why = validate_config(config, current=current)
     if not ok:
         return False, why
+    try:
+        package_eud_ssid(dict(pkg, config=config))
+    except ValueError as error:
+        return False, str(error)
 
     # Zero stages only. Positive activation times use Unix seconds.
     activate_at = pkg.get("activate_at", 0)
@@ -128,6 +134,8 @@ def latest_config_package(raw=None):
             return None
 
         raw = r.stdout
+    if not raw.strip():
+        return None
     messages = ADMIN.messages(ALFRED_CONFIG_TYPE, raw)
     return messages[-1] if messages else None
 
@@ -176,6 +184,23 @@ def launch_config_job():
     return 0
 
 
+def catch_up_eud_ssid(journal):
+    """Adopt a verified newer mesh name without requiring a synchronized clock."""
+    try:
+        password_from_conf(journal.conf)
+    except (AdminError, FileNotFoundError):
+        return
+    registry = os.environ.get('MESH_REGISTRY_FILE', '/var/run/mesh_node_registry')
+    ssid = EudSsid(journal.conf)
+    with journal.locked():
+        if journal.busy():
+            return
+        winner, _ = ssid.observe(parse_registry(registry).values())
+        state = ssid.state()
+        if winner > ssid.current() or (state and state.get('pending')):
+            ssid.apply(winner)
+
+
 def sync_once(raw=None):
     """Resume local work first, then consider a fresh authenticated order."""
     journal = local_config_journal()
@@ -196,17 +221,20 @@ def sync_once(raw=None):
                 package = message.payload
                 if package.get('kind') == 'mesh_config_cancel':
                     journal.cancel(message, ADMIN)
-                    return 0
-                ok, why = validate_package(package)
-                if ok:
-                    package = dict(package, config=strip_local_keys(
-                        package['config']))
-                    journal.stage(package, message, ADMIN)
                 else:
-                    log(f'Ignoring config package: {why}')
+                    ok, why = validate_package(package)
+                    if ok:
+                        package = dict(package, config=strip_local_keys(
+                            package['config']))
+                        journal.stage(package, message, ADMIN)
+                    else:
+                        log(f'Ignoring config package: {why}')
             # Consider a newer cancel/replacement before activating staging.
             ready = advance_config_job(journal)
-        return launch_config_job() if ready else 0
+        if ready:
+            return launch_config_job()
+        catch_up_eud_ssid(journal)
+        return 0
     except BlockingIOError:
         # The transient worker owns the job. A later manager cycle resumes.
         return 0
@@ -221,8 +249,11 @@ def main():
         return 2
     try:
         if action == "migrate":
+            from manet_config_io import secure_radio_configs
+
             journal = local_config_journal()
             with journal.locked():
+                secure_radio_configs(journal.conf, journal.wpa)
                 journal.import_pending(validate_package, ADMIN, strict=True)
                 journal.retire_legacy()
             return 0

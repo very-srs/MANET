@@ -17,17 +17,26 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 
 import NodeInfo_pb2
 from manet_ids import mac_to_bytes, syncthing_id_to_bytes, ipv4_to_int
 from manet_config_io import load_kv_file
+from manet_eud_ap import EudSsid
 from mesh_config import valid_value
 
 
 def emit(message):
     """Print protobuf bytes as base64 without a trailing newline."""
     print(base64.b64encode(message.SerializeToString()).decode('utf-8'), end='')
+
+
+def radio_cert_fingerprint(value):
+    """Decode a 16-byte certificate fingerprint passed as hex."""
+    if not re.fullmatch(r'[0-9a-fA-F]{32}', value):
+        raise argparse.ArgumentTypeError('Expected 32 hexadecimal digits')
+    return bytes.fromhex(value)
 
 
 def build_identity(args):
@@ -53,6 +62,7 @@ def build_identity(args):
     ident.ipv4_chunk = args.ipv4_chunk
     ident.ipv4_address = ipv4_to_int(args.ipv4_address)
     ident.ipv4_chunk_size = args.ipv4_chunk_size
+    ident.radio_cert_fp = args.radio_cert_fp
     return ident
 
 
@@ -84,14 +94,27 @@ def build_telemetry(args):
                                getattr(args, 'mesh_config', '/etc/mesh.conf'))
     # Both channel managers use this encoder, including ACS discovery.
     # Read on each publication so edits and clearing need no manager restart.
-    operator = args.atak_user
-    if operator is None:
+    device_name = args.device_name
+    if device_name is None:
         conf = load_kv_file(getattr(args, 'mesh_config', '/etc/mesh.conf'))
-        operator = conf.get('operator_name', '')
-        if not valid_value('operator_name', operator)[0]:
-            operator = ''
-    if operator:
-        t.atak_user = operator
+        device_name = conf.get('device_name', '')
+        if not valid_value('device_name', device_name)[0]:
+            device_name = ''
+    if device_name:
+        t.device_name = device_name
+    try:
+        announcement = EudSsid(getattr(args, 'mesh_config', '/etc/mesh.conf')).announcement()
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        print(f'warning: EUD Wi-Fi name announcement unavailable ({type(error).__name__})',
+              file=sys.stderr)
+        announcement = None
+    if announcement:
+        t.eud_ssid_epoch, t.eud_ssid_base, t.eud_ssid_tag = announcement
+    try:
+        from manet_radio_wipe import add_telemetry
+        add_telemetry(t)
+    except (ImportError, OSError, TypeError, ValueError, KeyError) as error:
+        print(f'warning: wipe telemetry unavailable ({type(error).__name__})', file=sys.stderr)
 
     t.data_channel_2_4 = args.data_channel_2_4
     t.data_channel_5_0 = args.data_channel_5_0
@@ -346,6 +369,8 @@ def main():
     p.add_argument('--ipv4-chunk', type=int, default=0)
     p.add_argument('--ipv4-chunk-size', type=int, default=0,
                    help='Addresses in the claimed block (max_euds_per_node + 2).')
+    p.add_argument('--radio-cert-fp', type=radio_cert_fingerprint, default=b'',
+                   help='First 16 bytes of the radio certificate SHA-256 fingerprint, in hex.')
 
     # telemetry (Alfred types 68 and 69)
     p = sub.add_parser('telemetry', help='volatile node state')
@@ -368,8 +393,8 @@ def main():
     p.add_argument('--latitude', type=float, default=0.0)
     p.add_argument('--longitude', type=float, default=0.0)
     p.add_argument('--altitude', type=float, default=0.0)
-    p.add_argument('--atak-user', type=str, default=None,
-                   help='Operator label. Defaults to operator_name in '
+    p.add_argument('--device-name', type=str, default=None,
+                   help='Radio Device Name. Defaults to device_name in '
                         'mesh.conf; an explicit empty value omits it.')
     p.add_argument('--position-file', default='/run/manet-position.json',
                    help='Local R4 position, used only with positioning=y in mesh.conf.')

@@ -15,7 +15,8 @@ from types import SimpleNamespace
 from manet_admin import Message, _jumped, clock_ready, private_json_write
 import manet_clock
 from manet_config_io import atomic_write, load_kv_file, rewrite_keys
-from mesh_config import DANGEROUS_KEYS
+from manet_eud_ap import EudSsid
+from mesh_config import DANGEROUS_KEYS, package_eud_ssid
 from manet_supplicant import configured, service_name
 
 TERMINAL = {'committed', 'rolled_back', 'cancelled'}
@@ -112,7 +113,10 @@ class ConfigJournal:
     def stage(self, package, message, admin):
         """Accept a transport order and durably stage its literal settings."""
         version = package['version']
-        digest = config_digest(package['config'])
+        desired = package['config']
+        if 'eud_ssid_epoch' in package:
+            desired = dict(desired, eud_ssid_epoch=package['eud_ssid_epoch'])
+        digest = config_digest(desired)
         if self.busy() or version in self.data['finished']:
             return False
         if (self.job and self.job['package']['version'] == version
@@ -192,7 +196,13 @@ class ConfigJournal:
 
     def files_match(self):
         """Compare every requested assignment, including supplicant copies."""
-        config = self.job['package']['config']
+        package = self.job['package']
+        config = dict(package['config'])
+        name = package_eud_ssid(package)
+        if name:
+            if not EudSsid(self.conf).matches(name):
+                return False
+            config.pop('lan_ap_ssid')
         contents = self.conf.read_text()
         if rewrite_keys(contents, config) != contents:
             return False
@@ -398,10 +408,22 @@ class ConfigJournal:
 
     def restore(self):
         """Finish a durable rollback decision even if peers return midway."""
+        name = None
+        if 'lan_ap_ssid' in self.job['package']['config']:
+            ssid = EudSsid(self.conf)
+            state = ssid.state()
+            if state:
+                # The name is a safe setting. Peers may already have adopted
+                # it, so a mesh-link rollback keeps the authorized winner.
+                ssid.apply()
+                name = ssid.current()[1]
         for entry in self.job['backup']['files']:
             metadata = SimpleNamespace(st_mode=entry['mode'],
                                        st_uid=entry['uid'], st_gid=entry['gid'])
-            atomic_write(entry['path'], entry['contents'], metadata)
+            contents = entry['contents']
+            if name is not None and Path(entry['path']) == self.conf:
+                contents = rewrite_keys(contents, {'lan_ap_ssid': name})
+            atomic_write(entry['path'], contents, metadata)
         self.execute([sys.executable, os.environ.get(
             'MANET_SUPPLICANT_HELPER', str(TOOLS / 'manet_supplicant.py')),
             'restart'], timeout=150)
@@ -460,11 +482,20 @@ class ConfigJournal:
             elif job['phase'] == 'applying':
                 # A crash after a restart but before verification must repeat
                 # reconciliation, even when every file already matches.
-                private_json_write(self.root / 'desired.json', job['package'])
+                package = job['package']
+                name = package_eud_ssid(package)
+                shell_package = package
+                if name:
+                    shell_package = dict(package, config=dict(package['config']))
+                    shell_package['config'].pop('lan_ap_ssid')
+                    shell_package.pop('eud_ssid_epoch')
+                private_json_write(self.root / 'desired.json', shell_package)
                 env = dict(os.environ, MANET_CONFIG_WORKER='1',
                            MANET_CONFIG_PENDING=str(self.root / 'desired.json'))
                 self.execute(['bash', str(TOOLS / 'mesh-config-apply.sh')],
                              env=env, timeout=170)
+                if name:
+                    EudSsid(self.conf).apply(name)
                 self.persist_region_files()
                 if not (self.files_match() and self.services_match()):
                     raise RuntimeError('Configuration verification failed')
@@ -511,6 +542,10 @@ class ConfigJournal:
                                   if key in current}}
         else:
             package = json.loads(self.pending.read_text())
+            if 'lan_ap_ssid' in package.get('config', {}):
+                # This key never belonged to the legacy projection. The
+                # encrypted receiver must authorize it and its epoch.
+                return
         valid, reason = validate(package)
         if not valid:
             raise ValueError(reason)

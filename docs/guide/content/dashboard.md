@@ -16,9 +16,13 @@ received. Check your connection to the radio.
 
 A radio being on does not mean it can hear the others. A line on the map does not promise a particular download speed.
 
-An **Operator** name beside a radio tells you who it is labelled for.
-Type your name in **Your operator name** and press **Save**. You do not need
-the admin password. Clear it and save when you hand the radio to someone else.
+A **Radio Device Name** beside a radio tells you which radio it is, such as
+the vehicle or person carrying it. Type one in **Radio Device Name** and press
+**Save**. You do not need the admin password.
+
+If the mesh runs OpenTAKServer, the **ATAK Callsign** row below it makes an
+ATAK package for your phone. See
+[Set up an ATAK connection](services.md#user-set-up-an-atak-connection).
 
 ATAK phones share this radio's position. Under **ATAK PHONES**, choose which
 phone sets the group's location. You do not need the admin password.
@@ -49,10 +53,10 @@ The topology shows the mesh as seen by this radio. The links are logical connect
 
 ![The MANET status dashboard showing mesh topology and the node list.](../../images/webui/status-topology.png)
 
-Radio entries can show an **Operator** name alongside their hostname. Set or
-clear your radio's label in **Your operator name** at the top of this public
+Radio entries can show a **Radio Device Name** alongside their hostname. Set or
+clear your radio's name in **Radio Device Name** at the top of this public
 page, then press **Save**. No admin password is needed. Anyone connected to
-this radio can replace the label when it changes hands. It works with static
+this radio can change it. It works with static
 and automatic channels. The label is manually assigned to the radio, so it
 does not prove who is connected or controlling location.
 
@@ -119,10 +123,10 @@ and clears only after `/api/data` succeeds. These presentation changes add no
 radio operations or polling requests.
 
 Public node rows and management topology cards display the local
-`operator_name` or a peer's registry `ATAK_USER`. The hostname remains visible.
+`device_name` or a peer's registry `DEVICE_NAME`. The hostname remains visible.
 Names are escaped as text. Local edits are visible before the next telemetry
 publication, while peers retain the last received label until it is replaced.
-The public editor posts only `operator_name` to `/api/operator-name`. It admits
+The public editor posts only `device_name` to `/api/device-name`. It admits
 clients in this radio's DHCP pool with bounded same-origin JSON, then saves
 the local label under the management write lock and invalidates cached status.
 Other configuration still requires an admin session. Polling preserves drafts,
@@ -133,9 +137,10 @@ and an in-flight status response cannot overwrite a completed name save.
 `/api/peer/<ip>`, and `/api/debug`. `/api/local` reports the installed
 release from the first line of `/etc/manet_version.txt`. Peers do not yet
 publish theirs. Management and `/api/admin/*` require a
-session. Application checks admit localhost and the mesh/EUD subnet, while
-`manet-ui-firewall.sh` narrows this to localhost and this node's client pool,
-as described in the [connection guide](connect.md).
+session. Application checks admit only localhost and this node's client
+pool, read on each request, so other radios get 403 even before the firewall
+rule exists. `manet-ui-firewall.sh` applies the same limit to port 80 as soon
+as the node claims its pool, as described in the [connection guide](connect.md).
 
 Every HTML page carries a Content-Security-Policy. Scripts run only with a
 fresh per-response nonce, controls use event listeners instead of inline

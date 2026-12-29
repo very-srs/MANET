@@ -7,6 +7,8 @@
 # Log the output of the provisioning script
 exec > >(tee -a /var/log/mesh-provision.log) 2>&1
 set -x
+
+# >>> MANET MESH PKI <<<
 echo "=== Rock 3A provisioning starting at $(date) ==="
 
 # Allow several client keys before password login during provisioning.
@@ -24,6 +26,9 @@ trap 'cleanup_apt_clock_override || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' 'Acquire::Check-Date "false";' > /etc/apt/apt.conf.d/99no-time-checks.conf || exit 1
 # End temporary APT clock setup.
+
+# Finish package configuration if an earlier run was interrupted.
+DEBIAN_FRONTEND=noninteractive dpkg --configure -a || exit 1
 
 # This is where the wifi regulatory country is set
 REG="__REGULATORY_DOMAIN__"
@@ -778,24 +783,6 @@ fi
 
 chmod +x /usr/local/bin/*
 
-echo "Setting radio-setup.sh to run at next reboot"
-#set up the second provisioning script to run at boot
-cat << EOF > /etc/systemd/system/radio-setup-run-once.service
-[Unit]
-Description=Run radio setup script once after reboot
-After=network-online.target multi-user.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/radio-setup.sh
-ExecStartPre=/bin/sleep 10
-RemainAfterExit=no
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl enable radio-setup-run-once.service
 
 echo "Disabling network manager"
 systemctl stop dhcpcd
@@ -814,6 +801,7 @@ systemctl enable manet-wifi-uplink.service || exit 1
 
 #write out the config selections for future use
 { set +x; } 2>/dev/null   # secrets follow: keep them out of the trace log
+install -m 0600 /dev/null /etc/mesh.conf || exit 1
 echo "mesh_key=__MESH_SAE_KEY__" > /etc/mesh.conf
 echo "ssh_user=__RADIO_USER__" >> /etc/mesh.conf
 echo "mesh_ssid=__MESH_SSID__" >> /etc/mesh.conf
@@ -827,8 +815,7 @@ echo "mumble=__INSTALL_MUMBLE__" >> /etc/mesh.conf
 echo "atak=y" >> /etc/mesh.conf
 systemctl enable manet-atak.service
 echo "mtx=__INSTALL_MEDIAMTX__" >> /etc/mesh.conf
-# This block rewrites the mesh.conf the flasher already wrote, so the voice
-# keys have to be repeated here or they are lost: same trap as admin_password
+# This sets the defaults also used by the Linux flasher's image preparation.
 # below.
 echo "voice=__VOICE_ENABLED__" >> /etc/mesh.conf
 # Talk group 1 for every node. This is a per-radio setting changed from the
@@ -855,12 +842,42 @@ set -x
 # re-runs this selector before every start, so later acs changes follow.
 /usr/local/bin/node-manager-select.sh
 
+# The optional OTS payload uses its own verified USB source, even online.
+if [ -s /etc/manet/tak-pki/ots-host ]; then
+    if [ ! -x /usr/local/share/manet/ots/install.sh ]; then
+        echo 'OpenTAKServer installation pending. This MANET install archive lacks the OTS installer.'
+    elif ! /usr/local/share/manet/ots/install.sh --usb; then
+        echo 'OpenTAKServer installation pending. Check the MANET_OTS drive and rerun /usr/local/share/manet/ots/install.sh --usb.'
+    fi
+fi
+
 # Restore normal APT date checks before completing this phase.
 cleanup_apt_clock_override || exit 1
 trap - EXIT HUP INT TERM
 
+# Enable radio setup before disabling this stage. If a power cut leaves
+# both enabled, the ordering below makes radio setup wait for this rerun.
+echo "Setting radio-setup.sh to run at next reboot"
+#set up the second provisioning script to run at boot
+cat << EOF > /etc/systemd/system/radio-setup-run-once.service
+[Unit]
+Description=Run radio setup script once after reboot
+After=network-online.target multi-user.target mesh-provision.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/radio-setup.sh
+ExecStartPre=/bin/sleep 10
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl enable radio-setup-run-once.service || exit 1
+
 # Disable the current script so it won't run again at next boot
-systemctl disable mesh-provision
+systemctl disable mesh-provision || exit 1
 
 # A failed run retries from the card's copies of the install package and
 # offline bundle. They go only once the disable above is on disk, so a power

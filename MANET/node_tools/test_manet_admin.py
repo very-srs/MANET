@@ -472,7 +472,7 @@ class LiteralConfigTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(conf.read_text(), f'admin_password={value}\nmtx=y\n')
                     self.assertEqual(result.stdout, '')
-                    self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o640)
+                    self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o600)
 
     def test_supplicant_values_are_literal_and_other_lines_survive(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -600,8 +600,8 @@ class WebBoundaryTests(unittest.TestCase):
             local.assert_called_once()
             broadcast.assert_not_called()
 
-    def test_ap_name_change_rejects_entire_request_before_any_side_effect(self):
-        for name in ('new', '', None):
+    def test_invalid_mesh_eud_name_rejects_entire_request_before_side_effects(self):
+        for name in ('é' * 14, '', None):
             with self.subTest(name=name), \
                     patch.object(status, 'load_kv_file', return_value={
                         'admin_password': 'test', 'lan_ap_ssid': 'EUD'}), \
@@ -615,9 +615,78 @@ class WebBoundaryTests(unittest.TestCase):
                 handler.rfile = io.BytesIO(body)
                 handler.do_POST()
                 self.assertEqual(handler.send_json.call_args.args[1], 400)
-                self.assertIn('AP SSID is set at flash', handler.send_json.call_args.args[0]['error'])
+                self.assertIn('lan_ap_ssid', handler.send_json.call_args.args[0]['error'])
                 local.assert_not_called()
                 broadcast.assert_not_called()
+
+    def test_stage_eud_name_carries_one_more_than_verified_epoch(self):
+        import manet_eud_ap as ap
+        conf = Path(os.environ['MANET_MESH_CONF'])
+        registry = Path(os.environ['MESH_REGISTRY_FILE'])
+        conf.write_text('lan_ap_ssid=EUD\nadmin_password=test\neud=wired\n')
+        ssid = ap.EudSsid(conf)
+        ssid.identity.write_text('EUD-5cc2\n')
+        ap.private_json_write(ssid.epoch_file, {'epoch': 3, 'base': 'EUD'})
+        salt = b'peer-salt-012345'
+        tag = (salt + ap.eud_ssid_tag(ap.derive_publisher_key('test', salt), 6, 'Other')).hex()
+        registry.write_text("NODE_000000000001_EUD_SSID_BASE='Other'\n"
+                            "NODE_000000000001_EUD_SSID_EPOCH='6'\n"
+                            f"NODE_000000000001_EUD_SSID_TAG='{tag}'\n"
+                            "NODE_000000000002_EUD_SSID_BASE='Forged'\n"
+                            "NODE_000000000002_EUD_SSID_EPOCH='40'\n"
+                            f"NODE_000000000002_EUD_SSID_TAG='{tag}'\n")
+        body = json.dumps({'config': {'lan_ap_ssid': 'New', 'lan_ap_key': 'local-password'}}).encode()
+        handler = self.handler('/api/admin/stage', authenticated=True)
+        handler.headers = {'Content-Length': str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        with patch.object(status, 'MESH_CONF_FILE', str(conf)), \
+                patch.object(status, 'REGISTRY_FILE', str(registry)), \
+                patch.object(status, 'is_allowed_ip', return_value=True), \
+                patch.object(status, 'apply_local_settings') as local, \
+                patch.object(status, 'save_pending_config', return_value=True) as save, \
+                patch.object(status, 'broadcast_config_package', return_value=True) as send:
+            handler.do_POST()
+        self.assertTrue(handler.send_json.call_args.args[0]['ok'])
+        package = send.call_args.args[0]
+        self.assertEqual(package['config'], {'lan_ap_ssid': 'New'})
+        self.assertEqual(package['eud_ssid_epoch'], 7)
+        self.assertFalse(package['dangerous'])
+        self.assertEqual(package['activate_at'], 0)
+        save.assert_called_once_with(package)
+        local.assert_called_once_with({'lan_ap_key': 'local-password'}, str(conf))
+        self.assertEqual(ssid.current(), (3, 'EUD'))
+
+    def test_wireless_and_auto_require_applied_name_and_local_password(self):
+        cases = [
+            ({}, {'lan_ap_ssid': 'Staged', 'lan_ap_key': 'local-password'}, 'name first'),
+            ({'lan_ap_ssid': 'EUD'}, {}, 'password'),
+            ({'lan_ap_ssid': 'EUD'}, {'lan_ap_key': 'Invalidé'}, 'password'),
+            ({'lan_ap_ssid': 'EUD'}, {'lan_ap_key': ' "Wi-Fi pass" '}, None),
+            ({'lan_ap_ssid': 'EUD', 'lan_ap_key': 'existing-password'}, {}, None),
+        ]
+        for mode in ('wireless', 'auto'):
+            for current, extra, error in cases:
+                with self.subTest(mode=mode, current=current, extra=extra), \
+                        patch.object(status, 'load_kv_file', return_value=dict(
+                            current, admin_password='test', eud='wired')), \
+                        patch.object(status, 'is_allowed_ip', return_value=True), \
+                        patch.object(status, 'apply_local_settings') as local, \
+                        patch.object(status, 'broadcast_config_package') as broadcast:
+                    handler = self.handler('/api/admin/stage', authenticated=True)
+                    body = json.dumps({'config': dict(extra, eud=mode)}).encode()
+                    handler.headers = {'Content-Length': str(len(body))}
+                    handler.rfile = io.BytesIO(body)
+                    handler.do_POST()
+                    result = handler.send_json.call_args.args[0]
+                    if error:
+                        self.assertFalse(result['ok'])
+                        self.assertEqual(handler.send_json.call_args.args[1], 400)
+                        self.assertIn(error, result['error'])
+                        local.assert_not_called()
+                    else:
+                        self.assertTrue(result['local_only'])
+                        local.assert_called_once_with(dict(extra, eud=mode), status.MESH_CONF_FILE)
+                    broadcast.assert_not_called()
 
     def test_admin_status_exposes_full_ap_name_and_keeps_base_separate(self):
         with patch.object(status, 'load_kv_file', return_value={'lan_ap_ssid': 'EUD'}), \
@@ -647,24 +716,24 @@ class WebBoundaryTests(unittest.TestCase):
             local.assert_called_once_with({'lan_ap_key': 'newpassword'}, status.MESH_CONF_FILE)
             broadcast.assert_not_called()
 
-    def test_operator_name_set_and_clear_are_local_without_clock_sync(self):
+    def test_device_name_set_and_clear_are_local_without_clock_sync(self):
         """The authenticated form changes only this radio's label."""
         self.clock_marker.unlink()
         for name in ('Team Lead', ''):
             with self.subTest(name=name), \
                     patch.object(status, 'load_kv_file', return_value={
-                        'admin_password': 'test', 'operator_name': 'Old'}), \
+                        'admin_password': 'test', 'device_name': 'Old'}), \
                     patch.object(status, 'is_allowed_ip', return_value=True), \
                     patch.object(status, 'apply_local_settings') as local, \
                     patch.object(status, 'broadcast_config_package') as send:
                 handler = self.handler('/api/admin/stage', authenticated=True)
-                body = json.dumps({'config': {'operator_name': name}}).encode()
+                body = json.dumps({'config': {'device_name': name}}).encode()
                 handler.headers = {'Content-Length': str(len(body))}
                 handler.rfile = io.BytesIO(body)
                 handler.do_POST()
                 reply = handler.send_json.call_args.args[0]
                 self.assertTrue(reply['ok'] and reply['local_only'])
-                local.assert_called_once_with({'operator_name': name},
+                local.assert_called_once_with({'device_name': name},
                                               status.MESH_CONF_FILE)
                 send.assert_not_called()
 

@@ -1,4 +1,5 @@
 """Exercise no-op decisions without running any commands on live interfaces."""
+import base64
 import copy
 import json
 import os
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import manet_ip_runtime as runtime
 import manet_registry_builder as registry
+import NodeInfo_pb2
 from manet_config_io import atomic_write
 import test_mesh_registry as registry_tests
 
@@ -68,6 +70,30 @@ class RegistryCacheTests(unittest.TestCase):
         (self.records / '67').write_text('')
         self.build_registry()
         self.assertEqual(registry.previous_fields(self.registry)[MAC.replace(':', '')]['HOSTNAME'], "mesh-o'neil")
+
+    def test_radio_certificate_fingerprint_round_trips_and_wrong_lengths_are_dropped(self):
+        fingerprint = '0123456789ABCDEF' * 2
+        payload = self.encode('identity', '--hostname', 'test-radio', '--mac-addresses', MAC,
+                              '--radio-cert-fp', fingerprint)
+        identity = NodeInfo_pb2.NodeIdentity.FromString(base64.b64decode(payload))
+        self.assertEqual(identity.radio_cert_fp, bytes.fromhex(fingerprint))
+        self.assertEqual(registry.decode('identity', payload, MAC)['RADIO_CERT_FP'], fingerprint.lower())
+        self.add_node(identity=False)
+        records = self.records / '67'
+        records.write_text(f'{{ "{MAC}", "{payload}" }},\n')
+        self.build_registry()
+        self.assertEqual(self.registry_value(MAC, 'RADIO_CERT_FP'), fingerprint.lower())
+        records.write_text('')
+        self.build_registry()
+        self.assertEqual(self.registry_value(MAC, 'RADIO_CERT_FP'), fingerprint.lower())
+        for length in (15, 17, 0):
+            with self.subTest(length=length):
+                identity.radio_cert_fp = b'a' * length
+                invalid = base64.b64encode(identity.SerializeToString()).decode()
+                self.assertNotIn('RADIO_CERT_FP', registry.decode('identity', invalid, MAC))
+                records.write_text(f'{{ "{MAC}", "{invalid}" }},\n')
+                self.build_registry()
+                self.assertIsNone(self.registry_value(MAC, 'RADIO_CERT_FP'))
 
     def test_allocator_and_runtime_read_the_builders_shared_claims(self):
         self.add_node()

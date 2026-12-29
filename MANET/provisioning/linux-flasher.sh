@@ -12,7 +12,14 @@ TEMP_SCRIPT_FILE=$(mktemp)
 ARMBIAN_IMAGE_URL="https://fi.mirror.armbian.de/dl/rock-3a/archive/Armbian_26.2.1_Rock-3a_trixie_vendor_6.1.115_minimal.img.xz"
 ARMBIAN_IMAGE_FILENAME="Armbian_26.2.1_Rock-3a_trixie_vendor_6.1.115_minimal.img"
 ARMBIAN_IMAGE=""  # Will be set by acquire_armbian_image function
-CONFIG_DIR=".mesh-configs"  # configs are stored locally in this subdirectory
+CONFIG_DIR=".mesh-configs"  # legacy settings beside the flasher
+MESH_PROFILE_DIR="${MANET_MESH_PROFILE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/manet/meshes}"
+MESH_PROFILE=
+MESH_PROFILE_STAGE=
+MESH_CA_PASSWORD=
+OTS_HOST=
+OTS_BUNDLE_HASH=
+TEMP_PROVISION_SCRIPT=
 
 # Operator-supplied setup scripts. Anything dropped in here is baked into the
 # generated firstrun.sh and runs once on the node after radio-setup finishes.
@@ -206,6 +213,158 @@ copy_files_to_card() {
     fi
     sudo umount "$mnt" || rc=1
     rmdir "$mnt" 2>/dev/null || true
+    return $rc
+}
+
+# --- OpenTAKServer on an offline card --------------------------------------
+# The OTS bundle (about 500 MB) does not fit in the boot partition, so an
+# offline flash puts it in a FAT32 partition labelled MANET_OTS at the end of
+# the card. First boot grows root up to it, installs OTS from it, then deletes
+# it and grows root to the end of the card. See "card root growth" in
+# firstrun.sh.template. The bundle is the folder build-bundle.sh made: the
+# one MANET_OTS_BUNDLE names, otherwise ots-bundle in the offline kit.
+OTS_BUNDLE_DIR="${MANET_OTS_BUNDLE:-}"
+if [ -z "$OTS_BUNDLE_DIR" ] && [ -n "$KIT_DIR" ] && [ -d "$KIT_DIR/ots-bundle" ]; then
+    OTS_BUNDLE_DIR="$KIT_DIR/ots-bundle"
+fi
+OTS_BUNDLE_CHECKED=""
+# Root keeps at least 8 GiB in front of the partition: the system, MANET, and
+# the 3 GiB the OTS installer asks for.
+OTS_ROOT_MIN_SECTORS=$(( 8 * 1024 * 1024 * 2 ))
+# The pinned Raspberry Pi OS image starts root at 520 MiB.
+PI_OS_ROOT_START_SECTORS=$(( 520 * 2048 ))
+
+# Check the bundle once per run and set OTS_BUNDLE_HASH to its digest, the
+# SHA-256 of its SHA256SUMS, which the radio checks again before installing.
+check_ots_bundle() {
+    local dir="$OTS_BUNDLE_DIR" file version
+    if [ -n "$OTS_BUNDLE_CHECKED" ]; then
+        OTS_BUNDLE_HASH="$OTS_BUNDLE_CHECKED"
+        return 0
+    fi
+    if [ -z "$dir" ] || [ ! -f "$dir/SHA256SUMS" ]; then
+        echo "ERROR: Offline setup with OpenTAKServer needs an OTS bundle with SHA256SUMS, in the kit's ots-bundle folder or the folder MANET_OTS_BUNDLE names." >&2
+        return 1
+    fi
+    if [ ! -s "$dir/SHA256SUMS" ]; then
+        echo "ERROR: The OTS bundle's SHA256SUMS is empty." >&2
+        return 1
+    fi
+    for file in VERSION images.tar.gz debs/Packages; do
+        if ! awk -v file="$file" 'substr($0, 67) == file { found = 1 } END { exit !found }' "$dir/SHA256SUMS"; then
+            echo "ERROR: The OTS bundle's SHA256SUMS does not list $file." >&2
+            return 1
+        fi
+    done
+    if ! sudo sh -c 'command -v sfdisk && command -v partx && command -v mkfs.vfat' >/dev/null; then
+        echo "ERROR: Putting OpenTAKServer on the card needs sfdisk, partx and mkfs.vfat (util-linux, fdisk and dosfstools)." >&2
+        return 1
+    fi
+    echo "Checking the OTS bundle in $dir..."
+    if ! (cd "$dir" && sha256sum -c --strict --quiet SHA256SUMS); then
+        echo "ERROR: The OTS bundle in $dir is damaged. Build or copy it again." >&2
+        return 1
+    fi
+    if ! version=$(cat "$dir/VERSION") || [[ ! ${version%$'\r'} =~ ^[A-Za-z0-9][A-Za-z0-9._+~-]*:arm64$ ]]; then
+        echo "ERROR: The OTS bundle's VERSION must have the form <version>:arm64." >&2
+        return 1
+    fi
+    OTS_BUNDLE_CHECKED=$(sha256sum "$dir/SHA256SUMS" | cut -d' ' -f1)
+    OTS_BUNDLE_HASH="$OTS_BUNDLE_CHECKED"
+}
+
+ots_bundle_files() {
+    printf '%s\n' SHA256SUMS
+    cut -c67- -- "$OTS_BUNDLE_DIR/SHA256SUMS"
+}
+
+ots_partition_size_sectors() {
+    local file file_bytes bytes=0
+    while IFS= read -r file; do
+        file_bytes=$(stat -c %s -- "$OTS_BUNDLE_DIR/$file") || return 1
+        bytes=$(( bytes + file_bytes ))
+    done <<< "$1"
+    # FAT32 overhead and cluster slack, rounded up to whole MiB.
+    echo $(( (bytes + bytes / 20 + 33 * 1024 * 1024 - 1) / (1024 * 1024) * 2048 ))
+}
+
+check_ots_card_size() {
+    local target="$1" files size sectors
+    files=$(ots_bundle_files) && size=$(ots_partition_size_sectors "$files") &&
+        sectors=$(sudo blockdev --getsz "$target") || return 1
+    if [ "$sectors" -lt $(( PI_OS_ROOT_START_SECTORS + OTS_ROOT_MIN_SECTORS + size )) ]; then
+        echo "The card is too small for OpenTAKServer. Use one of 16 GB or more." >&2
+        return 1
+    fi
+}
+
+# Add the MANET_OTS partition to a card rpi-imager has just written and copy
+# the checked bundle onto it. On failure the partition is deleted again and
+# the reason goes to stderr.
+add_ots_partition() {
+    local target="$1" dir="$OTS_BUNDLE_DIR" file files size sectors start root_start table
+    local part="" candidate mnt rc=0 prefix="$1"
+    [[ $prefix =~ [0-9]$ ]] && prefix+=p
+    if ! table=$(sudo sfdisk -d "$target") || ! root_start=$(awk -F'[=,]' -v prefix="$prefix" '
+        /^[^[:space:]]+[[:space:]]+:[[:space:]]+start=/ {
+            count++
+            split($1, fields, /[[:space:]]+/)
+            if (fields[1] == prefix "1") boot = 1
+            if (fields[1] == prefix "2") root = $2 + 0
+        }
+        END { if (count != 2 || !boot || !root) exit 1; print root }
+    ' <<< "$table"); then
+        echo "Could not add MANET_OTS: the imaged card must have exactly two partitions, boot and root." >&2
+        return 1
+    fi
+    files=$(ots_bundle_files) && size=$(ots_partition_size_sectors "$files") || return 1
+    sectors=$(sudo blockdev --getsz "$target") || return 1
+    start=$(( (sectors - size) / 2048 * 2048 ))
+    if [ $(( start - root_start )) -lt "$OTS_ROOT_MIN_SECTORS" ]; then
+        echo "The card is too small for OpenTAKServer. Use one of 16 GB or more." >&2
+        return 1
+    fi
+    if ! printf 'start=%s, size=%s, type=c\n' "$start" "$size" | sudo sfdisk --append --quiet "$target"; then
+        echo "Could not add the MANET_OTS partition to the card." >&2
+        return 1
+    fi
+    sudo udevadm settle --timeout=10 2>/dev/null || true
+    for candidate in $(lsblk -lnpo NAME,TYPE "$target" | awk '$2 == "part" { print $1 }'); do
+        [ "$(cat "/sys/class/block/${candidate##*/}/partition" 2>/dev/null)" = 3 ] && part="$candidate"
+    done
+    mnt=$(mktemp -d) || rc=1
+    if [ "$rc" -eq 0 ] && { [ -z "$part" ] || ! sudo mkfs.vfat -F 32 -n MANET_OTS "$part" >/dev/null ||
+            ! sudo mount -t vfat -o nosuid,nodev,noexec "$part" "$mnt"; }; then
+        echo "Could not format the MANET_OTS partition." >&2
+        rc=1
+    elif [ "$rc" -eq 0 ]; then
+        echo "Copying the OTS bundle to the card..."
+        while IFS= read -r file; do
+            if ! sudo install -D -m 0644 "$dir/$file" "$mnt/$file"; then
+                echo "Could not copy $file to the card." >&2
+                rc=1
+                break
+            fi
+        done <<< "$files"
+        sudo umount "$mnt" || rc=1
+        # Remounting reads the copy back from the card, not the page cache.
+        if [ "$rc" -eq 0 ]; then
+            if ! sudo mount -t vfat -o ro,nosuid,nodev,noexec,umask=0022 "$part" "$mnt"; then
+                rc=1
+            else
+                if ! (cd "$mnt" && sha256sum -c --strict --quiet SHA256SUMS) ||
+                   [ "$(sha256sum "$mnt/SHA256SUMS" | cut -d' ' -f1)" != "$OTS_BUNDLE_CHECKED" ]; then
+                    echo "The OTS bundle on the card does not match its checksums." >&2
+                    rc=1
+                fi
+                sudo umount "$mnt" || rc=1
+            fi
+        fi
+    fi
+    rmdir "$mnt" 2>/dev/null || true
+    if [ "$rc" -ne 0 ]; then
+        sudo sfdisk --delete --quiet "$target" 3 2>/dev/null || true
+    fi
     return $rc
 }
 
@@ -1013,7 +1172,13 @@ release_automount_hold() {
         sudo python3 "$SCRIPT_DIR/flash-target.py" release || \
                 echo "WARNING: could not lift the automount hold; it ends at the next reboot." >&2
 }
-trap release_automount_hold EXIT
+cleanup_flash() {
+        release_automount_hold
+        rm -f -- "$TEMP_SCRIPT_FILE"
+        [ -z "$TEMP_PROVISION_SCRIPT" ] || rm -f -- "$TEMP_PROVISION_SCRIPT"
+        [ -z "$MESH_PROFILE_STAGE" ] || rm -rf -- "$MESH_PROFILE_STAGE"
+}
+trap cleanup_flash EXIT
 
 prepare_flash_target() {
         local device="$1"
@@ -1213,18 +1378,19 @@ ask_questions() {
 
 # Function to save the current variables to a config file
 save_config() {
-        echo ""
-        read -p "Save this configuration? (Y/n): " save_choice
-        save_choice=${save_choice:-y}
-        if [ "$save_choice" = "y" ] || [ "$save_choice" = "Y" ]; then
-                read -p "Enter a name for this config: " config_name
-                if [ -z "$config_name" ]; then
-                        echo "Invalid name, skipping save."
-                        return
-                fi
-
-                local CONFIG_FILE="$CONFIG_DIR/$config_name.conf"
-
+        local CONFIG_FILE="${1:-}" config_name
+        if [ -z "$CONFIG_FILE" ]; then
+                local save_choice
+                read -rp "Save this configuration? (Y/n): " save_choice
+                [[ "${save_choice:-y}" =~ ^[Yy]$ ]] || return 0
+                read -rp "Enter a name for this config: " config_name
+                [ -n "$config_name" ] || return 0
+                CONFIG_FILE="$CONFIG_DIR/$config_name.conf"
+        else
+                config_name=$(basename "$(dirname "$CONFIG_FILE")")
+        fi
+        (
+                umask 077
                 cat << EOF > "$CONFIG_FILE"
 # Mesh Config: $config_name
 EUD_CONNECTION="$EUD_CONNECTION"
@@ -1233,6 +1399,7 @@ LAN_AP_KEY="$LAN_AP_KEY"
 MAX_EUDS_PER_NODE="$MAX_EUDS_PER_NODE"
 INSTALL_MEDIAMTX="$INSTALL_MEDIAMTX"
 INSTALL_MUMBLE="$INSTALL_MUMBLE"
+OTS_BUNDLE_HASH="$OTS_BUNDLE_HASH"
 VOICE_ENABLED="$VOICE_ENABLED"
 REGULATORY_DOMAIN="$REGULATORY_DOMAIN"
 HALOW_REGULATORY_DOMAIN="$HALOW_REGULATORY_DOMAIN"
@@ -1246,17 +1413,28 @@ ADMIN_PW="$ADMIN_PW"
 AUTO_UPDATE="$AUTO_UPDATE"
 EOF
 
-                echo "Configuration saved to $CONFIG_FILE"
-        fi
+        ) || return 1
+        echo "Configuration saved to $CONFIG_FILE"
 }
 
 # Function to load variables from a config file
 load_config() {
         local CONFIG_FILE="$1"
+        local line key entry='^([A-Z_]+)="(.*)"[[:space:]]*$'
         echo "Loading config from $CONFIG_FILE..."
-        # Source the file to load the variables into this script
         RADIO_USER=radio
-        source "$CONFIG_FILE"
+        OTS_HOST=
+        OTS_BUNDLE_HASH=
+        # Load backed-up and legacy profiles as data, including literal passwords.
+        while IFS= read -r line || [ -n "$line" ]; do
+                [[ "$line" =~ $entry ]] || continue
+                key=${BASH_REMATCH[1]}
+                case "$key" in
+                        EUD_CONNECTION|LAN_AP_SSID|LAN_AP_KEY|MAX_EUDS_PER_NODE|INSTALL_MEDIAMTX|INSTALL_MUMBLE|OTS_BUNDLE_HASH|VOICE_ENABLED|REGULATORY_DOMAIN|HALOW_REGULATORY_DOMAIN|MESH_SSID|MESH_SAE_KEY|LAN_CIDR_BLOCK|AUTO_CHANNEL|RADIO_USER|RADIO_PW|ADMIN_PW|AUTO_UPDATE)
+                                printf -v "$key" '%s' "${BASH_REMATCH[2]}" ;;
+                esac
+        done < "$CONFIG_FILE" || return 1
+        if [ -n "$OTS_BUNDLE_HASH" ]; then OTS_HOST=tak.mesh.local; fi
         validate_ssh_username || exit 1
         HALOW_REGULATORY_DOMAIN=${HALOW_REGULATORY_DOMAIN:-$(halow_regulatory_domain_for_wifi_domain "$REGULATORY_DOMAIN")}
         # Config files saved before voice existed have neither key. Default them
@@ -1274,6 +1452,7 @@ load_config() {
         fi
         echo "  Install MediaMTX: $INSTALL_MEDIAMTX"
         echo "  Install Mumble: $INSTALL_MUMBLE"
+        echo "  OpenTAKServer mesh endpoint: ${OTS_HOST:-off}"
         echo "  Mesh PTT voice: $VOICE_ENABLED"
         echo "  Regulatory Domain: $REGULATORY_DOMAIN"
         echo "  HaLow Regulatory Region: $HALOW_REGULATORY_DOMAIN"
@@ -1744,6 +1923,12 @@ flash_r3a() {
 
         # Write mesh configuration to /etc/mesh.conf
         echo "Writing /etc/mesh.conf..."
+        if ! sudo install -m 0600 /dev/null "$ROOT_MOUNT/etc/mesh.conf"; then
+            sudo umount "$ROOT_MOUNT"
+            sudo losetup -d "$LOOP_DEV"
+            rm -f "$TEMP_IMAGE"
+            return 1
+        fi
         sudo tee "$ROOT_MOUNT/etc/mesh.conf" > /dev/null << EOF
 # Mesh Network Configuration
 # Generated by provisioning script on $(date)
@@ -1786,7 +1971,6 @@ EOF
         # Generate and install the provisioning script
 
         echo "Generating provisioning script from Rock3A template..."
-        local TEMP_PROVISION_SCRIPT
         TEMP_PROVISION_SCRIPT=$(mktemp)
 
         if [ ! -f "$ROCK3A_TEMPLATE" ]; then
@@ -1823,11 +2007,18 @@ EOF
 
         # Same embedding as the Pi path, and for the same reason it goes after
         # the substitutions above rather than before.
+        if [ -n "${MESH_PROFILE:-}" ] &&
+           ! printf '%s\n' "$MESH_CA_PASSWORD" | python3 "$SCRIPT_DIR/mesh-pki.py" issue "$MESH_PROFILE" "$TEMP_PROVISION_SCRIPT" \
+               --ots-host="$OTS_HOST" --ots-bundle-hash="$OTS_BUNDLE_HASH"; then
+                sudo umount "$ROOT_MOUNT"
+                sudo losetup -d "$LOOP_DEV"
+                rm -f "$TEMP_IMAGE"
+                return 1
+        fi
         append_additional_scripts "$TEMP_PROVISION_SCRIPT"
 
         echo "Installing provisioning script to /usr/local/bin/provision-mesh.sh..."
-        sudo cp "$TEMP_PROVISION_SCRIPT" "$ROOT_MOUNT/usr/local/bin/provision-mesh.sh"
-        sudo chmod +x "$ROOT_MOUNT/usr/local/bin/provision-mesh.sh"
+        sudo install -m 700 "$TEMP_PROVISION_SCRIPT" "$ROOT_MOUNT/usr/local/bin/provision-mesh.sh"
         rm -f "$TEMP_PROVISION_SCRIPT"
 
         # Create systemd service for auto-provisioning on first boot
@@ -2252,14 +2443,19 @@ append_additional_scripts() {
     fi
 
     if grep -qxF "$ADDITIONAL_SCRIPTS_ANCHOR" "$target"; then
-        awk -v anchor="$ADDITIONAL_SCRIPTS_ANCHOR" -v blockfile="$block" '
+        local rendered
+        rendered=$(mktemp "$target.XXXXXXXX") || return 1
+        if ! awk -v anchor="$ADDITIONAL_SCRIPTS_ANCHOR" -v blockfile="$block" '
             $0 == anchor {
                 while ((getline l < blockfile) > 0) print l
                 close(blockfile)
                 next
             }
             { print }
-        ' "$target" > "$target.manet-tmp" && mv "$target.manet-tmp" "$target"
+        ' "$target" > "$rendered" || ! mv -- "$rendered" "$target"; then
+            rm -f -- "$rendered" "$block"
+            return 1
+        fi
     elif [ ${#ADDITIONAL_SCRIPTS[@]} -gt 0 ]; then
         # No anchor in an older or hand-edited template. Appending would be
         # worse than nothing on a script that ends in `reboot`, so refuse
@@ -2308,8 +2504,19 @@ flash_rpi() {
             -e "s|__AUTO_UPDATE__|${AUTO_UPDATE}|g" \
             "$TEMPLATE_FILE" | tr -d '\r' > "$TEMP_SCRIPT_FILE"
 
+        # An offline card carries the OTS bundle, and the radio's certificates
+        # name the digest of the bundle it carries.
+        if [ "$OFFLINE" = 1 ] && [ -n "$OTS_HOST" ]; then
+                check_ots_bundle || return 1
+                check_ots_card_size "$target" || return 1
+        fi
+
         # After substitution, never before: operator scripts must not have
         # their own __TOKEN__-looking text rewritten by the sed above.
+        if [ -n "${MESH_PROFILE:-}" ]; then
+                printf '%s\n' "$MESH_CA_PASSWORD" | python3 "$SCRIPT_DIR/mesh-pki.py" issue "$MESH_PROFILE" "$TEMP_SCRIPT_FILE" \
+                    --ots-host="$OTS_HOST" --ots-bundle-hash="$OTS_BUNDLE_HASH" || return 1
+        fi
         append_additional_scripts "$TEMP_SCRIPT_FILE"
 
         prepare_flash_target "$target"
@@ -2321,6 +2528,14 @@ flash_rpi() {
                         echo "ERROR: $target was written but is NOT ready for offline setup." >&2
                         echo "       Without internet it cannot set itself up. Flash it again." >&2
                         exit 1
+                fi
+                if [ -n "$OTS_HOST" ]; then
+                        echo "Adding the OpenTAKServer bundle to the card..."
+                        if ! add_ots_partition "$target"; then
+                                echo "ERROR: $target was written but does NOT carry OpenTAKServer." >&2
+                                echo "       Flash it again." >&2
+                                exit 1
+                        fi
                 fi
         fi
 
@@ -2342,8 +2557,120 @@ flash_rpi() {
 }
 
 
+ask_mesh_ots() {
+        local answer
+        OTS_HOST=
+        OTS_BUNDLE_HASH=
+        read -rp 'Run OpenTAKServer on this mesh? (y/N): ' answer || return 1
+        [[ "$answer" =~ ^[Yy]$ ]] || return 0
+        OTS_HOST=tak.mesh.local
+        # An offline flash carries the bundle, so its digest comes from there.
+        if [ "$OFFLINE" = 1 ] && [ -n "$OTS_BUNDLE_DIR" ]; then
+                check_ots_bundle || return 1
+                echo 'OTS will be installed and dormant on every radio. Choose the host to run it later in its web admin page.'
+                return 0
+        fi
+        while true; do
+                read -rp 'SHA-256 of the OTS bundle SHA256SUMS file: ' OTS_BUNDLE_HASH || return 1
+                [[ "$OTS_BUNDLE_HASH" =~ ^[a-fA-F0-9]{64}$ ]] && break
+                echo 'Enter a 64-digit hexadecimal digest.'
+        done
+}
+
+# Profiles stay on the flashing computer even when the release comes from USB.
+select_mesh_profile() {
+        local choice saved legacy name verify option
+        local paths=() labels=() names=()
+        if ! command -v openssl >/dev/null; then
+                echo 'ERROR: Install OpenSSL on the flashing computer before using mesh profiles.' >&2
+                return 1
+        fi
+        (umask 077; mkdir -p -- "$MESH_PROFILE_DIR")
+        for saved in "$MESH_PROFILE_DIR"/*/config.conf; do
+                [ -f "$saved" ] || continue
+                name=$(basename "$(dirname "$saved")")
+                paths+=("$saved")
+                labels+=("$name")
+                names+=("$name")
+        done
+        for legacy in "$CONFIG_DIR"/*.conf; do
+                [ -f "$legacy" ] || continue
+                name=$(basename "$legacy" .conf)
+                local already_imported=false
+                for saved in "${names[@]}"; do
+                        if [[ "$saved" == "$name" ]]; then already_imported=true; break; fi
+                done
+                $already_imported && continue
+                paths+=("$legacy")
+                labels+=("$name (legacy settings)")
+        done
+        echo 'Are you setting up a new mesh or provisioning a radio on an existing mesh?'
+        PS3='Select mesh setup: '
+        select choice in 'Set up a new mesh' 'Provision a radio on an existing mesh' 'Cancel'; do
+                case $choice in
+                        'Set up a new mesh') break ;;
+                        'Provision a radio on an existing mesh')
+                                if [ "${#paths[@]}" -eq 0 ]; then
+                                        echo "No existing profiles in $MESH_PROFILE_DIR. Restore the original profile or choose a new mesh."
+                                        continue
+                                fi
+                                PS3='Select a mesh: '
+                                select option in "${labels[@]}" 'Back'; do
+                                        [ -n "$option" ] || continue
+                                        if [ "$option" = Back ]; then break; fi
+                                        saved="${paths[$((10#$REPLY-1))]}"
+                                        load_config "$saved"
+                                        if [[ "$saved" == "$MESH_PROFILE_DIR/"* ]]; then
+                                                MESH_PROFILE=$(dirname "$saved")
+                                                read -rsp 'Mesh CA password: ' MESH_CA_PASSWORD
+                                                echo
+                                                printf '%s\n' "$MESH_CA_PASSWORD" | python3 "$SCRIPT_DIR/mesh-pki.py" check "$MESH_PROFILE"
+                                                return $?
+                                        fi
+                                        echo 'This legacy profile has settings only. If a CA already exists, restore its mesh folder.'
+                                        read -rp 'Initialize the first CA for this legacy mesh? (y/N): ' verify
+                                        [[ "$verify" =~ ^[Yy]$ ]] || return 1
+                                        break
+                                done
+                                PS3='Select mesh setup: '
+                                [ "$option" != Back ] || continue
+                                break ;;
+                        Cancel) exit 0 ;;
+                esac
+        done
+        while true; do
+                read -rp 'Name for the mesh profile: ' name || return 1
+                if [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_\ -]{0,62}$ && "$name" != *' ' &&
+                      ! "${name^^}" =~ ^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$ &&
+                      ! -e "$MESH_PROFILE_DIR/$name" && ! -L "$MESH_PROFILE_DIR/$name" ]]; then break; fi
+                echo 'Use a new name with letters, numbers, spaces, hyphens or underscores.'
+        done
+        if [ "$choice" = 'Set up a new mesh' ]; then ask_questions; fi
+        ask_mesh_ots || return 1
+        read -rsp 'Set a mesh CA password (at least 12 characters): ' MESH_CA_PASSWORD
+        echo
+        read -rsp 'Repeat mesh CA password: ' verify
+        echo
+        if [ "$MESH_CA_PASSWORD" != "$verify" ]; then
+                echo 'ERROR: CA passwords do not match.' >&2
+                return 1
+        fi
+        MESH_PROFILE_STAGE=$(mktemp -d "$MESH_PROFILE_DIR/.new-mesh.XXXXXXXX") || return 1
+        save_config "$MESH_PROFILE_STAGE/config.conf" || return 1
+        printf '%s\n' "$MESH_CA_PASSWORD" | python3 "$SCRIPT_DIR/mesh-pki.py" create "$MESH_PROFILE_STAGE" || return 1
+        MESH_PROFILE="$MESH_PROFILE_DIR/$name"
+        mv -T -n -- "$MESH_PROFILE_STAGE" "$MESH_PROFILE" || return 1
+        if [ -d "$MESH_PROFILE_STAGE" ]; then
+                echo 'ERROR: A mesh profile with that name already exists.' >&2
+                return 1
+        fi
+        MESH_PROFILE_STAGE=
+        echo "Mesh profile saved in $MESH_PROFILE"
+}
+
 # --- Main Script ---
 
+select_mesh_profile || exit 1
 select_hardware
 
 # Offline bundles are built for the CM4's Raspberry Pi OS image only.
@@ -2374,59 +2701,6 @@ if [ ! -f "$TEMPLATE_FILE" ]; then
         echo "ERROR: Template file '$TEMPLATE_FILE' not found."
         exit 1
 fi
-
-# Ensure config directory exists
-mkdir -p "$CONFIG_DIR"
-
-# --- 2. Load or Create Config ---
-config_files=("$CONFIG_DIR"/*.conf)
-num_configs=${#config_files[@]}
-
-if [ ! -f "${config_files[0]}" ]; then
-        num_configs=0
-fi
-
-if [ "$num_configs" -gt 0 ]; then
-        echo "Found $num_configs saved configuration(s)."
-        echo "What would you like to do?"
-        select choice in "Load a saved configuration" "Create a new configuration"; do
-                case $choice in
-                        "Load a saved configuration" )
-                               echo "Please select a configuration to load:"
-                               config_names=()
-                               for f in "${config_files[@]}"; do
-                                config_names+=("$(basename "$f" .conf)")
-                               done
-                               config_names+=("Cancel")
-
-                               PS3="Select config (or 'Cancel'): "
-                               select config_name in "${config_names[@]}"; do
-                                if [ "$config_name" == "Cancel" ]; then
-                                      echo "Aborting."
-                                      exit 0
-                                fi
-                                if [ -n "$config_name" ]; then
-                                      load_config "$CONFIG_DIR/$config_name.conf"
-                                      break
-                                else
-                                      echo "Invalid selection."
-                                fi
-                               done
-                               break
-                               ;;
-                        "Create a new configuration" )
-                               ask_questions
-                               save_config
-                               break
-                               ;;
-                esac
-        done
-else
-        echo "No saved configs found. Starting new setup."
-        ask_questions
-        save_config
-fi
-
 
 # --- 2b. Validate operator setup scripts ---
 validate_ssh_username || exit 1

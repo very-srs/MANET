@@ -93,6 +93,19 @@ class DfsCandidateTests(AcsHarness):
         self.view[PEER]['dfs_candidates'].remove(5260)
         self.assertEqual(self.score()[0], {'5': 5200})
 
+    def test_group_without_an_agreed_plan_starts_on_an_ordinary_channel(self):
+        # Searching radios scan every round, which ends a radar check early.
+        self.reports([[dict(channel=5200, foreign_pct=80, rf_trouble=True),
+                       dict(channel=5260, busy_pct=12, bss_count=0)]], [OWN])
+        for searching in ([OWN, PEER], [PEER]):
+            with self.subTest(searching=searching):
+                for mac, status in self.view.items():
+                    status['discovery'] = mac in searching
+                self.assertEqual(self.score()[0], {'5': 5200})
+        for status in self.view.values():
+            status['discovery'] = False
+        self.assertEqual(self.score()[0], {'5': 5260})
+
     def test_unmeasured_dfs_cannot_win_from_bss_or_noise(self):
         for fields in ({}, *[dict(busy_pct=v) for v in (None, True, '0', -1, 101)]):
             with self.subTest(fields=fields):

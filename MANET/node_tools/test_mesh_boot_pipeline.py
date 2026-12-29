@@ -18,7 +18,7 @@ OWN = '02:00:00:00:00:01'
 
 class BootPipelineTests(unittest.TestCase):
     def run_manager(self, name, lobby=True, fail_publish='', missing_id=False,
-                    operator_name=''):
+                    device_name=''):
         with tempfile.TemporaryDirectory(prefix='manet-boot-pipeline-') as scratch:
             root = Path(scratch)
             for directory in ('bin', 'run', 'etc', 'tools', 'net/br0'):
@@ -26,7 +26,7 @@ class BootPipelineTests(unittest.TestCase):
             (root / 'net/br0/address').write_text(OWN)
             (root / 'clock').write_text('0')
             (root / 'etc/mesh.conf').write_text(
-                f'operator_name={operator_name}\n')
+                f'device_name={device_name}\n')
             env = dict(os.environ, TEST_ROOT=str(root), TEST_TOOLS=str(TOOLS),
                        TEST_FAIL_PUBLISH=fail_publish, TEST_MISSING_ID=str(int(missing_id)),
                        TEST_LOBBY='true' if lobby else 'false', MANET_TOOLS_DIR=str(TOOLS),
@@ -68,7 +68,7 @@ elif name == 'alfred':
         sys.exit(1)
     (root / ('published-' + kind)).write_text(payload)
     address = 0
-    operator = ''
+    device_name = ''
     if kind == '67':
         ident = NodeInfo_pb2.NodeIdentity()
         ident.ParseFromString(base64.b64decode(payload))
@@ -76,8 +76,8 @@ elif name == 'alfred':
     else:
         telemetry = NodeInfo_pb2.NodeTelemetry()
         telemetry.ParseFromString(base64.b64decode(payload))
-        operator = telemetry.atak_user
-    event('publish', record=kind, address=address, operator=operator)
+        device_name = telemetry.device_name
+    event('publish', record=kind, address=address, device_name=device_name)
 elif name == 'tick':
     event('sleep', seconds=int(sys.argv[1]))
     (root / 'clock').write_text(str(now + int(sys.argv[1])))
@@ -172,15 +172,15 @@ sleep() {
             identity.ParseFromString(base64.b64decode((root / 'published-67').read_text()))
             return events, identity
 
-    def test_operator_name_reaches_static_and_both_acs_publications(self):
+    def test_device_name_reaches_static_and_both_acs_publications(self):
         """Decode real manager publications in static, lobby and data modes."""
         for manager, lobby in (('node-manager-static.sh', True),
                                ('node-manager-acs.sh', True),
                                ('node-manager-acs.sh', False)):
             with self.subTest(manager=manager, lobby=lobby):
                 events, _ = self.run_manager(manager, lobby,
-                                            operator_name='Team Lead <A>')
-                names = [e['operator'] for e in events
+                                            device_name='Team Lead <A>')
+                names = [e['device_name'] for e in events
                          if e['kind'] == 'publish' and e['record'] == '68']
                 self.assertTrue(names)
                 self.assertEqual(set(names), {'Team Lead <A>'})

@@ -27,6 +27,42 @@ class OperatingContractTests(AcsHarness):
             dict(boot=runner.boot, own=runner.own, iface='wlan1', operating=plan))
         return runner, plan
 
+    def test_lost_channel_without_abort_uses_only_operating_fallback(self):
+        with patch.dict(os.environ, self.env), patch.object(dfs, 'guardian_ready', return_value=True), \
+                patch.object(dfs, 'supplicant_control', return_value='MANET_DFS_V3 owner=1') as control:
+            runner, plan = self.operating()
+            flags = runner.sysnet / 'wlan1/flags'
+            flags.parent.mkdir(exist_ok=True)
+            flags.write_text('0x1')
+            runner.peer_csa_started = Mock(return_value=None)
+            lost = 'Interface wlan1\n type mesh point\n wiphy 1\n'
+            calls = []
+            def command(args, **kwargs):
+                calls.append(args)
+                if args[:3] == ['iw', 'dev', 'wlan1']:
+                    if any(c[:2] == ['systemctl', 'restart'] for c in calls):
+                        return lost + ' channel 40 (5200 MHz)'
+                    return lost
+                return 'wiphy 0\nchannel 6 (2437 MHz)'
+            with runner.channel_lock(), patch.object(runtime, 'command', side_effect=command):
+                with self.assertRaisesRegex(ValueError, 'cannot read radio'):
+                    runner.status(NOW)
+                self.assertFalse(runner.recover_dfs_mesh('wlan1', 5280, None))
+                flags.write_text('0x0')
+                self.assertFalse(runner.recover_dfs_mesh('wlan1', 5260, None))
+                flags.write_text('0x1')
+                control.return_value = 'MANET_DFS_V3 owner=0'
+                self.assertFalse(runner.recover_dfs_mesh('wlan1', 5260, None))
+                control.return_value = 'MANET_DFS_V3 owner=1'
+                with patch.object(dfs, 'external_owner') as owner:
+                    local = runner.status(NOW, recover=True)
+                    owner.assert_called_once_with('wlan1', False)
+                self.assertEqual(local['current']['5'], 5200)
+            self.assertEqual(runner.interfaces()['5'][2], 5200)
+            self.assertNotIn('dfs_radar', runner.state)
+            self.assertFalse((runner.run_dir / 'manet-dfs-contract.json').exists())
+            self.assertEqual(calls.count(['systemctl', 'restart', 'wpa_supplicant@wlan1.service']), 1)
+
     def ordinary(self, runner, channels):
         view = dfs_view()
         for s in view.values():

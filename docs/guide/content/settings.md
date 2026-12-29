@@ -13,13 +13,21 @@
 
 Leave **Skip the safety net** unchecked. If a radio is missing, bring it back to the group before changing the group's settings.
 
-Your radio keeps the phone Wi-Fi name chosen when it was flashed. You can
-change its Wi-Fi password. That change stays on your radio and takes effect
-when you press **Stage Changes**.
+Change **EUD Wi-Fi name** to rename the phone Wi-Fi on all the radios.
+Each radio adds its own four digits. Join the new name on your phone.
+To change the password on just this radio, enter it and press **Stage Changes**.
+Choose **Wireless** to turn on Wi-Fi for your phone.
 
 Give your radio a name on the [status page](http://manet.local/). Type it in
-**Your operator name** and press **Save**. You do not need a password.
-Clear the name and save when you hand the radio to someone else.
+**Radio Device Name** and press **Save**. You do not need a password.
+Clear the name and save to remove it.
+
+### Wipe a lost radio
+
+Ask an adult to open **Wipe a radio** and type the lost radio's name. The
+radio erases its files when it hears the order on the mesh. It needs a reflash.
+Phones that got their ATAK package from that radio need a new package from
+another radio.
 
 ## User
 
@@ -29,28 +37,35 @@ Connect to your radio, open **[Manage](http://manet.local/manage/)**, and select
 
 | Setting | What changes |
 |---|---|
-| EUD connection mode, AP password | This radio's client connection only. An AP change may disconnect your phone. |
-| AP SSID, maximum EUDs per node | Set during flashing. The full phone Wi-Fi name is shown here and cannot be changed after flashing. |
+| EUD connection mode, EUD Wi-Fi password | This radio's client connection only. An AP change may disconnect your phone. |
+| EUD Wi-Fi name | Rename the phone Wi-Fi across the mesh when you apply the change. |
+| Maximum EUDs per node | Set during flashing. |
 | Mesh SSID, mesh key, IPv4 network | Shared mesh configuration; connections can drop while it is applied. |
 | Admin password, MediaMTX, Mumble, automatic updates | Shared settings applied through the mesh transaction. |
 | Automatic channel selection (ACS) | Changes the channel manager and restarts it when applied. |
 | Regulatory domain | Writes the selected region; radio changes require a reboot. |
 
-The AP SSID is the Wi-Fi name phones use to join this radio, such as `EUD-5cc2`.
-Choose the same base name for every radio when flashing. Keeping that name
-fixed helps radios recognize the mesh's phone hotspots and exclude them as
-internet connections. The AP password remains editable.
+The **EUD Wi-Fi name** is the shared part of the name your phone joins.
+Each radio adds its own four-character suffix. The form shows this radio's
+full name, such as `EUD-5cc2`. When you apply a new name, reconnect your phone
+using that name. A radio that missed the change catches up when it rejoins
+with the same admin password.
 
 An AP name is for phones joining this radio. The mesh SSID and mesh key are for radios joining each other. They are separate settings. See [connection modes](connect.md) before changing EUD mode.
 
-Local EUD and AP edits take effect when you press **Stage Changes**. They do not wait for a mesh ACK or the activation countdown. Make those edits separately from shared mesh changes so you can reconnect your phone before continuing.
+Before you choose **Wireless** or **Auto**, set and apply the mesh EUD Wi-Fi
+name. Enter an EUD Wi-Fi password for this radio if it has none. It takes
+8-63 printable ASCII characters. Press **Stage Changes** to save this
+radio's mode and password. The radio selects its Wi-Fi interface automatically.
+With automatic channel selection on, Auto broadcasts EUD Wi-Fi only while
+the radio is a gateway.
 
 To label just your radio, open the [public status page](http://manet.local/),
-enter a name or callsign in **Your operator name**, and press **Save**. No admin
+enter a name in **Radio Device Name**, and press **Save**. No admin
 password is needed. It appears alongside the radio's hostname on status pages.
 Other radios learn it with the next status announcement in either static or
 automatic channel mode. Clear the field and save again to remove it. Anyone
-connected to this radio can replace the label when the radio changes hands.
+connected to this radio can change it.
 The label does not rename an ATAK phone or choose the phone that controls
 location.
 
@@ -75,6 +90,23 @@ If an apply is interrupted, for example by a service restart, the radio finishes
 
 Changing the admin password ends existing management sessions. Use the new password to sign in again. After changing the regulatory domain, reboot the affected radios and check their channels.
 
+### Wipe a lost radio
+
+In **Manage** under **Node config**, open **Wipe a radio**. Find the radio by
+name, when it was last seen, and the short certificate fingerprint. The radio
+you are connected to is marked **this radio**. Select **Review wipe order**,
+type the displayed name exactly, and select **Order wipe**.
+
+The target receives the order when it reaches the mesh again. It erases
+everything on its drive, powers off, and needs a reflash. Phones it set up
+need a new ATAK package from another radio. **Waiting for the radio** means
+the order is still being carried. **Wipe acknowledged** records when the mesh
+heard the radio confirm that it was starting the wipe.
+
+Each radio can carry eight orders at a time. The page warns when issuing
+another order will replace the oldest. Each radio carries an order for up to
+30 days of its own running time.
+
 ### Radio controls are a separate tab
 
 Use **Radio config** for interface on/off, HaLow channels, and supported Wi-Fi channel or power controls. Check the selected node or mesh scope before applying. Manual Wi-Fi channel selection is unavailable while ACS owns the channels.
@@ -83,31 +115,42 @@ Wi-Fi transmit-power selections do not survive radio restarts or reboots. The di
 
 ## Developer
 
+### Wipe orders
+
+The administrator selects a radio certificate and confirms the displayed
+radio name. The mesh carries the order until the target reconnects or the
+order ages out. Radios stop trusting the selected certificate and the OTS
+host stops accepting phones set up by that certificate. A reflash issues a
+different radio certificate. Wipe records and the executor are described in
+the [runtime reference](../../../docs/node-tools-internals.md#wipe-a-radio).
+
 ### Keep local and shared settings separate
 
-`operator_name` is an optional node-local setting limited to 32 UTF-8 bytes.
-The public status form sends only that key to `POST /api/operator-name`.
+`device_name` is an optional node-local setting limited to 32 UTF-8 bytes.
+The public status form sends only that key to `POST /api/device-name`.
 No session is required, but the client must be in this radio's DHCP pool.
 The endpoint requires bounded same-origin JSON, rejects all other keys, and
 uses the management write lock for its atomic local write. It neither runs
 AP configuration nor stages a mesh change. An empty submitted value clears
 the label. It is excluded from mesh configuration
 packages, but the telemetry encoder reads it on each publication and uses
-the existing `atak_user` field. Static operation and both ACS publication
+the `device_name` field. Static operation and both ACS publication
 paths use that same encoder. Missing or invalid local labels publish as empty.
 
-`mesh_config.py` owns the split. `eud` and `lan_ap_key` apply locally.
-`lan_ap_ssid` and `max_euds_per_node` are fixed at flash time and shown read-only.
-AP fields must not enter Alfred packages. AP-name changes fail before local
-writes or shared staging, including direct config apply and AP activation.
-The password remains editable, with local file restoration if activation fails.
+`mesh_config.py` keeps `eud` and `lan_ap_key` on this radio.
+`max_euds_per_node` is set when you flash it. The type-70 package carries
+`lan_ap_ssid` and its new epoch. Radios that missed a change use the
+authenticated name in peer telemetry. The higher epoch wins. If epochs
+match, the name that sorts later wins.
 
-`manet_eud_ap.py` records the full broadcast name in `/var/lib/manet-ap-ssid`
-during radio setup. Setup reruns verify it before touching radio configuration.
-Existing nodes without that record preserve the SSID already in hostapd.
-A completed node without either record refuses a new name. Wired flashes
-with no AP name retain that empty choice. The fixed base name preserves the
-uplink filter's local-prefix assumption. See the
+`manet_eud_ap.py` records the full name in `/var/lib/manet-ap-ssid` and the
+applied epoch and per-radio salt beside it. Telemetry carries the salt and a
+MAC over the epoch and name. A receiver verifies and caches the result for
+each distinct announcement whose pair differs from its own. Activation and
+catch-up update mesh.conf. Once both the name and local password are present,
+the radio writes hostapd configuration for its chosen interface. A running
+access point restarts when the name changes. Setup reruns check the saved name before changing radio files.
+The uplink picker excludes hotspots using the applied base name. See the
 [configuration internals](../../../docs/node-tools-internals.md#mesh-configuration-push).
 
 On phones, Node config stacks the form above deployment status, places labels
@@ -117,7 +160,7 @@ The form validates changed fields before local writes or shared publication. A m
 
 ### Transaction authority and lifecycle
 
-Configuration staging uses authenticated, encrypted Alfred type 70. Configuration ACKs use type 73. Radio changes use types 71 and 72. `manet_admin.py` authenticates control with the shared admin password. SAE membership and public telemetry do not authorize a command or satisfy the ACK gate. HTTP is the operator interface, not peer-to-peer control transport.
+Configuration staging uses authenticated, encrypted Alfred type 70. Configuration ACKs use type 73. Radio changes use types 71 and 72. `manet_admin.py` authenticates control with the shared admin password. A valid EUD Wi-Fi tag authorizes name catch-up only. The management page uses HTTP. Radios exchange commands through Alfred.
 
 Each stage has a fresh transaction identity. Normal control waits for `/run/initial_time_synced`, validates message age, and retains replay history in `/var/lib/manet-admin`. A clock jump of more than ten seconds voids commands sent before it and cancels a staged change that has not activated. Transport consumption prevents replay, and it is separate from applying. The local journal in `/var/lib/manet-config` owns the job, so an interrupted apply resumes from local state without a fresh request or the original message. The updater migrates pending work into the journal. Clock-independent recovery messages cannot authorize configuration edits.
 
@@ -167,8 +210,7 @@ would need the lost connection. The local snapshot and default five-minute
 trial let it restore without receiving anything else. Conversely, observing
 one peer at the deadline only proves some mesh contact survived. It does
 not prove all original peers returned or that voice and internet work.
-That limited success criterion is why the operator should inspect the
-result even after a protected change is retained.
+Check the result even after a protected change is retained.
 
 UI radio-power requests have a different persistence contract: they are applied and read back, but are not saved for restart. Avoid describing all radio controls as permanent configuration.
 

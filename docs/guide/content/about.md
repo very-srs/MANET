@@ -144,7 +144,7 @@ explains how they fit together, and the topic pages explain each mechanism.
 
 | Technology | Used for | Reference |
 |---|---|---|
-| IEEE 802.11ax (Wi-Fi 6) | The MT7916 Wi-Fi card's standard. MANET runs its mesh links at 20 MHz for range and stability. | [Wikipedia](https://en.wikipedia.org/wiki/Wi-Fi_6) |
+| IEEE 802.11ax (Wi-Fi 6) | The MT7916 Wi-Fi card's standard. MANET runs its mesh links at 20 MHz on 5 GHz and 10 MHz on 2.4 GHz for range and stability. | [Wikipedia](https://en.wikipedia.org/wiki/Wi-Fi_6) |
 | IEEE 802.11ac, 802.11n, 802.11a | The older 5 GHz and 2.4 GHz Wi-Fi standards the same card and most EUDs also speak. | [802.11ac](https://en.wikipedia.org/wiki/IEEE_802.11ac-2013), [802.11n](https://en.wikipedia.org/wiki/IEEE_802.11n-2009), [802.11a](https://en.wikipedia.org/wiki/IEEE_802.11a-1999) |
 | IEEE 802.11ah (Wi-Fi HaLow) | Sub-1 GHz long-range links, using Morse Micro MM6108 or MM8108 chips. | [Wikipedia](https://en.wikipedia.org/wiki/IEEE_802.11ah), [Wi-Fi Alliance](https://www.wi-fi.org/discover-wi-fi/wi-fi-certified-halow), [Morse Micro](https://www.morsemicro.com/) |
 | mt76 | The Linux driver for the MT7916. MANET carries patches for timing measurements and background radar detection. | [GitHub](https://github.com/openwrt/mt76) |

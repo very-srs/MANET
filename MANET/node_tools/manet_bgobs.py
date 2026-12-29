@@ -211,7 +211,7 @@ def observer_main():
                 print(reconcile_receive_paths(path, args.policy == 'trouble'))
             return 0
         from manet_dfs import capable, dfs_frequencies
-        phy_text = subprocess.run(['iw', 'phy', path.parents[1].name, 'info'],
+        phy_text = subprocess.run(['iw', 'phy', path.parents[1].name, 'channels'],
             check=True, capture_output=True, text=True, timeout=2).stdout
         frequencies = list(args.frequencies)
         hold_path = path.parent.parent / 'background_hold'

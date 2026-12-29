@@ -33,11 +33,18 @@ def isolate_config(test, root, env=None):
     defaults = {
         'MANET_CONFIG_STATE_DIR': root / 'journal',
         'MANET_RUN_DIR': root / 'run',
+        'MANET_ACS_RUN_DIR': root / 'run',
+        'MANET_IFACE_STATE_DIR': root / 'roles',
+        'MANET_AP_ROLE_LOCK': root / 'run' / 'ap-role.lock',
         'MANET_ROLLBACK_DIR': root / 'rollback',
         'MANET_ADMIN_STATE_DIR': root / 'admin',
         'MANET_MESH_CONF': root / 'mesh.conf',
         'MANET_WPA_DIR': root / 'wpa',
         'MANET_CONFIG_LOG': root / 'config.log',
+        'MANET_AP_SSID_IDENTITY': root / 'manet-ap-ssid',
+        'MANET_HOSTAPD_CONF': root / 'hostapd.conf',
+        'MANET_RADIO_SETUP_LOCK': root / 'setup.lock',
+        'MESH_REGISTRY_FILE': root / 'mesh_node_registry',
     }
     for key, value in defaults.items():
         env.setdefault(key, str(value))

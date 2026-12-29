@@ -1,7 +1,7 @@
 #!/bin/bash
 # Bridged Architecture Verification Script
 # Verifies that the bridged EUD architecture is correctly configured
-# with proper handling of wlan1's dual-purpose role
+# including boot-local AP and mesh ownership
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -33,8 +33,9 @@ echo "Bridged Architecture Verification"
 echo "========================================"
 echo ""
 
-AP_INTERFACE=$(cat /var/lib/ap_interface 2>/dev/null)
-mapfile -t MESH_INTERFACES < /var/lib/mesh_if 2>/dev/null || MESH_INTERFACES=()
+. "${MANET_TOOLS_DIR:-$(dirname "${BASH_SOURCE[0]}")}/manet-common.sh" || exit 1
+AP_INTERFACE=$(active_eud_ap)
+mapfile -t MESH_INTERFACES < <(active_mesh_role /var/lib/mesh_if)
 mapfile -t HALOW_INTERFACES < /var/lib/halow_if 2>/dev/null || HALOW_INTERFACES=()
 
 # --- 1. Check Bridge Membership ---
@@ -62,7 +63,7 @@ else
         log_warn "end0 is not bridged (normal if no wired EUD)"
     fi
     
-    # The AP candidate may be in mesh; only simultaneous membership is invalid.
+    # The AP interface cannot belong to both bridges.
     if [ -n "$AP_INTERFACE" ]; then
         if printf '%s\n' "$BR0_MEMBERS" | grep -Fxq "$AP_INTERFACE"; then
             log_pass "$AP_INTERFACE is in br0 (AP mode, as configured)"

@@ -94,6 +94,12 @@ class HostsTests(unittest.TestCase):
         self.assertTrue(self.update())
         self.assertNotIn(b'mesh-one', self.hosts.read_bytes())
 
+    def test_tak_address_is_present_before_registry_discovery(self):
+        self.registry.unlink()
+        self.conf.write_text('ipv4_network=10.30.2.64/26\n')
+        self.assertTrue(self.update())
+        self.assertIn(b'10.30.2.68    tak.mesh.local\n', self.hosts.read_bytes())
+
     def test_malformed_markers_or_registry_leave_hosts_intact(self):
         for body in (hosts.BEGIN + '\noperator-entry\n',
                      hosts.END + '\n' + hosts.BEGIN + '\n',
@@ -129,7 +135,8 @@ class HostsTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.write_registry(name=name)
                 self.update()
-                self.assertNotIn('10.30.', self.hosts.read_text())
+                self.assertEqual(self.hosts.read_text().count('10.30.'), 1)
+                self.assertIn('10.30.0.4    tak.mesh.local', self.hosts.read_text())
 
     def test_outside_network_and_network_endpoints_are_skipped(self):
         for address in ('192.0.2.1', '127.0.0.1', '10.30.0.0', '10.30.255.255'):

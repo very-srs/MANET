@@ -117,9 +117,10 @@ normal radio roles. Saving an enabled connection or rebooting with one saved
 starts it again. Normal channel changes and connection loss wake the helper
 as they happen.
 
-Each time the radio starts, and whenever a working connection drops, it
-listens for the saved network for a few seconds before joining. It only
-listens during this check and sends nothing. Then:
+Each time the radio starts, and whenever a working connection drops and does
+not come back within 15 seconds, it listens for the saved network for a few
+seconds before joining. It only listens during this check and sends nothing.
+Then:
 
 1. **Saved network heard.** The radio joins it as usual.
 2. **Saved network not heard.** The radio goes straight back to using that
@@ -150,9 +151,8 @@ full path works. Use **Rescan** to refresh the list. After five minutes, scan
 again before connecting. Changing radios clears the previous selection.
 
 With a wired client connection, either mesh band can supply the uplink.
-That band leaves the mesh. With a Wi-Fi client connection and a 2.4 GHz
-uplink, only HaLow carries mesh traffic, so expect lower speed. With a 5 GHz
-uplink, this node's own Wi-Fi hotspot shares the radio and follows the house
+That band leaves the mesh. With a 2.4 GHz uplink, the 5 GHz radio carries both
+the mesh and this node's own Wi-Fi hotspot. With a 5 GHz uplink, this node's own Wi-Fi hotspot shares the radio and follows the house
 network's channel. Other nodes keep their agreed mesh channels.
 
 The onboard Wi-Fi is not a mesh radio, so using it for internet leaves every
@@ -161,8 +161,8 @@ after. When it runs your phone hotspot, choose under **Phone hotspot while
 connected**:
 
 - **Move it to the 5 GHz mesh radio.** Phones reconnect to the same hotspot
-  name and password. The 5 GHz mesh radio stops carrying mesh traffic until
-  you disconnect.
+  name and password. The 5 GHz radio carries the hotspot and the mesh on the
+  same channel.
 - **Turn it off.** Phones cannot join this radio while it is connected.
   Wired devices still can.
 
@@ -275,8 +275,8 @@ the upstream connection's data allowance.
 The Uplink picker scans the MT7916 bands and the onboard Wi-Fi. Before storing or
 grouping observations, it removes exact matches of the current local
 `lan_ap_ssid` plus `-` and four lowercase hexadecimal characters. The prefix
-is fixed at flash time, literal, and case-sensitive. Use the same base name
-on all radios in a mesh. Other prefixes, uppercase suffixes, and suffixes
+comes from the applied mesh EUD Wi-Fi name and matches literally, with case.
+Other prefixes, uppercase suffixes, and suffixes
 of another length remain visible. This includes this node's own hotspot seen
 from another radio. It is a naming rule, not proof of mesh membership.
 
@@ -337,26 +337,22 @@ The onboard Wi-Fi is the brcmfmac radio. radio-setup lists it first among
 non-mesh radios and pins it to `wlan3` by MAC, with or without an MT7916
 card. The helper accepts `wlan3` only with that driver, and on both bands.
 The radio has no mesh role, so no surviving-radio check applies unless the
-hotspot moves. When `ap_interface`, or the original in the restore record, is
-`wlan3` and EUD mode is not wired, the profile must carry a `hotspot` choice:
+hotspot moves. When `ap_interface` names `wlan3` and the EUD mode allows
+Wi-Fi, the profile must carry a `hotspot` choice:
 
-- `move` points hostapd at `wlan1` on channel 36, or the first 5 GHz channel
-  without radar or no-IR flags. It sets `ap_interface=wlan1` and
-  `ap_mesh_band=5` and writes an unmanaged `05-wlan1-hotspot.network`. The
-  dispatcher then starts the hotspot there through normal AP preparation, as
-  on a Rock 3A, and channel agreement keeps the parked 5 GHz config current.
-  It needs another active mesh radio.
-- `off` clears `ap_interface` and disables hostapd.
+- `move` runs hostapd on `manetap` beside the 5 GHz mesh, on the live mesh
+  channel. The ordinary EUD policy turns it on and off, and the mesh keeps the
+  radio. The 5 GHz mesh link counts as the remaining mesh link.
+- `off` suppresses the hotspot while the onboard radio is an uplink.
 - `share` runs an AP VIF on the onboard PHY that restarts on channel moves,
   with no CSA and no DFS follower. It stays hidden behind `ONBOARD_SHARE`
   until a hardware test passes, because BCM43455 firmware has been reported to
   crash running a hotspot and a client together.
 
 Every onboard uplink removes `wlan3` from `no_mesh_if`, so Avahi does not
-serve the house network. The client starts only after Avahi has dropped it. Disconnect restores the recorded roles and hostapd
-file, keeping the live SSID, password and PMF setting. After a move it returns
-`wlan1` to the mesh. It leaves `wlan3` down for the dispatcher to restart its
-hotspot.
+serve the house network. The client starts only after Avahi has dropped it.
+Disconnect restores the non-mesh list and stages the dedicated AP with the
+current SSID and password. It removes `manetap` from the 5 GHz mesh radio.
 
 The networkd files and ownership marker are readable as soon as they are
 published. Client credentials remain private. The shared AP uses a stable,
@@ -381,8 +377,9 @@ at `/run/manet-uplink/mesh-gateway.state`. Input and control-socket directories
 are watched directly, so unrelated `/run` activity leaves the follower asleep.
 
 The client starts only after the watcher hears the saved network: at boot,
-after the client exits, and after a completed join loses association. A
-connection request from the menu skips this check because it comes from a
+after the client exits, and after a completed join loses association and does
+not return by itself within 15 seconds. The wait covers a full reset of the
+Wi-Fi card, and a shared hotspot stops before it. A connection request from the menu skips this check because it comes from a
 fresh scan. The watcher stops the client and any shared hotspot and runs one
 passive scan of the reserved band, 250 TU per channel. That is long enough to
 hear two beacons at the usual 102.4 TU interval, and the scan sends no probes.

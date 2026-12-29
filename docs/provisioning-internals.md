@@ -32,10 +32,46 @@ Adding a new flash-time setting means the token in both templates **and** the
 `Expand-ProvisioningTokens`, which is one list covering the Raspberry Pi path,
 the Rock 3A path, and the window.
 
-The window adds no third list. It writes the same `.mesh-configs/*.conf` file
-that `windows.ps1` and `flash-a-radio.sh` already share, then calls
-`Build-ProvisioningScript`, so a setting added in the two places above reaches
-it with no further work.
+The window adds no third list. It uses the Windows engine to save and load
+the same `config.conf` profile format as the Linux flasher, then calls
+`Build-ProvisioningScript` for each card.
+
+### Mesh certificate provisioning
+
+A profile contains `config.conf`, `mesh-id`, `root.pem` and a password-protected
+`root.p12`. Linux uses OpenSSL, and Windows uses .NET Framework 4.7.2 or
+later. Both derive the archive password with PBKDF2-HMAC-SHA256 (600,000
+iterations, salted with the mesh ID). Linux exports PKCS#12 with the
+TripleDES/SHA-1 format supported by Windows' native importer. Creation
+stages a complete profile in the local profile store before renaming it
+into place. A legacy settings file lacks a CA and requires an explicit
+initialization choice. Each flash independently creates a random radio ID and
+RSA intermediate. The root has a path length of one. The radio intermediate
+has a path length of zero and the client authentication purpose. Radio IDs
+are independent of the MAC-derived hostname.
+
+Both flashers render the same `mesh-pki-install.sh` block under the template's
+mesh PKI marker. The default payload contains the two IDs, the public root,
+the intermediate certificate and the intermediate key. Each radio uses that
+intermediate to sign its phones' ATAK client certificates.
+
+With OpenTAKServer enabled, each radio also receives its own root-signed
+server certificate and key for `tak.mesh.local` and the SHA-256 digest for
+the OTS payload. The first-boot
+script stages those files with root-only access at `/etc/manet/tak-pki` and
+installs them before first-boot network work. If interrupted after installation but
+before clearing the script, a retry accepts only identical credentials.
+The installer syncs the installed files, removes the embedded block from
+the on-disk script and syncs the updated script. This removes the accessible
+copy from the boot file. It does not securely erase old blocks on flash media.
+The OpenTAKServer stack starts in a stopped state. You can start or stop it
+from the admin page.
+Treat an unbooted card and a provisioned radio as signing credentials for
+their mesh. Revoking a lost radio's intermediate is outside this provisioning
+step and requires support from the enrollment and validation services.
+The signing and installation paths need no network or additional node
+packages. Rock 3A image customization is repeated for each destination card
+to prevent two cards from receiving the same intermediate.
 
 `RADIO_USER` is the SSH login name in saved flasher configurations. Loading a
 configuration without that key resets it to `radio`, even after a custom
@@ -275,9 +311,82 @@ network again. The card copies are removed at the end of the earlier
 provisioning stage, after `mesh-provision` is disabled and a `sync` has written
 that to disk. A power cut before that point leaves the stage enabled with the
 files in place, and a cut after it leaves only the space they take. A run that
-fails earlier keeps everything in place for the retry. The readiness,
+fails earlier keeps everything in place for the retry. Both templates run
+`dpkg --configure -a` before using APT so a retry can finish configuring
+interrupted packages. The readiness,
 package, yq, MediaMTX, and cleanup blocks are identical in both templates. The
 offline apt block exists only in `firstrun.sh.template`.
+
+### OpenTAKServer on the card
+
+The OTS bundle is about 500 MB. The boot partition has about 437 MB free,
+less the install package and offline bundle, and the root partition has
+about 300 MB free until first boot grows it. Windows also cannot write ext4.
+An offline flash from a mesh profile with OpenTAKServer therefore gives the
+bundle its own partition. Put the bundle in `ots-bundle` in your offline kit,
+or set `MANET_OTS_BUNDLE` to the full path of its folder before you launch
+the flasher. The Windows launcher passes that path through its UAC relaunch.
+
+On the flashing computer, `check_ots_bundle` (Linux) or `Assert-OtsBundle`
+(Windows, from `Get-OfflineFiles`) checks the folder's `SHA256SUMS` once per
+run. The manifest must list `VERSION`, `images.tar.gz` and `debs/Packages`,
+and `VERSION` must specify `arm64`. The radio's certificates use the
+manifest's digest as `OTS_BUNDLE_HASH`. When you start from a kit or with
+`--offline`, the flasher can fill in that digest when you enable OpenTAKServer
+for a new mesh profile. Both flashers check the card size before writing the
+image. The card must hold 520 MiB for the pinned image's boot area, at least
+8 GiB for root, and space for the OTS bundle and FAT32 overhead.
+
+After imaging and copying the offline files, `add_ots_partition` on Linux or
+`Add-OtsPartition` on Windows adds partition 3 at the end of the card, aligned to
+1 MiB and sized for the bundle plus FAT32 overhead, formats it FAT32 with the
+label `MANET_OTS`, copies the files listed in `SHA256SUMS`, and checks them on
+the card. Before adding the partition, both flashers require exactly the boot
+and root partitions and recheck the space available for root. Linux uses
+`sfdisk --append` and `mkfs.vfat` and checks after a remount. Windows uses
+`New-Partition -MbrType FAT32` and `Format-Volume`. If adding the bundle fails,
+the flasher attempts to delete the partition it created and reports the failure.
+
+The flasher leaves `cmdline.txt` alone. At first boot Raspberry Pi OS's
+initramfs script `resize_early` asks parted to grow partition 2 to the end of
+the device. Parted refuses with "Can't have overlapping partitions" and
+changes nothing. The initramfs runs each script as its own process and
+ignores its exit status, so boot continues. `set_partuuid` still gives the
+card a new disk ID and removes `resize` from the command line. This was
+checked with the image's own parted 3.6 on a terminal, which neither prompts
+nor writes. Check it again when the pinned image changes.
+
+On the radio, the "card root growth" block at the start of `provision-mesh.sh`
+runs `grow_root` on every provisioning run. It grows root into any free space
+after it, up to the next partition or the end of the device, with
+`sfdisk -N 2` and `,+`, tells the kernel with `partx -u`, and then runs
+`resize2fs`, which also finishes a growth a power cut interrupted. Gaps under
+1 MiB are left alone. Root normally fills the card already, and then only
+`resize2fs` runs and finds nothing to do. The OTS step installs from the
+partition through `install.sh --usb`, which finds it by label. When several
+devices carry the `MANET_OTS` label, the partition on the radio's own card
+wins over a USB drive. Without one on the card, exactly one USB drive may carry
+the label, and two or more stop the install with an error. After a
+successful install, `remove_ots_partition` flushes the install writes to disk,
+deletes the card's partition and runs `grow_root` again. A `MANET_OTS`
+partition on another disk, such as a USB drive, is left alone. With no `MANET_OTS` and an
+existing `compose.env`, a rerun treats OTS
+as installed, because the partition goes only after the install succeeds.
+
+The install takes a few minutes, mostly loading the images. The provisioning
+stage schedules `radio-setup-run-once.service` after the OTS step and after
+the Raspberry Pi template writes its boot settings. If a power cut leaves
+both stages enabled, systemd orders radio setup after the provisioning rerun.
+
+A bench harness ran the flasher's function and the template's functions
+against a 16 GB loop device holding the pinned image, using the image's parted
+and Trixie's e2fsprogs 1.47. The laptop's 1.46 cannot read the image's
+`orphan_file` feature, and qemu cannot pass the online resize ioctl through.
+It cut power after each step that changes the table or the filesystem. Every
+run ended with root at the end of the device, its filesystem filling it, and a
+clean `e2fsck`. A 16 GB CM4 flashed offline from Linux, with power pulled while
+the images were loading, reran the stage, installed OTS, removed the partition,
+and finished with root filling the eMMC.
 
 ### Tests
 
@@ -289,7 +398,12 @@ offline check. `test_offline_bundle.py` covers the builder's install steps,
 `check_offline_bundle`, and the manifest record. `test_release_provisioning.py`
 makes and uses kits with both launchers and fails any network use from a kit,
 runs the flasher functions against stand-in block-device tools, and checks that
-the imager arguments are unchanged without the option.
+the imager arguments are unchanged without the option. `test_ots_card.py` runs
+`grow_root`, `remove_ots_partition` and the OTS install step against a stand-in
+sysfs and disk tools, and checks both flashers' partition placement, their
+refusal of small cards, and the order of their steps. The Windows functions
+run in PowerShell with the Storage cmdlets stood in for, so the copy to a
+drive letter is checked only on Windows.
 
 ---
 

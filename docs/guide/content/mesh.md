@@ -30,11 +30,32 @@ Wi-Fi and HaLow can connect the same group of nodes. Wi-Fi favors higher through
 
 ### Choosing channels
 
-Both Wi-Fi meshes use 20 MHz channels. A narrow channel reaches farther and
-lets a CM4 check radar channels in the background. Between nearby radios the
-5 GHz mesh carries about 140 to 180 Mbit/s at this width. Actual speed depends
-on signal, interference, and the route. Updating an existing radio applies the
-narrow channels without reflashing.
+The 5 GHz mesh uses 20 MHz channels, and lets a CM4 check radar channels in
+the background. Between nearby radios it carries about 140 to 180 Mbit/s. The
+2.4 GHz mesh uses 10 MHz channels. It is slower, up to about 85 Mbit/s nearby,
+and reaches farther than 20 MHz at the same power. Actual speed depends on
+signal, interference, and the route.
+
+Radios on 10 MHz and radios on 20 MHz do not hear each other on 2.4 GHz.
+Update every radio of a mesh. Until then, updated and older radios stay
+connected over 5 GHz and HaLow. A CM4 changes with a normal update. A Rock 3A
+has to be flashed again.
+
+### Weak links
+
+Each radio tries out how it reaches each of its neighbors best, and keeps
+trying as you move:
+
+- **Two streams** at once for the highest speed nearby.
+- **One stream from both antennas**, matched so that they add up at the
+  neighbor.
+- **A steered stream**, aimed with what the neighbor reports about the signal.
+- **Extended range** on 2.4 GHz, slow and very sturdy, when nothing else gets
+  through.
+
+Messages for everyone, such as the traffic that finds other devices on the
+network, take the same care when a radio has only a few neighbors. There is
+nothing to set.
 
 With automatic channel selection enabled, radios share what they measure and
 agree on one Wi-Fi channel plan. Radios still connected through HaLow belong to
@@ -116,6 +137,11 @@ BATMAN V routes at Layer 2 over the attached mesh interfaces. Alfred replicates 
 `node-manager-acs.sh` schedules home-channel RF measurement, gated candidate scans, coordination requests, tourguide work, and service elections while maintaining status and addressing. A scan only counts if it completed. A channel visited for less than 25 ms is left out, 5 GHz busy time needs three readings, and observations older than three minutes are not published. The static manager retains the status, address, and service work without automatic Wi-Fi channel selection. `node-manager-select.sh` chooses the runtime symlink from `acs=` before service start.
 
 ### One connected component, one channel decision
+
+The supplicant, `iw`, and the channel agreement treat both Wi-Fi meshes as
+20 MHz. On an MT7916 the driver then runs the 2.4 GHz band at half clock,
+which makes it a 10 MHz channel. See the
+[port record](../../kernel-6.18-morse-port.md#49-mt7916-long-range-mesh-modes).
 
 Wi-Fi mesh configs enforce 20 MHz with `max_oper_chwidth=0` and
 `disable_ht40=1` in each network block, keeping HE/VHT rates enabled.

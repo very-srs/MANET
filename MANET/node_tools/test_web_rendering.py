@@ -160,14 +160,14 @@ const LINK_GREAT_MBPS = 30, LINK_OK_MBPS = 15, LINK_WARN_MBPS = 5, LINK_FULL_SCA
         self.js.evaluate('EXPANDED_NODE_IDS.add("peer"); PEER_DETAIL_CACHE.peer = renderPeerDrawer(detail); renderNodeList([' + json.dumps(node) + ']);')
         self.safe(self.js.evaluate('elements["node-list"].innerHTML'))
 
-    def test_operator_names_render_as_text_and_clear_without_hiding_host(self):
-        """Operator metadata is escaped in public and management node rows."""
+    def test_device_names_render_as_text_and_clear_without_hiding_host(self):
+        """Radio Device Names are escaped in public and management node rows."""
         self.functions(status.STATUS_HTML, 'renderNodeList', 'battColor',
                        'linkClass', 'linkLabel', 'fmtMbps', 'linkPct',
                        'linkColor', 'fmtAge')
         self.functions(manage.JS, 'renderTopology')
         for name in (PAYLOAD, ''):
-            node = dict(id='peer', hostname='mesh-abcd', operator=name,
+            node = dict(id='peer', hostname='mesh-abcd', device_name=name,
                         ip='10.30.0.1', state='ACTIVE', is_me=False)
             self.js.evaluate('DATA = ' + json.dumps({'nodes': [node]}) +
                              '; _topo = DATA; renderNodeList(DATA.nodes);'
@@ -178,9 +178,108 @@ const LINK_GREAT_MBPS = 30, LINK_OK_MBPS = 15, LINK_WARN_MBPS = 5, LINK_FULL_SCA
                 self.assertIn('mesh-abcd', markup)
                 if name:
                     self.safe(markup)
-                    self.assertIn('Operator:', markup)
+                    self.assertIn('Radio Device Name:', markup)
                 else:
-                    self.assertNotIn('Operator:', markup)
+                    self.assertNotIn('Radio Device Name:', markup)
+
+    def package_page(self, response):
+        """Run the package script against a fake fetch that returns response."""
+        self.functions(status.STATUS_HTML, 'generateAtakPackage')
+        self.js.evaluate("""
+const sent = [], clicked = [], revoked = [];
+elements['atak-callsign'] = {value: ' Red-1 ', disabled: false};
+elements['atak-package-generate'] = {disabled: false};
+elements['atak-package-message'] = {textContent: '', dataset: {}};
+document.body = {appendChild: () => {}};
+document.createElement = () => ({click() { clicked.push(this.download); }, remove() {}});
+var AbortSignal = {timeout: () => null};
+var URL = {createObjectURL: blob => 'blob:' + blob, revokeObjectURL: url => revoked.push(url)};
+var setTimeout = callback => callback();
+var fetch = async (url, options) => { sent.push([url, options.method, options.body]); return RESPONSE; };
+""".replace('RESPONSE', response))
+        self.js.evaluate('generateAtakPackage({preventDefault() {}}); "started"')
+        return lambda expression: json.loads(self.js.evaluate(f'JSON.stringify({expression})'))
+
+    def test_the_package_button_downloads_the_zip_the_radio_names(self):
+        result = self.package_page("""{ok: true, status: 200,
+            headers: {get: name => name === 'Content-Disposition' ? 'attachment; filename="Red-1-ATAK.zip"' : null},
+            blob: async () => 'zip'}""")
+        self.assertEqual(result('sent'), [['/api/atak/package', 'POST', '{"callsign":"Red-1"}']])
+        self.assertEqual(result('clicked'), ['Red-1-ATAK.zip'])
+        self.assertEqual(result('revoked'), ['blob:zip'])
+        self.assertIn('Downloaded Red-1-ATAK.zip', result('elements["atak-package-message"].textContent'))
+        self.assertEqual(result('[elements["atak-callsign"].disabled, elements["atak-package-generate"].disabled]'),
+                         [False, False])
+
+    def test_the_package_button_shows_the_radio_refusal(self):
+        result = self.package_page("""{ok: false, status: 400,
+            json: async () => ({error: 'The callsign administrator is reserved'})}""")
+        self.assertEqual(result('clicked'), [])
+        self.assertEqual(result('elements["atak-package-message"].textContent'), 'The callsign administrator is reserved')
+        self.assertEqual(result('elements["atak-package-message"].dataset.error'), 'true')
+
+    def ots_page(self):
+        self.functions(manage.CONFIG_TAB_JS, 'startConfigPolling', 'stopConfigPolling', 'refreshOtsStatus',
+                       'renderOtsHostStatus', 'updateOtsElapsed')
+        self.js.evaluate(re.search(r'^const POLL_MS = \d+;', manage.CONFIG_TAB_JS, re.M)[0])
+        self.js.evaluate('''
+let now = 1000, timers = {}, statusRequests = 0, marker = false, info;
+let pollTimer = null, otsElapsedTimer = null, otsElapsed = null;
+let otsBusy = false, otsReading = false, otsRevision = 0, otsPending = null;
+const performance = {now: () => now};
+const setInterval = (callback, delay) => { timers[delay] = callback; return delay; };
+const clearInterval = id => { delete timers[id]; };
+document.getElementById('ots-host-status').classList = {toggle: (_name, enabled) => { marker = enabled; }};
+function refreshStatus() {}
+function showOtsMigration() {}
+function U(path) { return '/manage' + path; }
+async function manageFetch() { statusRequests++; return {ok: true, json: async () => info}; }
+function hostText() {
+  return ['state', 'elapsed', 'detail'].map(part => elements['ots-host-' + part].textContent).join('');
+}
+''')
+        return self.js.evaluate
+
+    def test_ots_transition_timer_ticks_locally_and_stops_with_the_config_tab(self):
+        page = self.ots_page()
+        page('info = {installed: true, state: "activating", elapsed_seconds: 105.5, '
+             'parts: {ready: ["database", "message queue"], waiting: ["OpenTAKServer", "web page"]}}; startConfigPolling()')
+        self.assertIn('Starting on this radio, 1:45 so far. The first start takes about 3 minutes. '
+                      'Ready: database, message queue. Waiting: OpenTAKServer, web page.', page('hostText()'))
+        self.assertEqual(page('marker'), 'true')
+        self.assertIn('1:46 so far', page('now += 1000; timers[1000](); hostText()'))
+        self.assertEqual(page('statusRequests'), '1')
+        page('info = {installed: true, state: "deactivating", elapsed_seconds: 12}; timers[5000]()')
+        self.assertTrue(page('hostText()').endswith('Stopping on this radio, 0:12 so far.'))
+        self.assertEqual(page('marker'), 'true')
+        self.assertEqual(page('elements["btn-ots-stop"].disabled'), 'true')
+        self.assertEqual(page('stopConfigPolling(); Object.keys(timers).length'), '0')
+
+    def test_ots_failure_and_docker_unavailability_clear_old_progress_details(self):
+        page = self.ots_page()
+        page('info = {installed: true, state: "activating", elapsed_seconds: 1, '
+             'parts: {ready: ["database"], waiting: ["OpenTAKServer"]}}; refreshOtsStatus()')
+        self.assertIn('Ready: database.', page('hostText()'))
+        page('delete info.parts; info.elapsed_seconds = 8; refreshOtsStatus()')
+        self.assertTrue(page('hostText()').endswith('Starting on this radio, 0:08 so far. '
+                                                 'The first start takes about 3 minutes.'))
+        page('info = {installed: true, state: "failed", parts: {waiting: ["OpenTAKServer"]}}; refreshOtsStatus()')
+        self.assertTrue(page('hostText()').endswith('OpenTAKServer could not start. Not ready: OpenTAKServer. '
+                                                 'See journalctl -u manet-ots.'))
+        self.assertEqual(page('marker'), 'false')
+        page('delete info.parts; refreshOtsStatus()')
+        self.assertTrue(page('hostText()').endswith('OpenTAKServer could not start. See journalctl -u manet-ots.'))
+
+    def test_ots_pending_grace_period_yields_to_systemd_progress(self):
+        page = self.ots_page()
+        page('otsPending = {enabled: true, until: now + 10000}; '
+             'info = {installed: true, state: "inactive"}; refreshOtsStatus()')
+        self.assertTrue(page('hostText()').endswith('Starting on this radio. The first start takes about 3 minutes.'))
+        self.assertEqual(page('marker'), 'true')
+        self.assertEqual(page('elements["btn-ots-start"].disabled'), 'true')
+        page('info.state = "activating"; info.elapsed_seconds = 0; refreshOtsStatus()')
+        self.assertIn('Starting on this radio, 0:00 so far.', page('hostText()'))
+        self.assertEqual(page('otsPending'), 'null')
 
     def test_ack_table_and_saved_sessions_escape_names_and_attributes(self):
         self.functions(manage.CONFIG_TAB_JS, 'renderStatus')
@@ -197,12 +296,16 @@ loadSessions();
 ''')
         self.safe(self.js.evaluate('elements["sessions-list"].innerHTML'))
 
-    def test_ap_name_is_readonly_full_broadcast_text_and_not_submitted(self):
+    def test_eud_form_edits_base_and_displays_full_broadcast_name_as_text(self):
         parsed = Markup(manage.CONFIG_TAB_HTML)
         self.assertIn(('id', 'f-lan-ap-ssid'), parsed.attributes)
-        self.assertRegex(manage.CONFIG_TAB_HTML, r'<span[^>]*id="f-lan-ap-ssid"')
-        self.functions(manage.CONFIG_TAB_JS, 'populateForm', 'readForm')
+        self.assertRegex(manage.CONFIG_TAB_HTML, r'<input[^>]*id="f-lan-ap-ssid"')
+        self.assertRegex(manage.CONFIG_TAB_HTML, r'<output[^>]*id="f-ap-broadcast"')
+        self.assertIn('Auto broadcasts EUD Wi-Fi only while this radio is a gateway', manage.CONFIG_TAB_HTML)
+        self.functions(manage.CONFIG_TAB_JS, 'populateForm', 'readForm', 'validEudSsid', 'eudStageError')
         self.js.evaluate('''
+let appliedEudSsid = '', appliedEudMode = 'wired', appliedEudKey = '';
+class TextEncoder { encode(s) { return {length: encodeURIComponent(s).replace(/%../g, 'x').length}; } }
 function setVal(id, v) { document.getElementById(id).value = v; }
 function setText(id, v) { document.getElementById(id).textContent = v; }
 function setChk(id, v) { document.getElementById(id).checked = v; }
@@ -211,8 +314,24 @@ function getChk(id) { return document.getElementById(id).checked; }
 ''')
         self.js.evaluate('populateForm(' + json.dumps({
             'lan_ap_ssid': 'prefix', 'ap_ssid': PAYLOAD + '-5cc2'}) + ')')
-        self.assertEqual(self.js.evaluate('elements["f-lan-ap-ssid"].textContent'), PAYLOAD + '-5cc2')
+        self.assertEqual(self.js.evaluate('elements["f-ap-broadcast"].textContent'), PAYLOAD + '-5cc2')
+        self.assertEqual(self.js.evaluate('elements["f-ap-broadcast"].innerHTML'), '')
         self.assertNotIn('lan_ap_ssid', json.loads(self.js.evaluate('JSON.stringify(readForm())')))
+        self.js.evaluate('setVal("f-lan-ap-ssid", "New");')
+        self.assertEqual(json.loads(self.js.evaluate('JSON.stringify(readForm())'))['lan_ap_ssid'], 'New')
+        self.assertIn('1-27 UTF-8 bytes', self.js.evaluate('eudStageError({lan_ap_ssid: "é".repeat(14)})'))
+
+        for mode in ('wireless', 'auto'):
+            with self.subTest(mode=mode):
+                self.js.evaluate('populateForm({}); setVal("f-eud", ' + json.dumps(mode) + ');')
+                self.js.evaluate('setVal("f-lan-ap-ssid", "Staged"); setVal("f-lan-ap-key", "goodpassword");')
+                self.assertIn('name first', self.js.evaluate('eudStageError(readForm())'))
+                self.js.evaluate('appliedEudSsid = "Current"; setVal("f-lan-ap-key", "short");')
+                self.assertIn('password', self.js.evaluate('eudStageError(readForm())'))
+                self.js.evaluate('setVal("f-lan-ap-key", "goodpassword");')
+                self.assertEqual(self.js.evaluate('eudStageError(readForm())'), '')
+                self.js.evaluate('appliedEudKey = "already-set"; setVal("f-lan-ap-key", "");')
+                self.assertEqual(self.js.evaluate('eudStageError(readForm())'), '')
 
     def test_server_rendered_identity_is_escaped(self):
         with patch.object(manage, 'get_my_hostname', return_value=PAYLOAD), \

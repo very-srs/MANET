@@ -38,6 +38,10 @@ class RadarFallbackTests(unittest.TestCase):
         self.sleep = patch.object(runtime.time, 'sleep', side_effect=self.advance)
         self.sleep.start()
         self.addCleanup(self.sleep.stop)
+        # No supplicant answers here. A real wpa_cli would advance the clock.
+        control = patch.object(runtime.dfs, 'supplicant_control', side_effect=OSError)
+        control.start()
+        self.addCleanup(control.stop)
 
     def advance(self, seconds):
         self.now += seconds
@@ -53,6 +57,24 @@ class RadarFallbackTests(unittest.TestCase):
             freq = 5200 if self.now >= self.lands_at else 5260
             return f'channel 52 ({freq} MHz)'
         return 'OK'
+
+    def test_mesh_block_precedes_hotspot_fence_and_cancels_start(self):
+        from manet_ap_mesh import ACTIVE_AP, Transition
+        marker = self.runner.run_dir / ACTIVE_AP
+        marker.parent.mkdir()
+        marker.write_text('manetap')
+        with patch.object(Transition, 'mesh_parent', return_value='mesh5'), \
+                patch.object(runtime, 'command', side_effect=self.command):
+            self.runner.vacate_dfs(self.plan)
+        self.assertEqual(self.calls[0][-1], 'block-tx')
+        self.assertEqual(self.calls[1:],
+                         [['ip', 'link', 'set', 'dev', 'manetap', 'down'],
+                          ['systemctl', '--no-block', 'stop', 'hostapd.service']])
+        self.calls.clear()
+        with patch.object(Transition, 'mesh_parent', return_value=''), \
+                patch.object(runtime, 'command', side_effect=self.command):
+            runtime.fence_mesh_hotspot('mesh5', self.runner.run_dir)
+        self.assertFalse(self.calls)
 
     def test_three_second_csa_keeps_mesh_bss_and_sae(self):
         self.pending()

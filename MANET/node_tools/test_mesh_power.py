@@ -142,6 +142,15 @@ class MeshPowerTests(unittest.TestCase):
         self.assertIn('phy0 also serves ap0', result.stderr)
         self.assertFalse([c for c in calls if 'set txpower' in c])
 
+    def test_mesh_power_still_applies_beside_hotspot(self):
+        self.radio('wlan1', 'phy1')
+        self.radio('manetap', 'phy1', type='AP')
+        self.roles_are(mesh='wlan1')
+        (self.roles / 'mesh_5_if').write_text('wlan1\n')
+        result, calls = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('iw phy phy1 set txpower fixed 3000', calls)
+
     def test_shared_phy_with_a_down_interface_is_allowed(self):
         self.radio('wlan0', 'phy0')
         self.radio('spare0', 'phy0', up=False)

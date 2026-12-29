@@ -10,8 +10,8 @@ acs_clock_ready() {
 load_mesh_roles() {
     local roles="${MANET_IFACE_STATE_DIR:-/var/lib}"
     local configs="${MANET_WPA_DIR:-/etc/wpa_supplicant}"
-    WPA_IFACE_2_4=$(cat "$roles/mesh_24_if" 2>/dev/null || true)
-    WPA_IFACE_5_0=$(cat "$roles/mesh_5_if" 2>/dev/null || true)
+    WPA_IFACE_2_4=$(active_mesh_role "$roles/mesh_24_if")
+    WPA_IFACE_5_0=$(active_mesh_role "$roles/mesh_5_if")
     is_builtin_wifi_uplink_iface "$WPA_IFACE_2_4" && WPA_IFACE_2_4=""
     is_builtin_wifi_uplink_iface "$WPA_IFACE_5_0" && WPA_IFACE_5_0=""
     WPA_CONF_2_4=""; WPA_CONF_5_0=""
@@ -40,8 +40,7 @@ acs_dfs_operating() {
     local roles="${MANET_IFACE_STATE_DIR:-/var/lib}"
     local configs="${MANET_WPA_DIR:-/etc/wpa_supplicant}"
     local iface='' freq
-    IFS= read -r iface 2>/dev/null < "$roles/mesh_5_if" ||
-        [ -n "$iface" ] || return 1
+    iface=$(active_mesh_role "$roles/mesh_5_if")
     [[ "$iface" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || return 1
     freq=$(get_current_freq "$configs/wpa_supplicant-$iface.conf")
     [[ "$freq" =~ ^5[0-9]{3}$ ]] || return 1

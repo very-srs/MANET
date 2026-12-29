@@ -65,10 +65,10 @@ class GatewayTourguideTests(halow.HaLowTourguideTests):
 class ParkedRadioTests(acs.AcsHarness):
     def setUp(self):
         super().setUp()
-        self.configure(2437, None)
-        # wlan1 was the 5 GHz mesh radio until the gateway gave it to the AP.
-        (self.roles / 'ap_interface').write_text('wlan1\n')
-        (self.roles / 'ap_mesh_band').write_text('5\n')
+        self.configure(2437, 5180)
+        self.marker = Path(self.env['MANET_ACS_RUN_DIR']) / 'manet-eud-ap/borrowed'
+        self.marker.parent.mkdir(parents=True, exist_ok=True)
+        self.marker.write_text('wlan1 5\n')
         self.parked = self.wpa / 'wpa_supplicant-wlan1.conf'
         self.parked.write_text('mesh_max_inactivity=10\nnetwork={\nfrequency=5180\n}\n')
         env = patch.dict(os.environ, self.env)
@@ -112,12 +112,12 @@ class ParkedRadioTests(acs.AcsHarness):
         self.assertIn('frequency=5180', self.parked.read_text())
 
     def test_radio_holding_its_mesh_role_is_not_treated_as_parked(self):
-        (self.roles / 'mesh_5_if').write_text('wlan1\n')
+        self.marker.unlink()
         self.assertIsNone(self.runner.parked())
 
-    def test_without_ap_role_nothing_is_parked(self):
-        (self.roles / 'ap_interface').unlink()
-        self.assertIsNone(self.runner.parked())
+    def test_borrowed_radio_is_excluded_from_live_acs(self):
+        self.assertNotIn('5', self.runner.interfaces())
+        self.assertIsNotNone(self.runner.parked())
 
 
 class ParkedRejoinTests(transitions.AgreementTests):
@@ -145,7 +145,8 @@ class ParkedRejoinTests(transitions.AgreementTests):
 
 class UnplugHookTests(unittest.TestCase):
     """networkd-dispatcher's off hook applies the same auto-mode rule."""
-    def unplug(self, conf, usb_uplink=False, usb_eud_carrier=None):
+    def unplug(self, conf, usb_uplink=False, usb_eud_carrier=None,
+               shared=False):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = self.root = Path(scratch.name)
@@ -156,6 +157,11 @@ class UnplugHookTests(unittest.TestCase):
         (root / 'sys/class/net/usb0/carrier').write_text('1\n')
         (root / 'var/run/upstream_iface').write_text('usb0\n' if usb_uplink else 'end0\n')
         (root / 'sys/class/net/br0').mkdir()
+        if shared:
+            port = root / 'sys/class/net/manetap'
+            port.mkdir()
+            (port / 'carrier').write_text('1')
+            (port / 'master').symlink_to('../br0')
         if usb_eud_carrier is not None:
             (root / 'sys/class/net/usb1').mkdir()
             (root / 'sys/class/net/usb1/carrier').write_text(usb_eud_carrier + '\n')
@@ -167,16 +173,28 @@ class UnplugHookTests(unittest.TestCase):
         source = (acs.TOOLS.parent / 'networkd-dispatcher/off').read_text()
         source = re.sub(r'/(?:etc|run|var|sys|usr/local/bin)/', lambda m: str(root) + m[0], source)
         stubs = """
-python3() { echo "python3 ${1##*/} ${*:2}"; }
+python3() { if [ "$2" = target ]; then echo wlan1; else echo "python3 ${1##*/} ${*:2}"; fi; }
 systemctl() { echo "systemctl $*"; }
 ip() { :; }; networkctl() { :; }; nft() { :; }; batctl() { :; }
 systemd-cat() { cat >/dev/null; }
 """
+        if shared:
+            stubs = stubs.replace('echo wlan1', 'echo manetap').replace(
+                'echo "systemctl $*"', 'if [ "$1" = is-enabled ]; then '
+                'echo masked; else echo "systemctl $*"; fi')
         result = subprocess.run(['bash', '-c', stubs + source], capture_output=True, text=True,
-                                timeout=20, env=dict(os.environ, IFACE='end0'))
+                                timeout=20, env=dict(os.environ, IFACE='end0',
+                                                 MANET_AP_ROLE_LOCK=str(root / 'var/run/ap-role.lock')))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((root / 'var/run/manet-uplink/mesh-gateway.state').exists(), usb_uplink)
         return result.stdout
+
+    def test_unplug_fallback_excludes_shared_ap_from_wired_ports(self):
+        out = self.unplug('eud=auto\nacs=y\n', usb_uplink=True, shared=True)
+        self.assertNotIn('manet_ap_mesh.py mesh', out)
+        self.assertIn('systemctl unmask hostapd.service', out)
+        self.assertIn('systemctl unmask dnsmasq.service', out)
+        self.assertNotIn('systemctl start hostapd.service', out)
 
     def test_acs_returns_ap_radio_to_mesh_when_no_uplink_remains(self):
         out = self.unplug('eud=auto\nacs=y\n')
@@ -213,6 +231,7 @@ class PrepareApGuardTests(transitions.Harness):
     """hostapd's ExecStartPre enforces the gateway-only AP rule."""
     def setUp(self):
         super().setUp()
+        self.meshing()
         self.state = self.root / 'run' / 'manet-uplink/mesh-gateway.state'
         self.state.parent.mkdir(exist_ok=True)
         env = patch.dict(os.environ, MANET_GATEWAY_STATE=str(self.state))
@@ -233,8 +252,11 @@ class PrepareApGuardTests(transitions.Harness):
     def test_gateway_may_serve_ap(self):
         self.auto('y')
         self.state.touch()
-        self.assertEqual(self.transition().prepare_ap()['mode'], 'ap')
-        self.assertEqual(self.read('mesh_5_if'), '')
+        self.radio.active.discard('hostapd.service')
+        self.assertEqual(self.transition().prepare_ap()['mode'], 'mesh-ap')
+        self.assertEqual(self.read('mesh_5_if'), IFACE)
+        self.assertFalse(self.transition().borrow_file.exists())
+        self.assertIn(IFACE, self.radio.bat)
 
     def test_demotion_during_lock_wait_is_seen(self):
         self.auto('y')
@@ -253,7 +275,7 @@ class PrepareApGuardTests(transitions.Harness):
 
     def test_static_auto_mode_is_unchanged(self):
         self.auto('n')
-        self.assertEqual(self.transition().prepare_ap()['mode'], 'ap')
+        self.assertEqual(self.transition().prepare_ap()['mode'], 'mesh-ap')
 
 
 def run_inherited_tests_once():

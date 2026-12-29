@@ -139,7 +139,8 @@ class RegistryQuotingTests(CoreHarness):
         payload = self.encode('--ap-ssid', ssid)
         snapshots = [subprocess.CompletedProcess([], 0, stdout=''),
                      subprocess.CompletedProcess(
-                         [], 0, stdout=f'{{ "{OWN}", "{payload}" }},\n')]
+                         [], 0, stdout=f'{{ "{OWN}", "{payload}" }},\n'),
+                     subprocess.CompletedProcess([], 0, stdout='')]
         with patch.dict(os.environ, self.env), patch.object(
                 manet_registry_builder.subprocess, 'run',
                 side_effect=snapshots):
@@ -170,7 +171,7 @@ class LimpConsensusTests(CoreHarness):
         state = self.root / 'limp.state'
         env = dict(self.env, MESH_REGISTRY_FILE=str(self.registry),
                    MANET_LIMP_STATE_FILE=str(state),
-                   MANET_ACS_LOCK_FILE=str(self.root / 'lock'))
+                   MANET_ACS_LOCK_FILE=str(self.root / 'lock'), MANET_TOOLS_DIR=str(TOOLS))
         rows = []
         for i, (age, vote) in enumerate([
                 ('999', 'true'), ('401', 'false'), ('400', 'true'),

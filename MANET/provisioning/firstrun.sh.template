@@ -12,6 +12,8 @@
 # log the output of this script to a file for debugging
 exec > >(tee /boot/firmware/firstrun.log) 2>&1
 set -x
+
+# >>> MANET MESH PKI <<<
 echo "=== firstrun.sh starting at $(date) ==="
 
 # disable the standard first boot interactive setup wizard
@@ -103,6 +105,64 @@ trap 'cleanup_apt_clock_override || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' 'Acquire::Check-Date "false";' > /etc/apt/apt.conf.d/99no-time-checks.conf || exit 1
 # End temporary APT clock setup.
+
+# BEGIN card root growth
+# An offline flash with OpenTAKServer puts the OTS bundle in a MANET_OTS
+# partition at the end of the card. Raspberry Pi OS cannot grow root over it
+# at first boot: its resize step stops at the overlap and boot carries on.
+# Grow root into the free space after it on every run, and over the partition
+# once OTS is installed from it. Elsewhere root already fills the card and
+# nothing changes.
+grow_root() {
+    local root part disk number start end limit other
+    root=$(findmnt -n -o SOURCE /) || return 1
+    part=${root#/dev/}
+    disk=$(lsblk -dno pkname "$root") || return 1
+    [ -n "$disk" ] && [ -r "/sys/class/block/$part/partition" ] || return 0
+    number=$(cat "/sys/class/block/$part/partition")
+    start=$(cat "/sys/class/block/$part/start")
+    end=$((start + $(cat "/sys/class/block/$part/size")))
+    limit=$(cat "/sys/block/$disk/size")
+    for other in /sys/block/"$disk"/"$disk"*/start; do
+        [ -r "$other" ] || continue
+        other=$(cat "$other")
+        if [ "$other" -gt "$start" ] && [ "$other" -lt "$limit" ]; then limit=$other; fi
+    done
+    # Ignore less than 1 MiB, which partition alignment can leave.
+    if [ $((limit - end)) -gt 2048 ]; then
+        echo "Growing $root into the free space after it..."
+        printf ',+\n' | sfdisk --no-reread --no-tell-kernel -N "$number" "/dev/$disk" || return 1
+        partx -u --nr "$number" "/dev/$disk" || return 1
+    fi
+    # Also finishes a growth a power cut interrupted.
+    resize2fs "$root"
+}
+
+# Delete the MANET_OTS partition on this card once OTS is installed from it,
+# and give its space to root. The installer prefers this partition over a
+# MANET_OTS USB drive, which is left alone. blkid -L names only one device,
+# so list them all.
+remove_ots_partition() {
+    local media= candidate root disk number
+    root=$(findmnt -n -o SOURCE /) || return 1
+    disk=$(lsblk -dno pkname "$root") || return 1
+    [ -n "$disk" ] || return 0
+    for candidate in $(blkid -c /dev/null -t LABEL=MANET_OTS -o device); do
+        if [ "$(lsblk -dno pkname "$candidate")" = "$disk" ]; then media=$candidate; fi
+    done
+    [ -n "$media" ] || return 0
+    number=$(cat "/sys/class/block/${media#/dev/}/partition") || return 1
+    echo "Removing the MANET_OTS partition $media..."
+    sync || return 1
+    sfdisk --no-reread --no-tell-kernel --delete "/dev/$disk" "$number" || return 1
+    partx -d --nr "$number" "/dev/$disk" || return 1
+    grow_root
+}
+# END card root growth
+grow_root || echo 'WARNING: could not grow the root filesystem. Setup may run out of space.'
+
+# Finish package configuration if an earlier run was interrupted.
+DEBIAN_FRONTEND=noninteractive dpkg --configure -a || exit 1
 
 # This is where the wifi regulatory country is set
 REG="__REGULATORY_DOMAIN__"
@@ -1029,24 +1089,6 @@ fi
 
 chmod +x /usr/local/bin/*
 
-echo "Setting radio-setup.sh to run at next reboot"
-#set up the second provisioning script to run at boot
-cat << EOF > /etc/systemd/system/radio-setup-run-once.service
-[Unit]
-Description=Run radio setup script once after reboot
-After=multi-user.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/radio-setup.sh
-ExecStartPre=/bin/sleep 10
-RemainAfterExit=no
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl enable radio-setup-run-once.service
-
 
 echo "Disabling network manager"
 systemctl stop dhcpcd
@@ -1066,6 +1108,7 @@ systemctl enable manet-wifi-uplink.service || exit 1
 
 #write out the config selections for future use
 { set +x; } 2>/dev/null   # secrets follow: keep them out of the trace log
+install -m 0600 /dev/null /etc/mesh.conf || exit 1
 echo "mesh_key=__MESH_SAE_KEY__" > /etc/mesh.conf
 echo "ssh_user=__RADIO_USER__" >> /etc/mesh.conf
 echo "mesh_ssid=__MESH_SSID__" >> /etc/mesh.conf
@@ -1106,22 +1149,25 @@ set -x
 # re-runs this selector before every start, so later acs changes follow.
 /usr/local/bin/node-manager-select.sh
 
+# The optional OTS payload comes from a MANET_OTS partition the flasher put on
+# this card, or a MANET_OTS USB drive. The partition is deleted only after a
+# successful install, so without it an installed OTS is complete.
+if [ -s /etc/manet/tak-pki/ots-host ]; then
+    if [ ! -x /usr/local/share/manet/ots/install.sh ]; then
+        echo 'OpenTAKServer installation pending. This MANET install archive lacks the OTS installer.'
+    elif [ -z "$(blkid -L MANET_OTS)" ] && [ -f /var/lib/manet-ots/compose.env ]; then
+        echo 'OpenTAKServer is already installed.'
+    elif /usr/local/share/manet/ots/install.sh --usb; then
+        remove_ots_partition || echo 'WARNING: could not remove the MANET_OTS partition from this card.'
+    else
+        echo 'OpenTAKServer installation pending. Check the MANET_OTS drive and rerun /usr/local/share/manet/ots/install.sh --usb.'
+    fi
+fi
+
 
 # Restore normal APT date checks before completing this phase.
 cleanup_apt_clock_override || exit 1
 trap - EXIT HUP INT TERM
-
-# Disable the current script so it won't run again at next boot
-systemctl disable mesh-provision
-
-# A failed run retries from the card's copies of the install package and
-# offline bundle. They go only once the disable above is on disk, so a power
-# cut cannot leave a retry without them.
-sync
-rm -f "/boot/firmware/${MANET_INSTALL_URL##*/}" "/boot/${MANET_INSTALL_URL##*/}"
-offline_name="${MANET_INSTALL_URL##*/}"
-offline_name="${offline_name%-install.tar.gz}-offline.tar"
-rm -f "/boot/firmware/$offline_name" "/boot/$offline_name"
 
 # Write HaLow/SPI config.txt entries now so they take effect on the next
 # (provisioning) reboot.  radio-setup runs on that boot and will find the
@@ -1197,6 +1243,35 @@ if [ "__HARDWARE_MODEL__" = "rpi4" ]; then
         sed -i -E 's/(^| )console=(serial0|ttyAMA0|ttyS0)(,[^ ]*)?( |$)/\1/g' "$_cmdline"
     done
 fi
+
+# Flush the boot settings before handing off to radio setup.
+sync || exit 1
+# Enable radio setup before disabling this stage. If a power cut leaves
+# both enabled, the ordering below makes radio setup wait for this rerun.
+echo "Setting radio-setup.sh to run at next reboot"
+cat << EOF > /etc/systemd/system/radio-setup-run-once.service
+[Unit]
+Description=Run radio setup script once after reboot
+After=multi-user.target mesh-provision.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/radio-setup.sh
+ExecStartPre=/bin/sleep 10
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl enable radio-setup-run-once.service || exit 1
+systemctl disable mesh-provision || exit 1
+
+# Keep the files needed for a retry until the disable is on disk.
+sync || exit 1
+rm -f "/boot/firmware/${MANET_INSTALL_URL##*/}" "/boot/${MANET_INSTALL_URL##*/}"
+offline_name="${MANET_INSTALL_URL##*/}"
+offline_name="${offline_name%-install.tar.gz}-offline.tar"
+rm -f "/boot/firmware/$offline_name" "/boot/$offline_name"
 
 echo "=== Provisioning complete at $(date) ==="
 echo "=== Rebooting to apply changes ==="

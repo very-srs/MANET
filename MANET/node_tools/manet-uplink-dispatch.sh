@@ -518,27 +518,25 @@ eud_mode() {
     awk -F= '$1 == "eud" {print $2; exit}' /etc/mesh.conf 2>/dev/null || true
 }
 
-# Start hostapd before its DHCP and power helpers, with $1 used in errors.
+# Start hostapd before its DHCP and power helpers.
 start_ap_services() (
-    local ap_iface="$1"   # for the log only
+    local ap_iface
     # Scan, client following and AP-to-mesh transitions own this same lock.
     # Skip this pass if busy; never queue a start behind their stop/start.
     exec 202>"${MANET_AP_ROLE_LOCK:-/run/manet-ap-role.lock}"
     flock -n 202 || return 0
-    # The shared AP can start only after its station associates and the
-    # follower writes a verified channel. The role lock alone cannot prove it.
-    if [ "$ap_iface" = manetap ] && ! systemctl is-active --quiet hostapd.service 2>/dev/null; then
-        return 0
-    fi
+    ap_iface=$(python3 "$AP_MESH_HELPER" target) || return 1
+    [ -n "$ap_iface" ] || return 0
+    # Debian ships hostapd masked. The follower's start fails until this pass.
     unmask_if_masked dnsmasq.service
-    enable_if_disabled hostapd.service
-    # Synchronous, so a start cannot stay queued past this pass and race the
-    # next mesh return. hostapd's ExecStartPre (prepare-ap) bounds its wait for
-    # the channel lock, and systemd bounds the start as a whole.
-    if ! systemctl is-active --quiet hostapd.service 2>/dev/null &&
-            ! systemctl start hostapd.service 2>/dev/null; then
-        log "hostapd start failed on $ap_iface; retrying next reconcile"
-        return 1
+    unmask_if_masked hostapd.service
+    if ! systemctl is-active --quiet hostapd.service 2>/dev/null; then
+        # Only the follower may start a shared AP on a verified channel.
+        [ "$ap_iface" != manetap ] || return 0
+        if ! systemctl start hostapd.service 2>/dev/null; then
+            log "hostapd start failed on $ap_iface; retrying next reconcile"
+            return 1
+        fi
     fi
     enable_if_disabled dnsmasq.service
     start_if_inactive dnsmasq.service
@@ -585,16 +583,19 @@ return_ap_radio_to_mesh() {
     rm -f "$err"
 }
 
-# Apply mesh.conf EUD policy using the saved AP candidate and live port roles.
-ensure_eud_services() {
-    local mode ap_iface=""
+# Apply mesh.conf EUD policy using live gateway and port roles.
+ensure_eud_services() (
+    # Setup replaces the role inventory and mesh configuration as a unit.
+    if [ "${MANET_EUD_SETUP_READY:-0}" != 1 ]; then
+        exec 203>"${MANET_RADIO_SETUP_LOCK:-/run/lock/manet-radio-setup.lock}" || return 0
+        flock -sn 203 || return 0
+    fi
+    local mode
     mode=$(eud_mode)
-    [ -f /var/lib/ap_interface ] && ap_iface=$(cat /var/lib/ap_interface)
-    [ -n "$ap_iface" ] || return 0
 
     case "$mode" in
         wireless)
-            start_ap_services "$ap_iface" || true
+            start_ap_services || true
             ;;
         auto)
             # A wired EUD takes over the EUD role: the radio belongs in the
@@ -603,14 +604,14 @@ ensure_eud_services() {
             if wired_eud_active || ! auto_eud_ap_wanted; then
                 return_ap_radio_to_mesh
             else
-                start_ap_services "$ap_iface" || true
+                start_ap_services || true
             fi
             ;;
         wired)
             return_ap_radio_to_mesh
             ;;
     esac
-}
+)
 
 # Queue the bounded measurement in its own systemd cgroup, without our locks.
 queue_uplink_measurement() {

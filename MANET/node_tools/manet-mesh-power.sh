@@ -1,11 +1,13 @@
 #!/bin/bash
 # Request 30 dBm on Wi-Fi and HaLow mesh radios. Firmware and hardware apply
 # their own limits. Driver readback is not an RF measurement, and a lower
-# reported value is not an error. The EUD AP keeps its own low power.
+# reported value is not an error. A shared hotspot follows mesh power.
 # Hold the manet_ap_mesh.py channel lock while reading roles and types so
-# the radio cannot become an AP before the request. Reject PHYs with another
-# active interface, matching manet_ap_mesh's PHY power writer.
+# the radio cannot become an AP before the request. Only the shared hotspot may
+# be active alongside the mesh.
 # Never reload drivers: live reload can wedge the USB HaLow card.
+
+. "${MANET_TOOLS_DIR:-$(dirname "${BASH_SOURCE[0]}")}/manet-common.sh" || exit 1
 
 ROLES_DIR="${MANET_IFACE_STATE_DIR:-/var/lib}"
 SYS_NET="${MANET_SYS_NET:-/sys/class/net}"
@@ -39,7 +41,7 @@ flock -w "$LOCK_WAIT" 9 || { echo "ERROR: mesh radio power: radio transition bus
 ifaces=()
 for role in mesh_if halow_if; do
     [ -f "$ROLES_DIR/$role" ] || continue
-    for iface in $(cat "$ROLES_DIR/$role"); do
+    for iface in $(active_mesh_role "$ROLES_DIR/$role"); do
         if ! [[ "$iface" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
             printf '%s\n' \
                 "ERROR: mesh radio power: invalid interface name in $role" >&2
@@ -71,6 +73,9 @@ for iface in "${ifaces[@]}"; do
     for other in "$SYS_NET"/*; do
         name=${other##*/}
         [ "$name" != "$iface" ] || continue
+        if [ "$name" = manetap ] && [ "$iface" = "$(cat "$ROLES_DIR/mesh_5_if" 2>/dev/null)" ]; then
+            continue
+        fi
         [ "$(cat "$other/phy80211/name" 2>/dev/null)" = "$phy" ] || continue
         # IFF_UP is bit 0. Unreadable flags count as up, blocking the write.
         flags=$(cat "$other/flags" 2>/dev/null || echo 0x1)

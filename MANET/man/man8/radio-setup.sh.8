@@ -21,7 +21,7 @@ or to retry incomplete provisioning.
 Only one setup run proceeds at a time.
 Failed steps are recorded; a run with recorded failures leaves the node
 marked incomplete.
-After successful setup, staged operator scripts run in a separate service.
+After successful setup, staged user scripts run in a separate service.
 .Pp
 If repository DNS is unavailable, setup makes one bounded uplink qualification
 attempt before retrying DNS and installing packages.
@@ -40,7 +40,7 @@ Failed setup steps.
 .It Pa /var/lib/radio-setup.done
 Successful completion marker.
 .It Pa /var/lib/mesh_if , /var/lib/halow_if , /var/lib/ap_interface
-Assigned radio roles.
+Assigned mesh roles and, when present, the dedicated non-mesh access-point interface.
 .El
 .Sh EXIT STATUS
 Exits 0 after success, when another setup run holds the lock, or when a

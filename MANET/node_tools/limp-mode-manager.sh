@@ -2,6 +2,8 @@
 # Limp Mode Manager
 # Manages limp mode entry/exit based on mesh consensus
 
+. "${MANET_TOOLS_DIR:-$(dirname "${BASH_SOURCE[0]}")}/manet-common.sh" || exit 1
+
 REGISTRY_STATE_FILE="${MESH_REGISTRY_FILE:-/var/run/mesh_node_registry}"
 LIMP_STATE_FILE="${MANET_LIMP_STATE_FILE:-/var/run/mesh_limp_mode.state}"
 LIMP_MODE_MIN_DURATION=300 #five minutes
@@ -17,8 +19,8 @@ log() {
 # Skip this pass if a channel or radio-role transition holds the shared lock.
 exec 8>"${MANET_ACS_LOCK_FILE:-/run/channel-election.lock}"
 flock -n 8 || exit 0
-mesh_iface_24="$(cat /var/lib/mesh_24_if 2>/dev/null || true)"
-mesh_iface_5="$(cat /var/lib/mesh_5_if 2>/dev/null || true)"
+mesh_iface_24="$(active_mesh_role /var/lib/mesh_24_if)"
+mesh_iface_5="$(active_mesh_role /var/lib/mesh_5_if)"
 
 [ ! -f "$REGISTRY_STATE_FILE" ] && exit 0
 

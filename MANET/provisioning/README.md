@@ -10,7 +10,7 @@ For a step-by-step walkthrough, see [Flash a radio](https://very-srs.github.io/M
 There are two phases. First you flash a card on your own computer, by running
 **`flash-a-radio.sh`** on Linux or double-clicking **`Flash a Radio.cmd`** on
 Windows (`windows.ps1` is still there if you prefer the console). That walks you
-through picking the hardware, loading or creating a configuration, and writing
+through choosing a new or existing mesh, picking the hardware, and writing
 the image. Your mesh settings are baked into the image as it is written.
 
 Then you put the card in the node, connect Ethernet, and power it on. A service
@@ -57,8 +57,8 @@ Every page, with a screenshot of each: [Windows: step by step](#windows-step-by-
 The launcher downloads the supporting files and offers to install required tools.
 
 The launcher creates a **`MANET Flasher`** folder beside a standalone copy.
-Your settings (`.mesh-configs`) and setup scripts (`additional-scripts`) stay
-there. Each run downloads and verifies the selected release's setup scripts
+Your tool settings (`.mesh-configs`) and setup scripts (`additional-scripts`) stay
+there. Mesh profiles live on the flashing computer in the location below. Each run downloads and verifies the selected release's setup scripts
 into a temporary directory, then removes that directory when the window closes.
 A failed download stops the launcher before a card is written.
 
@@ -78,7 +78,7 @@ goes on the card either way, and settings saved in one are read by the other and
 `flash-a-radio.sh`.
 
 If you would rather use the console, run `windows.ps1` from an elevated PowerShell. It
-behaves exactly as it always has.
+behaves exactly with the same mesh profile choices.
 
 ### Required tools (Linux host)
 
@@ -89,7 +89,7 @@ behaves exactly as it always has.
 | `losetup` | Mounting Armbian image for Rock 3A | included in `util-linux` |
 | `xz` | Decompressing downloaded Armbian images | `sudo apt install xz-utils` |
 | `bc` | Network CIDR calculations | `sudo apt install bc` |
-| `openssl` | Generating SAE keys | usually pre-installed |
+| `openssl` | Generating keys and issuing radio certificates | usually pre-installed |
 
 > **CM4 on Linux:** `rpi-imager` and `rpiboot` are both required.
 
@@ -144,12 +144,47 @@ for it.
 
 Download just `Flash a Radio.cmd` on Windows or `flash-a-radio.sh` on Linux.
 The launcher downloads the selected release's complete flasher bundle. Linux
-requires Python 3 and curl; Windows uses its included PowerShell 5.1.
+requires Python 3, curl and OpenSSL. Windows uses PowerShell 5.1 with
+.NET Framework 4.7.2 or later.
 
 The bundle contains `linux-flasher.sh`, the Windows GUI and console engine,
 both first-boot templates, and the release helper. Your own `additional-scripts/`
 folder stays beside the launcher and is embedded into the image as before.
 See [Additional setup scripts](additional-scripts/README.md).
+
+### New and existing meshes
+
+Choose **Set up a new mesh** for a new network. Name the mesh, enter its
+settings, and set a unique CA passphrase of at least 12 characters. The flasher creates
+a profile directory containing the saved settings, a public root certificate,
+and the encrypted root signing key. Back up the whole directory and store the
+password separately.
+
+Choose **Provision a radio on an existing mesh** to reuse its settings and
+root. Unlock the root with its CA password. Every flash gets a new radio
+identity and its own intermediate signing key. You can move a complete mesh
+profile to another flashing computer. A legacy settings file can be imported
+when you are setting up the mesh's first CA. If a CA already exists, restore
+its complete profile.
+
+Profiles live in `${XDG_CONFIG_HOME:-$HOME/.config}/manet/meshes` on Linux
+and `%LOCALAPPDATA%\MANET\meshes` on Windows. The flashers generate and issue
+certificates on that computer, including when using a downloaded offline kit.
+On Windows they use the operating system's .NET cryptography.
+
+The card receives the public root and that radio's intermediate and key.
+Keep the card under your control while preparing and booting it. First boot
+installs the credentials in `/etc/manet/tak-pki` and removes the embedded copy
+from the first-boot script.
+
+### OpenTAKServer for the mesh
+
+Enable OpenTAKServer in the mesh profile to install it on every radio flashed
+with those settings. Enter the OTS payload digest once. Radios use the shared
+name `tak.mesh.local`. Use the separate `MANET_OTS` USB drive at each radio's
+first boot. This works with the offline flash kit. After provisioning, open
+**Node Config** in the chosen radio's web admin page and start OpenTAKServer
+there. [Prepare the payload and start the host](../share/manet/ots/README.md)
 
 ### Stable and development installs
 
@@ -241,8 +276,8 @@ there and downloads only what is missing or damaged.
 On the computer without internet, run the launcher from the kit folder:
 `bash flash-a-radio.sh` on Linux, or double-click `Flash-a-Radio.cmd` on
 Windows. It finds `MANET-OFFLINE-KIT.txt` beside it, uses only the files in the
-kit, and writes offline cards. Saved settings are kept in a folder inside the
-kit.
+kit, and writes offline cards. Mesh profiles stay in the flashing computer’s
+local profile directory.
 
 Offline setup needs Raspberry Pi Imager 1.9 or later on that computer, and
 `rpiboot` for a CM4. When the Linux flasher finds no imager that new, it
@@ -376,31 +411,11 @@ from the internet: choose **Run**. Then answer **Yes** when Windows asks for
 Administrator, which writing to a card requires.
 
 On the first run it makes a `MANET Flasher` folder beside itself, moves in, and downloads
-what it needs. From then on run it from that folder. Your saved settings
-(`.mesh-configs`) and your own setup scripts (`additional-scripts`) live there too, and
-the window has an **Open settings and setup scripts folder** link along its
-bottom edge. Hover over it to see the path.
+what it needs. From then on run it from that folder. Tool settings and your
+own setup scripts stay there. Mesh profiles are stored on this computer as described
+under [New and existing meshes](#new-and-existing-meshes).
 
-#### 1. Pick the board
-
-![Choosing the board](../../docs/images/provisioning/flasher-1-board.png)
-
-Choose **Compute Module 4** for the current reference build. The board type may differ
-from node to node. The mesh settings on the later pages may not.
-
-#### 2. Let it check this computer
-
-![The prerequisites page with both tools found](../../docs/images/provisioning/flasher-2-prerequisites.png)
-
-`rpi-imager` writes the card, and `rpiboot` makes a CM4's eMMC appear as a disk. Anything
-missing has an **Install it** button that downloads and runs the official installer, so
-there is nothing to go and find yourself. If a tool is already on this computer somewhere
-unusual, **I have it...** lets you point at it once and the answer is remembered.
-
-Nothing is downloaded until you ask for it, and **Next** stays greyed out until what is
-needed is present.
-
-#### 3. Enter the mesh settings
+#### 1. Choose the mesh
 
 The settings page separates **SSH login** (editable username and password)
 from **Web interface admin password**. The SSH username defaults to `radio`,
@@ -411,17 +426,32 @@ the window or scroll the page. **Save settings as** stays in the footer.
 Every node on one mesh needs the same **mesh name** and **mesh password** or they will not
 see each other. **Generate** makes a strong one for you.
 
-Save the settings under a name with the **Save** button, then load that same name for
-every other card. Saved settings are shared with `flash-a-radio.sh`, so a mesh can be built from a
-mix of Windows and Linux machines.
-
-**New configuration** restores the form defaults. Loading or creating a
-configuration asks before replacing edited settings. **Next** offers to save
-unsaved changes, continue without saving, or keep editing. Invalid settings
-are marked beside their fields.
+Choose **New mesh** to create a profile with a new CA. For each later card,
+choose the profile and click **Select mesh**. If you edit a loaded profile,
+**Next** offers to save the changes, use them for this flash only, or keep
+editing. Invalid settings are marked beside their fields.
 
 The **Network CIDR** field accepts notation such as `10.30.2.0/24`, not an address span such as `192.168.10.1-80`. It shows how many radios and EUDs fit as you type. What
 each setting means is under [SETUP OPTIONS](#setup-options).
+
+#### 2. Pick the board
+
+![Choosing the board](../../docs/images/provisioning/flasher-1-board.png)
+
+Choose **Compute Module 4** for the current reference build. The board type may differ
+from node to node.
+
+#### 3. Let it check this computer
+
+![The prerequisites page with both tools found](../../docs/images/provisioning/flasher-2-prerequisites.png)
+
+`rpi-imager` writes the card, and `rpiboot` makes a CM4's eMMC appear as a disk. Anything
+missing has an **Install it** button that downloads and runs the official installer, so
+there is nothing to go and find yourself. If a tool is already on this computer somewhere
+unusual, **I have it...** lets you point at it once and the answer is remembered.
+
+Nothing is downloaded until you ask for it, and **Next** stays greyed out until what is
+needed is present.
 
 #### 4. Review your own setup scripts
 
@@ -538,16 +568,12 @@ everything on that disk is erased.
 ![The final confirmation prompt](../../docs/images/provisioning/06-final-confirmation.png)
 
 The script will:
-1. Ask you to select your hardware platform (Rock 3A, Pi 5, Pi 4B, or CM4. **Select CM4 for the current reference build**)
-2. Offer to load a saved configuration or create a new one
+1. Ask whether you are setting up a new mesh or provisioning a radio on an existing mesh
+2. Ask you to select your hardware platform. Choose **CM4** for the current reference build.
 3. Acquire the OS image (download automatically or use a local file)
 4. Ask you to select the target device
 5. Show a final confirmation before writing: **all data on the target will be erased**
 6. Flash and configure the image
-
-> **Saved configs:** Configurations are saved to a `.mesh-configs/` directory so nodes can
-> be reflashed with the same settings quickly. The window and `flash-a-radio.sh` read the same
-> files.
 
 > **CM4 on Linux:** When you select CM4, the script prompts you to connect the module in
 > USB-boot mode, then runs `rpiboot` automatically and detects the newly mounted eMMC

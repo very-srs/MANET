@@ -44,10 +44,11 @@ fi
 EUD_MODE=${EUD_MODE:-"none"}
 
 # Calculate service VIPs from ipv4_network: same formula as election scripts
-# MTX VIP = HostMin+1, Mumble VIP = HostMin+2
+# MTX VIP = HostMin+1, Mumble VIP = HostMin+2, TAK VIP = HostMin+3
 MTX_VIP=""
 MUMBLE_VIP=""
-# Set MTX_VIP and MUMBLE_VIP from IPV4_NETWORK when ipcalc succeeds.
+TAK_VIP=""
+# Set the service VIPs from IPV4_NETWORK when ipcalc succeeds.
 _calc_service_vips() {
     local calc host_min
     calc=$(manet-ipcalc.sh "$IPV4_NETWORK" 2>/dev/null) || return 0
@@ -55,6 +56,7 @@ _calc_service_vips() {
     [ -n "$host_min" ] || return 0
     MTX_VIP="${host_min%.*}.$((${host_min##*.} + 1))"
     MUMBLE_VIP="${host_min%.*}.$((${host_min##*.} + 2))"
+    TAK_VIP="${host_min%.*}.$((${host_min##*.} + 3))"
 }
 _calc_service_vips
 
@@ -687,10 +689,11 @@ valid_eud_gateway() {
         [ "$address_int" -gt 0 ] && [ "$start_int" -lt 3758096384 ] &&
         [ "$((address_int >> 24))" -ne 127 ] &&
         [ "$start_int" -eq "$((address_int + 1))" ] &&
-        [ "$address" != "$MTX_VIP" ] && [ "$address" != "$MUMBLE_VIP" ]
+        [ "$address" != "$MTX_VIP" ] && [ "$address" != "$MUMBLE_VIP" ] && [ "$address" != "${TAK_VIP:-}" ]
 }
 
-# Publish gateway $1 for pool start $2 as manet.local, or withdraw it.
+# Publish the EUD gateway as manet.local and the reserved TAK address.
+# Withdraw both records when the gateway allocation is no longer valid.
 # Retain a failed reload's marker for the next pass while Avahi is active.
 update_avahi_host() {
     local address="${1:-}" start="${2:-}"
@@ -702,12 +705,17 @@ update_avahi_host() {
     temporary=$(mktemp "${hosts}.XXXXXX") || return 1
     source="$hosts"
     [ -f "$source" ] || source=/dev/null
-    # Preserve operator entries and comments. Replace only the management name.
-    if ! awk -v address="$address" '
+    # Keep entries added by hand and replace only the names managed by this radio.
+    if ! awk -v address="$address" -v tak="${TAK_VIP:-}" '
         { name=tolower($2); sub(/\.$/, "", name) }
-        $1 !~ /^#/ && name == "manet.local" { next }
+        $1 !~ /^#/ && (name == "manet.local" || name == "tak.mesh.local") { next }
         { print }
-        END { if (address != "") print address " manet.local" }
+        END {
+            if (address != "") {
+                print address " manet.local"
+                if (tak != "") print tak " tak.mesh.local"
+            }
+        }
     ' "$source" > "$temporary"; then
         rm -f "$temporary"
         return 1
@@ -741,6 +749,7 @@ configure_dnsmasq() {
     local old_primary=""
     local _MUMBLE_VIP_LINE=""
     local _MTX_VIP_LINE=""
+    local _TAK_VIP_LINE=""
     local temporary
     if ! valid_eud_gateway "$br0_secondary" "$dhcp_start"; then
         update_avahi_host "" || return 1
@@ -749,6 +758,7 @@ configure_dnsmasq() {
     fi
     [ -n "$MUMBLE_VIP" ] && _MUMBLE_VIP_LINE="address=/mumble.local/$MUMBLE_VIP"
     [ -n "$MTX_VIP" ]    && _MTX_VIP_LINE="address=/mtx.local/$MTX_VIP"
+    [ -n "${TAK_VIP:-}" ] && _TAK_VIP_LINE="address=/tak.mesh.local/$TAK_VIP"
 
     if [ -f /etc/dnsmasq.d/mesh-eud.conf ]; then
         old_gateway=$(awk -F, '$1 == "dhcp-option=3" {print $2; exit}' /etc/dnsmasq.d/mesh-eud.conf)
@@ -784,6 +794,7 @@ address=/manet.local/$br0_secondary
 # Service VIPs: stable across the mesh regardless of which node is leader
 ${_MUMBLE_VIP_LINE}
 ${_MTX_VIP_LINE}
+${_TAK_VIP_LINE}
 
 # Follow DHCP/RA DNS changes without restarting DHCP or discarding leases.
 # This is resolved's upstream list, never its localhost stub (no DNS loop).
@@ -983,6 +994,9 @@ case $IPV4_STATE in
             
             # Configure dnsmasq
             configure_dnsmasq "$BR0_PRIMARY" "$BR0_SECONDARY" "$DHCP_START" "$DHCP_END" || exit 1
+            # Limit the web UI to the new pool now, not on the next pass.
+            [ -x /usr/local/bin/manet-ui-firewall.sh ] && \
+                /usr/local/bin/manet-ui-firewall.sh >/dev/null 2>&1 || true
 
             log "Successfully claimed chunk ${PROPOSED_CHUNK}"
             
@@ -1051,7 +1065,7 @@ case $IPV4_STATE in
                     NEEDS_DNSMASQ_UPDATE=true
                 elif ! grep -Fxq "address=/manet.local/$BR0_SECONDARY" "$DNSMASQ_CONF"; then
                     NEEDS_DNSMASQ_UPDATE=true
-                elif grep '^address=/' "$DNSMASQ_CONF" | grep -Evq '^address=/(manet|mumble|mtx)\.local/'; then
+                elif grep '^address=/' "$DNSMASQ_CONF" | grep -Evq '^address=/((manet|mumble|mtx)\.local|tak\.mesh\.local)/'; then
                     NEEDS_DNSMASQ_UPDATE=true
                 elif ! grep -Fxq 'bind-dynamic' "$DNSMASQ_CONF" || grep -q '^bind-interfaces' "$DNSMASQ_CONF"; then
                     NEEDS_DNSMASQ_UPDATE=true
@@ -1066,6 +1080,8 @@ case $IPV4_STATE in
                 elif [ -n "$MUMBLE_VIP" ] && ! grep -Fxq "address=/mumble.local/$MUMBLE_VIP" "$DNSMASQ_CONF"; then
                     NEEDS_DNSMASQ_UPDATE=true
                 elif [ -n "$MTX_VIP" ] && ! grep -Fxq "address=/mtx.local/$MTX_VIP" "$DNSMASQ_CONF"; then
+                    NEEDS_DNSMASQ_UPDATE=true
+                elif [ -n "$TAK_VIP" ] && ! grep -Fxq "address=/tak.mesh.local/$TAK_VIP" "$DNSMASQ_CONF"; then
                     NEEDS_DNSMASQ_UPDATE=true
                 fi
 

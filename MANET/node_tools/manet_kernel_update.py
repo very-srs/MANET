@@ -453,9 +453,11 @@ class KernelTrial:
                     continue
                 identity = ':'.join((device / key).read_text().strip().lower().removeprefix('0x')
                                     for key in keys)
-                if bus == 'pci' and identity in ('14c3:7915', '14c3:7916'):
+                # mt7915/pci.c binds the primary functions to mt7915e.
+                # 7916 and 790a are auxiliary HIFs without their own PHYs.
+                if bus == 'pci' and identity in ('14c3:7915', '14c3:7906'):
                     driver, module = 'mt7915e', 'mt7915e'
-                    phys = 2 if identity == '14c3:7916' else 1
+                    phys = 2 if identity == '14c3:7906' else 1
                 elif bus == 'usb' and identity == '325b:8100':
                     driver, module, phys = 'morse_usb', 'morse', 1
                 else:
@@ -630,6 +632,13 @@ class KernelTrial:
             target = self.target(name, info)
             self.make_parent(target)
             self.write(target, source=directory / PREFIX / name)
+        # The Wi-Fi rules are read once at boot, so the trial has to find them.
+        rules = directory / 'usr/local/share/manet/release/regulatory.db'
+        if rules.is_file():
+            for name in ('root/regulatory.db', 'usr/lib/firmware/regulatory.db'):
+                target = self.u.destination(name)
+                self.make_parent(target)
+                self.write(target, source=rules)
         self.run(['depmod', '-b', self.root, manifest['release']], timeout=600)
         self.persist_modules(manifest['release'])
         for name, item in manifest['files'].items():

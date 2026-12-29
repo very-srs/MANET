@@ -16,12 +16,31 @@ import argparse
 import json
 
 import NodeInfo_pb2
+from manet_radio_wipe import ORDER_LIMIT
+from mesh_config import valid_value
 from manet_ids import bytes_to_mac, bytes_to_syncthing_id, int_to_ipv4
 
 
 def shell_quote(value):
     """Single-quote for `eval`/source safety: ' -> '\\''."""
     return str(value).replace("'", "'\\''")
+
+
+def wipe_fields(telemetry):
+    """Expose bounded, structurally valid wipe entries as space-delimited hex."""
+    return {name: ' '.join([entry.hex() for entry in values if len(entry) == 48][:ORDER_LIMIT])
+            for name, values in (('RADIO_WIPE', telemetry.radio_wipe),
+                                 ('RADIO_WIPED', telemetry.radio_wiped))}
+
+
+def decode_wipe_receipt(raw):
+    """Read the dedicated wipe receipt without treating it as regular telemetry."""
+    telemetry = NodeInfo_pb2.NodeTelemetry.FromString(raw)
+    fields = wipe_fields(telemetry)
+    order, receipt = fields['RADIO_WIPE'], fields['RADIO_WIPED']
+    if len(order) == len(receipt) == 96 and order[:32] == receipt[:32]:
+        return fields
+    return {}
 
 
 def emit(key, value):
@@ -50,6 +69,8 @@ def decode_identity(raw, node_mac, emit=emit, emit_raw=emit_raw):
     emit_raw('IPV4_CHUNK', ident.ipv4_chunk)
     emit_raw('IPV4_CHUNK_SIZE', ident.ipv4_chunk_size)
     emit('SYNCTHING_ID', bytes_to_syncthing_id(ident.syncthing_id))
+    if len(ident.radio_cert_fp) == 16:
+        emit('RADIO_CERT_FP', ident.radio_cert_fp.hex())
 
 
 def decode_telemetry(raw, emit=emit, emit_raw=emit_raw):
@@ -82,7 +103,7 @@ def decode_telemetry(raw, emit=emit, emit_raw=emit_raw):
         emit('GPS_LATITUDE', '')
         emit('GPS_LONGITUDE', '')
         emit('GPS_ALTITUDE', '')
-    emit('ATAK_USER', t.atak_user)
+    emit('DEVICE_NAME', t.device_name)
 
     # Kept as strings: every consumer compares these against frequencies read
     # from wpa_supplicant configs, which are text.
@@ -108,6 +129,15 @@ def decode_telemetry(raw, emit=emit, emit_raw=emit_raw):
     emit('EUD_MODE', {0: 'wired', 1: 'wireless', 2: 'auto'}.get(t.eud_mode, 'wired'))
     emit('AP_SSID', t.ap_ssid)
     emit_raw('EUD_COUNT', t.eud_count)
+    if len(t.eud_ssid_tag) == 32 and (
+            valid_value('lan_ap_ssid', t.eud_ssid_base)[0]
+            or (not t.eud_ssid_base and t.eud_ssid_epoch == 0)):
+        emit('EUD_SSID_BASE', t.eud_ssid_base)
+        emit_raw('EUD_SSID_EPOCH', t.eud_ssid_epoch)
+        emit('EUD_SSID_TAG', t.eud_ssid_tag.hex())
+    for key, value in wipe_fields(t).items():
+        if value:
+            emit(key, value)
 
     report = {'results': [
         # Preserve measurement presence, including energy-only observations.

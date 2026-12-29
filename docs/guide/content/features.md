@@ -16,6 +16,7 @@ Your radio does a lot of jobs by itself. Here are the big ones.
 - **Share internet.** One radio with internet can share it with everyone.
 - **Keep the same time.** The radios agree on the time, even with no internet.
 - **Look inside.** The dashboard shows your radios and how well they hear each other.
+- **Wipe a lost radio.** Ask an adult to send the wipe order. The lost radio erases its files if it rejoins the mesh.
 - **Get new software.** Radios update themselves, and go back if the update fails.
 
 New radio? Start with [flashing](flash.md).
@@ -43,6 +44,9 @@ setup steps and what to expect.
 - Radios turn their Wi-Fi power down toward close neighbors, and on strong
   5 GHz links send on two of the card's three transmitters. Both save heat
   without slowing the link, and both undo themselves as a link weakens.
+- On weak links radios send in the way that gets farthest: one stream from
+  both antennas, a steered stream, or extended range on 2.4 GHz. See
+  [weak links](mesh.md#user-weak-links).
 - Mesh links are encrypted with the shared mesh key (WPA3 SAE). The flasher
   can generate a strong key for you.
 - Separated groups join back into one mesh when any radio path reconnects
@@ -66,14 +70,16 @@ setup steps and what to expect.
   most radios report jamming, they drop to slower, sturdier Wi-Fi rates to
   keep their links up. This is limp mode, described in the
   [runtime reference](../../../MANET/node_tools/README.md#channel-selection--jamming-detection).
-- Both Wi-Fi meshes use 20 MHz channels, which reach farther. Nearby radios
-  carry about 140 to 180 Mbit/s over the 5 GHz mesh at this width.
+- The 5 GHz mesh uses 20 MHz channels and carries about 140 to 180 Mbit/s
+  between nearby radios. The 2.4 GHz mesh uses 10 MHz channels, which reach
+  farther and carry up to about 85 Mbit/s nearby.
 - When a CM4 checks other channels, its 5 GHz card lends its third antenna as
   a background listener, so the mesh keeps running. See
   [the third antenna](mesh.md#user-the-third-antenna-and-radar-channels).
 - The mesh can use quiet radar (DFS) channels. It only does so when every
   connected radio supports them, the channel measures better, every radio has
   checked it for radar, and the group has agreed a backup channel.
+  A new group always starts on an ordinary channel.
 - If radar appears, the radio that hears it stops transmitting at once, the
   mesh moves to the backup channel, and it stays off radar channels for
   30 minutes.
@@ -89,12 +95,13 @@ setup steps and what to expect.
   Ethernet cable, including a USB Ethernet adapter on a phone, or through the
   radio's own Wi-Fi access point. See [connect your device](connect.md).
 - Three connection modes: **Wired**, **Wireless**, and **Auto**. Auto serves
-  Wi-Fi until a wired device appears, then returns that radio to the mesh.
+  Wi-Fi until a wired device appears, then returns any borrowed radio to the mesh.
   With automatic channel selection on, Auto serves Wi-Fi only on a gateway
   radio. See [choose an available connection](connect.md#user-choose-an-available-connection).
-- The access point runs on 5 GHz at low power. Every radio's access point
-  uses the base name you choose when flashing plus four characters unique to
-  that radio, such as **EUD-5cc2**.
+- The access point uses dedicated Wi-Fi at low power when available. Otherwise
+  it shares the 5 GHz mesh radio, which stays in the mesh, or borrows the first
+  mesh Wi-Fi radio if 5 GHz is absent. Each radio adds its own four-character suffix to the shared
+  name, such as **EUD-5cc2**.
 - Each radio gives its own devices their addresses, name lookups, and a local
   gateway. A device's setup requests never leave its radio.
 - **[manet.local](http://manet.local/)** always opens the dashboard of the
@@ -250,8 +257,10 @@ setup steps and what to expect.
   devices, hosted services, GPS, and this radio's MANET version. See
   [read the dashboard](dashboard.md).
 - The status page works on a phone and refreshes about every 15 seconds.
-- Anyone can label their radio with an operator name or callsign from the
-  status page.
+- Anyone connected to a radio can give it a Radio Device Name from the status
+  page.
+- On a mesh with OpenTAKServer, a phone gets its ATAK package from the status
+  page by entering an ATAK Callsign.
 - The **ATAK PHONES** panel lists this radio's phones and which one controls
   location.
 - The **Mesh recovery** panel explains the observed and agreed channels,
@@ -273,6 +282,8 @@ setup steps and what to expect.
 - One admin password covers the whole mesh. Radios accept commands from each
   other only when they carry that password, and joining the mesh alone does
   not allow changes. See [change settings](settings.md).
+- An admin can [wipe a lost radio](settings.md#user-wipe-a-lost-radio). The
+  mesh carries the order until the radio reconnects or the order expires.
 - Local settings, such as connection mode and the hotspot password, apply at
   once on your radio only.
 - Shared settings are staged on every radio, each radio acknowledges them,
@@ -416,6 +427,7 @@ canonical reference for each area.
 | Client access | Ethernet is classified as uplink or client. DHCP and local discovery stay inside the bridge boundary, and the web firewall admits only the local pool. | [Layer 2 topology and address ownership](connect.md#developer-layer-2-topology-and-address-ownership) | [ethernet-autodetect.sh](../../../MANET/node_tools/ethernet-autodetect.sh), [manet-dhcp-isolation.py](../../../MANET/node_tools/manet-dhcp-isolation.py), [manet-ui-firewall.sh](../../../MANET/node_tools/manet-ui-firewall.sh) |
 | Internet | Uplinks qualify by an HTTP 204 probe and rank by kind. Gateways advertise measured or assumed capacity, and each node picks a gateway with hysteresis and keeps its own default route. | [Selecting a Linux default route](internet.md#developer-selecting-a-linux-default-route) | [manet-uplink-dispatch.sh](../../../MANET/node_tools/manet-uplink-dispatch.sh), [gateway-route-manager.sh](../../../MANET/node_tools/gateway-route-manager.sh), [manet_wifi_uplink.py](../../../MANET/node_tools/manet_wifi_uplink.py) |
 | Settings | Password-authenticated, encrypted Alfred commands with replay protection carry staged changes. Authenticated acknowledgements gate a scheduled activation. A durable journal resumes jobs, and a local trial rolls back a change that strands the node. | [Transaction authority and lifecycle](settings.md#developer-transaction-authority-and-lifecycle) | [manet_admin.py](../../../MANET/node_tools/manet_admin.py), [mesh-config-sync.py](../../../MANET/node_tools/mesh-config-sync.py), [manet_config_journal.py](../../../MANET/node_tools/manet_config_journal.py) |
+| Lost radios | An admin-authenticated order names a single radio certificate. Radios relay the order and revoke trust in that certificate. | [Wipe orders](settings.md#developer-wipe-orders) | [manet_radio_wipe.py](../../../MANET/node_tools/manet_radio_wipe.py) |
 | Voice | GStreamer pipelines send Lyra or Opus as multicast RTP, one port per talk group. Presence beacons prepare receivers before speech, and each talker gets its own decode path into a mixer. | [Pipeline and transport](voice.md#developer-pipeline-and-transport) | [mesh-voice.py](../../../MANET/node_tools/mesh-voice.py) |
 | ATAK | A phone is admitted when its mesh SA or unicast traffic arrives from this radio's local side. The service feeds external GPS, exchanges CoT, and maintains a kernel rule that rewrites positions in outgoing mesh SA. | [Admission is a local network proof](location.md#developer-admission-is-a-local-network-proof) | [manet-atak.py](../../../MANET/node_tools/manet-atak.py), [manet_phone.py](../../../MANET/node_tools/manet_phone.py), [manet_cot.py](../../../MANET/node_tools/manet_cot.py) |
 | Services | Hosts are ranked by mean BATMAN throughput with incumbent bias and deterministic ties. Winners claim reserved virtual addresses, and the old host serves until it sees the new claim. | [Ranking and stable ownership](services.md#developer-ranking-and-stable-ownership) | [mesh-service-election.py](../../../MANET/node_tools/mesh-service-election.py), [manet_service_handover.py](../../../MANET/node_tools/manet_service_handover.py) |
@@ -437,6 +449,7 @@ full key set, including the voice tuning keys.
 | Key | Default | Scope | Controls |
 |---|---|---|---|
 | `eud` | Chosen when flashing, starting at `wired` | Local | Wired, Wireless, or Auto client connection. |
+| `lan_ap_ssid` | Initial name chosen when flashing | Shared | Base EUD Wi-Fi name. Each radio adds its own suffix. |
 | `acs` | `y`, except Wireless mode, which forces `n` | Shared | Automatic channel selection or fixed channel plans. |
 | `regulatory_domain` | Chosen when flashing | Shared | Wi-Fi country rules and the derived HaLow region. Radio changes need a reboot. |
 | `ipv4_network` | Chosen when flashing | Shared | The mesh range, /16 to /28. |
@@ -448,8 +461,9 @@ full key set, including the voice tuning keys.
 | `atak` | `y` | Local | The ATAK phone service. `atak=n` is the only off switch. |
 | `positioning` | Off | Local | Experimental ranging only. It does not select MT7916 firmware. |
 | `tx_paths_auto`, `tx_power_auto` | `Y` | Local | `mt7915e` module options for automatic dual transmit paths and per-peer transmit power. Set them in `/etc/modprobe.d/`, or at runtime under `/sys/module/mt7915e/parameters/`. |
+| `half_clock_bands` | `1` | Mesh-wide | `mt7915e` module option for 10 MHz channels, bit 0 for 2.4 GHz and bit 1 for 5 GHz. `0` returns to 20 MHz. Every radio of a mesh needs the same value. |
 | `uplink_routed` | Unset | Gateway | Private ranges the gateway forwards without NAT. |
-| `operator_name` | Empty | Local | The label set from the status page. |
+| `device_name` | Empty | Local | The Radio Device Name set from the status page. |
 | `enabled` in `/etc/manet-kernel-update.conf` | `y` on CM4 | Local | CM4 kernel field updates. Tools updates continue with `n`. |
 
 ### Board boundaries
@@ -461,7 +475,8 @@ only on the CM4, because the Rock 3A bootcount and reset path is unverified.
 A Rock 3A takes its kernel from the install archive when flashed, and its
 tools archive carries no kernel. RPi5 and Rock 3A radios still join DFS
 decisions as unsupported members, which keeps a mixed mesh on regular
-channels. Dual transmit paths, per-peer transmit power, and the stepped
-thermal throttle come from the MANET MT7916 driver patches in the CM4
-kernel. The Rock 3A install kernel does not carry them. See [hardware](hardware.md#developer-kernel-firmware-and-userspace-form-one-bring-up-chain)
+channels. Dual transmit paths, per-peer transmit power, the stepped
+thermal throttle, 10 MHz channels on 2.4 GHz, and the transmit modes for weak
+links come from the MANET MT7916 driver patches. The CM4 gets them with an
+update, the Rock 3A with a new flash. See [hardware](hardware.md#developer-kernel-firmware-and-userspace-form-one-bring-up-chain)
 for the bring-up chain on each board.

@@ -50,6 +50,12 @@ keeps its old kernel and the updater says why.
 
 Rock 3A and RPi5 radios update their tools only.
 
+Update all radios of a mesh in one go. An older radio does not hear an updated
+one on 2.4 GHz, and the two stay connected over 5 GHz and HaLow until both have
+the same version. A Rock 3A needs a new flash for this, because its kernel does
+not come with an update. See [choosing channels](mesh.md#user-choosing-channels).
+Change shared settings only once all radios are updated.
+
 To turn off kernel updates on a CM4, run `sudoedit /etc/manet-kernel-update.conf`
 and save `enabled=n`. Tools updates still work. Save `enabled=y` to allow kernel
 updates again. A kernel check already in progress finishes or falls back first.

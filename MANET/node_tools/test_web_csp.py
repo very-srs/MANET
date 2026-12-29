@@ -111,6 +111,17 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(response.status, code)
             self.check_html(response, 0)
 
+    def test_config_eud_controls_render_under_the_existing_nonce_policy(self):
+        _, token = self.web.login()
+        response = self.request('GET', '/manage/#config', cookie=token)
+        self.check_html(response, 1)
+        tags = {attrs['id']: (tag, attrs) for tag, attrs in Page(response.payload.decode()).tags
+                if 'id' in attrs}
+        self.assertEqual(tags['f-lan-ap-ssid'][1]['aria-describedby'], 'eud-name-hint')
+        self.assertEqual(tags['f-lan-ap-key'][1]['type'], 'password')
+        self.assertEqual(tags['f-ap-broadcast'][0], 'output')
+        self.assertEqual(tags['action-msg'][1]['role'], 'status')
+
     def test_two_html_responses_on_one_connection_do_not_reuse_a_nonce(self):
         raw = (b'GET / HTTP/1.1\r\nHost: manet\r\n\r\n'
                b'GET /manage/login HTTP/1.1\r\nHost: manet\r\n'
@@ -165,8 +176,14 @@ class PolicyTests(unittest.TestCase):
                     if key in ('src', 'href', 'action'):
                         value = re.sub(r'[\x00-\x20]', '', value or '')
                         self.assertFalse(value.lower().startswith('javascript:'))
+                        # Pages load nothing from elsewhere. The one outside
+                        # link opens OpenTAKServer's page on the mesh.
+                        if tag == 'a' and key == 'href' and urlsplit(value).hostname == 'tak.mesh.local':
+                            self.assertIn('noreferrer', attrs.get('rel', '').split())
+                            continue
                         self.assertFalse(urlsplit(value).netloc, value)
             # No CDN, font, map tile, or other external browser URL in JS/CSS.
+            markup = markup.replace('href="https://tak.mesh.local:8443/"', '')
             self.assertNotRegex(markup, r'https?://|["\']//[a-zA-Z0-9]')
 
 

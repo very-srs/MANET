@@ -304,6 +304,21 @@ def deliver_background_radar(runtime, event, delivered):
     runtime.fence_unowned_radar(event[3])
 
 
+def fence_mesh_hotspot(iface, run):
+    """Release the AP reservation after blocking mesh TX, without locks."""
+    from manet_ap_mesh import Transition, active_ap
+    from manet_wifi_uplink import AP_VIF
+    if active_ap(run) != AP_VIF or Transition().mesh_parent() != iface:
+        return
+    # The mesh block does not stop a second beaconing interface.
+    for args in (['ip', 'link', 'set', 'dev', AP_VIF, 'down'],
+                 ['systemctl', '--no-block', 'stop', 'hostapd.service']):
+        try:
+            command(args, timeout=1)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'Cannot fence mesh hotspot: {error}', file=sys.stderr)
+
+
 def record_dfs_peer_switch(change, run):
     """Bind kernel-confirmed TX blocking to the armed fallback and interface.
 
@@ -338,6 +353,7 @@ def record_dfs_peer_switch(change, run):
         # Repeated notifications cannot renew the original bounded window.
         record['started_boottime'] = min(previous['started_boottime'], record['started_boottime'])
     private_json_write(path, record)
+    fence_mesh_hotspot(iface, run)
 
 
 def watch_background_radar(path=None):
@@ -350,8 +366,9 @@ def watch_background_radar(path=None):
     run = Path(os.environ.get('MANET_ACS_RUN_DIR', '/run'))
     state = Path(os.environ.get('MANET_ACS_STATE_DIR', '/var/lib/manet-acs'))
     roles = Path(os.environ.get('MANET_IFACE_STATE_DIR', '/var/lib'))
+    from manet_ap_mesh import BORROWED_AP
     reply = run / 'manet-dfs-kernel.json'
-    files = [state / 'agreement.json', run / 'manet-dfs-contract.json', roles / 'mesh_5_if', reply,
+    files = [state / 'agreement.json', run / 'manet-dfs-contract.json', roles / 'mesh_5_if', run / BORROWED_AP, reply,
              run / 'manet-dfs-radar.json', run / 'manet-dfs-radar.processing.json']
     delivered = set()
     last_error = None
@@ -431,6 +448,9 @@ def background_hold_path():
     try:
         iface = (roles / 'mesh_5_if').read_text().strip()
     except FileNotFoundError:
+        return None
+    from manet_ap_mesh import borrowed_radio
+    if iface == borrowed_radio()[0]:
         return None
     observer = observer_path(iface)
     return observer.parent.parent / 'background_hold' if observer else None
@@ -516,7 +536,9 @@ class Runtime:
 
     def interfaces(self):
         """Return enabled Wi-Fi roles with config paths and configured MHz."""
+        from manet_ap_mesh import borrowed_radio
         from manet_wifi_uplink import uplink_owned
+        borrowed, _ = borrowed_radio(self.run_dir)
         desired = read_json(self.radio_state).get('desired', {})
         result = {}
         for band, role in [('2.4', 'mesh_24_if'), ('5', 'mesh_5_if')]:
@@ -524,7 +546,7 @@ class Runtime:
                 iface = (self.roles / role).read_text().strip()
             except FileNotFoundError:
                 continue
-            if not iface or desired.get(iface) == 'down' or uplink_owned(iface, self.roles):
+            if not iface or iface == borrowed or desired.get(iface) == 'down' or uplink_owned(iface, self.roles):
                 continue
             # Limit the role to a Linux interface name before using it in paths.
             if not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', iface):
@@ -546,26 +568,12 @@ class Runtime:
         mesh band. Its supplicant config follows agreed plans while parked,
         so the radio rejoins on the current channel when it returns.
         """
-        try:
-            iface = (self.roles / 'ap_interface').read_text().strip()
-            band = (self.roles / 'ap_mesh_band').read_text().strip()
-        except FileNotFoundError:
+        from manet_ap_mesh import borrowed_radio
+        iface, band = borrowed_radio(self.run_dir)
+        if band not in ('2.4', '5') or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', iface):
             return None
-        from manet_wifi_uplink import uplink_owned
-        if uplink_owned(iface, self.roles):
-            return None
-        role = {'2.4': 'mesh_24_if', '5': 'mesh_5_if'}.get(band)
-        if not role or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', iface):
-            return None
-        try:
-            owner = (self.roles / role).read_text().strip()
-        except FileNotFoundError:
-            owner = ''
         path = self.wpa / f'wpa_supplicant-{iface}.conf'
-        # A radio holding its mesh role is updated by the normal apply path.
-        if owner or not path.exists():
-            return None
-        return band, path
+        return (band, path) if path.exists() else None
 
     def sync_parked(self, channels):
         """Write an agreed band frequency into a parked AP radio's config.
@@ -588,7 +596,35 @@ class Runtime:
             write_frequency(path, freq)
             print(f'ACS updated parked {band} GHz config to {freq} MHz', flush=True)
 
-    def status(self, now):
+    def recover_dfs_mesh(self, iface, configured, actual):
+        """Recover a lost operating mesh under the channel lock.
+
+        A peer CSA can arrive without an Alfred abort or a kernel radar
+        latch. A lost channel is grounds to leave DFS locally, never to
+        report radar on behalf of another detector.
+        """
+        contract = read_json(self.run_dir / 'manet-dfs-contract.json')
+        plan = contract.get('operating')
+        if (contract.get('boot') != self.boot or contract.get('own') != self.own
+                or contract.get('iface') != iface or not plan):
+            return False
+        protocol.validate_plan(plan)
+        if ('dfs' not in plan or plan['participants'].get(self.own) != self.boot
+                or configured not in (plan['channels']['5'], plan['dfs']['fallback']['5'])
+                or actual not in (None, plan['dfs']['fallback']['5'])):
+            return False
+        # Respect shutdown, native BSS ownership and explicit fences.
+        if (not int((self.sysnet / iface / 'flags').read_text(), 0) & 1
+                or not dfs.guardian_ready()
+                or dfs.supplicant_control(iface, 'MANET_DFS_STATUS') != 'MANET_DFS_V3 owner=1'):
+            return False
+        self.radar_fallback(plan)
+        self.state.pop('destination', None)
+        self.state.pop('repair_until', None)
+        self.save()
+        return True
+
+    def status(self, now, *, recover=False):
         """Collect radio MHz, capabilities and readiness at wall time now."""
         acs = acs_enabled(self.conf)
         requested = read_json(self.request_path).get('round') == now // protocol.ROUND_SECONDS
@@ -601,6 +637,14 @@ class Runtime:
             info = command(['iw', 'dev', iface, 'info'], timeout=2)
             actual = re.search(r'channel.*\((\d+) MHz\)', info)
             phy = re.search(r'\bwiphy (\d+)', info)
+            # Only the daemon's first locked observation may repair. Helpers,
+            # activation checks and apply() must remain observation-only here.
+            if (recover and acs and band == '5' and phy and 'type mesh point' in info
+                    and (not actual or (configured in protocol.DFS_CHANNELS
+                                        and int(actual[1]) != configured))
+                    and self.recover_dfs_mesh(iface, configured,
+                                              int(actual[1]) if actual else None)):
+                return self.status(now)
             if not actual or not phy:
                 raise ValueError(f'cannot read radio {iface}')
             current[band] = int(actual[1])
@@ -613,7 +657,9 @@ class Runtime:
             # is still read each pass so a pending retune cannot look stable.
             if cached is None or checked - cached[0] >= 60:
                 data = command(['iw', 'phy', 'phy' + phy[1], 'info'], timeout=2)
-                cached = (checked, sorted(rendezvous.permitted_frequencies(data)), data)
+                # Only this listing shows channels closed after radar.
+                radar = command(['iw', 'phy', 'phy' + phy[1], 'channels'], timeout=2) if band == '5' else ''
+                cached = (checked, sorted(rendezvous.permitted_frequencies(data)), radar)
                 self.capabilities[key] = cached
             # Election candidates and rendezvous channels use different sets.
             allowed[band] = [f for f in cached[1] if f in protocol.CHANNELS[band]]
@@ -902,11 +948,12 @@ class Runtime:
                          'HT20', 'beacons', '3', 'block-tx'], timeout=2)
                 acknowledged_at = boot_time()
                 # Persist only after the kernel accepted TX blocking and CSA.
-                write_frequency(interface[1], frequency)
                 private_json_write(self.run_dir / 'manet-dfs-csa.json',
                     dict(plan=protocol.digest(plan), boot=self.boot,
                          frequency=frequency, requested_boottime=requested_at,
                          acknowledged_boottime=acknowledged_at))
+                fence_mesh_hotspot(iface, self.run_dir)
+                write_frequency(interface[1], frequency)
                 return True
             except (OSError, ValueError, subprocess.SubprocessError):
                 # A peer's CSA may have completed first. Preserve its landing.
@@ -921,6 +968,7 @@ class Runtime:
                     return True
         if on_dfs:
             command(['ip', 'link', 'set', 'dev', iface, 'down'], timeout=2)
+            fence_mesh_hotspot(iface, self.run_dir)
             if plan is None:
                 command(['systemctl', 'stop', f'wpa_supplicant@{iface}.service'], timeout=15)
                 command(['ip', 'link', 'set', 'dev', iface, 'down'], timeout=2)
@@ -1270,7 +1318,11 @@ class Runtime:
             except protocol.AgreementError:
                 pass
         dfs_supported = set()
-        if candidates and view and all(x and x.get('dfs_capable') for x in view.values()):
+        # A group without an agreed plan starts on an ordinary channel. Its
+        # searching radios still scan every round, and that ends the radar
+        # check before a vote could use it.
+        if (candidates and view and all(x and x.get('dfs_capable') for x in view.values())
+                and not any(x.get('discovery') for x in view.values())):
             dfs_supported = set.intersection(*(set(x.get('dfs_candidates', [])) for x in view.values()))
         if dfs_candidate and not fallback:
             dfs_supported.add(dfs_candidate)
@@ -1425,15 +1477,21 @@ class Runtime:
             command(['iw', 'dev', iface, 'set', 'bitrates'], timeout=2)
             try:
                 if freq in protocol.DFS_CHANNELS:
+                    # hostapd cannot join a mesh CSA into DFS.
+                    from manet_ap_mesh import pause_mesh_ap
+                    pause_mesh_ap(iface)
                     dfs.switch_dfs(iface, freq)
                 else:
+                    # About 1 s: a sleeping phone wakes every 0.5 s or so.
                     command(['iw', 'dev', iface, 'switch', 'freq', str(freq),
-                             'HT20', 'beacons', '5'], timeout=2)
+                             'HT20', 'beacons', '10'], timeout=2)
             except (OSError, subprocess.SubprocessError, ValueError):
                 if freq in protocol.DFS_CHANNELS:
                     # A peer CSA may already be pending. Verify it below.
                     continue
                 try:
+                    from manet_ap_mesh import pause_mesh_ap
+                    pause_mesh_ap(iface)
                     answer = command(['wpa_cli', '-i', iface, 'reconfigure'], timeout=2)
                     if 'FAIL' in answer:
                         raise ValueError('supplicant rejected reconfigure')
@@ -1615,6 +1673,8 @@ class Runtime:
                   f'configured {target} MHz; reconfigure, '
                   f'backoff {DRIFT_BACKOFF}s', file=sys.stderr, flush=True)
             try:
+                from manet_ap_mesh import pause_mesh_ap
+                pause_mesh_ap(iface)
                 answer = command(['wpa_cli', '-i', iface, 'reconfigure'],
                                  timeout=2)
                 if 'OK' not in answer.splitlines():
@@ -1686,7 +1746,7 @@ class Runtime:
         if not clock_ready():
             with self.channel_lock():
                 self.process_dfs_aborts({}, now)
-                local = self.status(now)
+                local = self.status(now, recover=True)
                 destination = self.bootstrap_select(local)
                 if destination:
                     self.drift_since.clear()
@@ -1719,13 +1779,13 @@ class Runtime:
                 self.state = dict(timers, clock_boot=self.boot, timer_boot=self.boot, clock_epoch=epoch)
                 # Re-attest only a validated plan operating after boot-timer
                 # reconciliation.
-                if protocol.live_destination(previous, self.status(now), now):
+                if protocol.live_destination(previous, self.status(now, recover=True), now):
                     self.state['destination'] = previous
                 self.save()
                 self.last_publish = None
                 self.capabilities.clear()
             self.state.setdefault('clock_epoch', epoch)
-            local = self.status(now)
+            local = self.status(now, recover=True)
             try:
                 members = self.members(records)
                 view = {mac: records.get(mac, {}).get('status') for mac in members}

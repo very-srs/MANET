@@ -126,6 +126,38 @@ esac
         sync.sync_once('')
         self.assertEqual(self.current()['phase'], 'committed')
 
+    def test_authenticated_name_applies_with_its_epoch_and_no_mesh_restart(self):
+        from manet_eud_ap import EudSsid
+        ssid = EudSsid(self.conf)
+        self.package['config'] = {'lan_ap_ssid': 'Field'}
+        self.package['eud_ssid_epoch'] = 8
+        ssid.identity.write_text('\n')
+        self.stage_ready()
+        self.assertEqual(ssid.current(), (0, ''))
+        self.assertEqual(self.current()['package']['eud_ssid_epoch'], 8)
+        with patch('manet_eud_ap.ap_suffix', return_value='abcd'):
+            self.assertEqual(sync.sync_once(''), 0)
+        self.assertEqual(self.current()['phase'], 'committed')
+        self.assertEqual(ssid.current(), (8, 'Field'))
+        self.assertTrue(ssid.matches((8, 'Field')))
+        self.assertNotIn('supplicant restart', self.calls.read_text() if self.calls.exists() else '')
+
+    def test_mesh_link_rollback_preserves_an_applied_safe_name(self):
+        from manet_eud_ap import EudSsid
+        ssid = EudSsid(self.conf)
+        ssid.identity.write_text('\n')
+        self.package['config']['lan_ap_ssid'] = 'Field'
+        self.package['eud_ssid_epoch'] = 8
+        self.stage_ready()
+        with patch('manet_eud_ap.ap_suffix', return_value='abcd'):
+            sync.sync_once('')
+            self.now += 301
+            self.peer_query.return_value = 0
+            sync.sync_once('')
+        self.assertEqual(self.current()['phase'], 'rolled_back')
+        self.assertTrue(ssid.matches((8, 'Field')))
+        self.assertIn('mesh_ssid=old', self.conf.read_text())
+
     def test_consumed_job_resumes_without_ciphertext_clock_or_password(self):
         self.package['config']['admin_password'] = 'new-password'
         self.stage_ready()

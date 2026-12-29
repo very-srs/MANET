@@ -1,11 +1,13 @@
 """Exercise built-in client ownership and channel following on a simulated PHY."""
 
+import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import time
 import unittest
@@ -84,8 +86,19 @@ class ClientModel(SimTransition):
             else:
                 self.associated = 5260
 
+    def radio_info(self, iface):
+        info = super().radio_info(iface)
+        if iface == 'wlan3':
+            info = info.replace('wiphy 0', 'wiphy 3')
+        return info
+
     def command(self, args, timeout=10):
         self.sim.calls.append(' '.join(args))
+        if args[:2] == ['iw', 'phy'] and args[-1] == 'channels':
+            state = ('unavailable' if self.unavailable else
+                     'available' if self.dfs_available else 'usable')
+            return '\n'.join(f'* {f} MHz [{wifi.frequency_channel(f)}]\n  Radar detection\n'
+                             f'  DFS state: {state} (for 9 sec)' for f in (5260, 5280))
         if args[:2] == ['iw', 'phy'] and args[-1] == 'info':
             band = '2.4' if args[2] == 'phy0' else '5'
             frequencies = [2412, 2437, 2462] if band == '2.4' else [5180, 5200, 5260, 5280]
@@ -93,10 +106,8 @@ class ClientModel(SimTransition):
                 # The onboard Broadcom radio covers both bands.
                 frequencies = [2412, 2437, 2462, 5180, 5200, 5260, 5280]
             return '* mesh point\n' + '\n'.join(f'* {f}.0 MHz [{wifi.frequency_channel(f)}] (23 dBm)' +
-                             (' (radar detection)\n  DFS state: ' +
-                              ('unavailable' if self.unavailable else
-                               'available' if self.dfs_available else 'usable')
-                              if f in (5260, 5280) else '') for f in frequencies)
+                             (' (radar detection)' if f in (5260, 5280) else '')
+                             for f in frequencies)
         if args[:2] == ['iw', 'phy'] and args[3:5] == ['interface', 'add']:
             vif = self.sysnet / wifi.AP_VIF
             (vif / 'phy80211').mkdir(parents=True, exist_ok=True)
@@ -163,6 +174,8 @@ class ClientModel(SimTransition):
                 raise subprocess.CalledProcessError(1, args)
             self.ap_freq = 5000 + 5 * int(re.search(r'^channel=(\d+)', Path(os.environ['MANET_HOSTAPD_CONF']).read_text(), re.M)[1])
             follow = 'dfs_follow_station=1' in Path(os.environ['MANET_HOSTAPD_CONF']).read_text()
+            self.ap_file.parent.mkdir(parents=True, exist_ok=True)
+            self.ap_file.write_text(wifi.load_kv_file(Path(os.environ['MANET_HOSTAPD_CONF']))['interface'] + '\n')
             self.ap_follow = follow
             self.ap_state = ('DFS' if self.ap_freq in (5260, 5280) and
                              (not follow or self.unexpected_cac) else 'ENABLED')
@@ -179,6 +192,7 @@ class UplinkHarness(Harness):
         self.env2 = mock.patch.dict(os.environ, {
             'MANET_WIFI_UPLINK_CONFIG': str(self.root / 'etc/wifi.json'),
             'MANET_NETWORKD_DIR': str(self.root / 'network'),
+            'MANET_RADIO_SETUP_LOCK': str(self.root / 'setup.lock'),
             'MANET_HOSTAPD_CONF': str(self.root / 'hostapd.conf'),
             'MANET_AVAHI_ROOT': str(self.root)})
         self.env2.start()
@@ -200,6 +214,9 @@ class UplinkHarness(Harness):
             (base / 'address').write_text(f'00:0a:52:0d:d1:{22 + n:02x}\n')
             (base / 'flags').write_text('0x1')
             (self.wpa / f'wpa_supplicant-wlan{n}.conf').write_text(f'network={{\nfrequency={2412 if n == 0 else 5180}\n}}\n')
+        wait = mock.patch.object(wifi, 'RECONNECT_WINDOW', 0)
+        wait.start()
+        self.addCleanup(wait.stop)
         self.model = ClientModel(self.radio, self.wpa)
         self.model.gateway = self.root / 'gateway.state'
         self.uplink = wifi.WifiUplink()
@@ -225,6 +242,245 @@ class UplinkHarness(Harness):
     def enable_follower(self):
         self.cap.write_text('Y\n')
         self.model.follower_supported = True
+
+
+class MeshHotspotTests(UplinkHarness):
+    def setUp(self):
+        super().setUp()
+        self.model.borrow_file.unlink()
+        self.model.ap_file.write_text('manetap\n')
+        (self.model.sysnet / 'wlan1/device/device').write_text('0x7906')
+        self.radio.kind['wlan1'] = 'mesh point'
+        self.radio.freq['wlan1'] = 5180
+        self.radio.active.add('wpa_supplicant@wlan1.service')
+        self.model.prepare_ap()
+        self.model.ap_state = 'ENABLED'
+        self.model.ap_freq = 5180
+
+    def test_mesh_csa_filters_parent_and_follows_before_completion(self):
+        from manet_dfs import attr
+        def notify(command, index):
+            body = (bytes([command, 1, 0, 0])
+                    + attr(3, struct.pack('I', index))
+                    + attr(38, struct.pack('I', 5200))
+                    + attr(183, struct.pack('I', 5)))
+            return struct.pack('IHHII', len(body) + 16, 22, 0, 0, 0) + body
+        events = wifi.UplinkEvents.__new__(wifi.UplinkEvents)
+        events.family, events.mesh, events.uplink = 22, 'wlan1', self.uplink
+        with mock.patch('socket.if_nametoindex', return_value=7):
+            self.assertFalse(events.mesh_events(notify(110, 8)))
+            self.assertEqual(self.model.ap_freq, 5180)
+            events.mesh_events(notify(110, 7))
+            self.assertEqual(self.model.ap_freq, 5200)
+            self.assertIn('mesh-landed', events.mesh_events(notify(88, 7)))
+        self.assertTrue(any(c.endswith('chan_switch 4 5200 center_freq1=5200 bandwidth=20 ht vht he')
+                            for c in self.radio.calls))
+
+    def test_ap_announces_as_long_as_the_mesh_without_finishing_last(self):
+        for count, beacons in ((10, '9'), (5, '4'), (3, '2'), (2, '2')):
+            self.uplink.mesh_switching = False
+            with mock.patch.object(self.model, 'command', return_value='OK') as command:
+                self.uplink.mesh_switch('wlan1', 5200, count)
+            args = command.call_args.args[0]
+            self.assertEqual(args[args.index('chan_switch') + 1], beacons)
+
+    def test_mesh_dropped_by_a_late_joint_switch_joins_again(self):
+        restart = 'systemctl try-restart wpa_supplicant@wlan1.service'
+        info = {'dropped': 'Interface wlan1\n\ttype mesh point\n',
+                'landed': 'type mesh point\n\tchannel 40 (5200 MHz), width: 20 MHz'}
+        conf = self.wpa / 'wpa_supplicant-wlan1.conf'
+        self.radio.active.add('wpa_supplicant@wlan1.service')
+        for state, freq, switched, busy, restarts in (
+                ('dropped', 5180, True, False, 1), ('dropped', 5180, False, False, 0),
+                ('landed', 5180, True, False, 0), ('dropped', 5260, True, False, 0),
+                ('dropped', 5180, True, True, 0)):
+            with self.subTest(state=state, freq=freq, switched=switched, busy=busy):
+                conf.write_text(f'network={{\nfrequency={freq}\n}}\n')
+                self.radio.calls.clear()
+                self.uplink.mesh_missing = None
+                self.uplink.mesh_switching = switched
+                self.uplink.mesh_settle = 0
+                with self.model.channel_lock.open('a') as lock, \
+                        mock.patch.object(self.uplink, 'follow_mesh'), \
+                        mock.patch.object(self.model, 'radio_info', return_value=info[state]):
+                    if busy:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    self.uplink.mesh_event({'change'})
+                self.assertEqual(self.radio.calls.count(restart), restarts)
+                # A busy channel lock keeps the check for the next pass.
+                self.assertEqual(self.uplink.mesh_switching, busy)
+
+    def test_missed_start_rechecks_once_under_locks_and_respects_dfs(self):
+        restart = 'systemctl try-restart wpa_supplicant@wlan1.service'
+        self.radio.freq.pop('wlan1')
+        self.uplink.mesh_event({'change'})
+        self.assertGreater(self.uplink.mesh_settle, time.monotonic())
+        self.assertNotIn(restart, self.radio.calls)
+        self.uplink.mesh_settle = 0
+        self.uplink.mesh_event(set())
+        self.uplink.mesh_event({'change'})
+        self.assertEqual(self.radio.calls.count(restart), 1)
+        self.radio.freq['wlan1'] = 5180
+        self.uplink.mesh_event({'change'})
+        self.radio.freq.pop('wlan1')
+        self.uplink.store(self.model.run / 'manet-dfs-contract.json',
+                          dict(iface='wlan1', operating={'channels': {'5': 5260}}))
+        self.uplink.mesh_switching = True
+        self.uplink.mesh_event({'change'})
+        self.assertEqual(self.radio.calls.count(restart), 1)
+
+    def test_unsafe_or_rejected_csa_releases_the_ap(self):
+        stop = 'systemctl --no-block stop hostapd.service'
+        self.model.dfs_available = True
+        for freq, count, quiet in ((5260, 5, False), (5200, 1, False),
+                                   (5200, 3, True), (5785, 5, False)):
+            self.radio.calls.clear()
+            self.uplink.mesh_switching = False
+            self.uplink.mesh_switch('wlan1', freq, count, quiet=quiet)
+            self.assertEqual(self.radio.calls, [stop])
+        for reply in ('FAIL', '', 'OK'):
+            self.uplink.mesh_switching = False
+            with mock.patch.object(self.model, 'command',
+                                   return_value=reply) as command:
+                self.uplink.mesh_switch('wlan1', 5200, 5)
+                self.assertLess(command.call_args_list[0].kwargs['timeout'], .1)
+                if reply == 'OK':
+                    command.assert_called_once()
+                    self.uplink.mesh_switch('wlan1', 5180, 5)
+                self.assertEqual(' '.join(command.call_args.args[0]), stop)
+
+    def test_mt7916_mesh_only_he_and_pinned_radar_recovery(self):
+        device = self.model.sysnet / 'wlan1/device/device'
+        for chip in ('0x7915', '0x7906'):
+            device.write_text(chip)
+            self.model.prepare_ap()
+            values = wifi.load_kv_file(self.uplink.hostapd)
+            self.assertEqual(values.get('ieee80211ax') == '1',
+                             chip == '0x7906')
+            self.assertEqual(values['beacon_int'], '100')
+            self.assertEqual(values['chanlist'], values['channel'])
+        self.write('wifi_uplink_if', 'wlan1')
+        self.uplink.write_ap_channel(5200)
+        values = wifi.load_kv_file(self.uplink.hostapd)
+        self.assertNotIn('ieee80211ax', values)
+        self.assertNotIn('chanlist', values)
+
+    def test_radar_fence_beats_old_available_readback(self):
+        self.model.dfs_available = True
+        self.radio.freq['wlan1'] = 5260
+        plan = {'channels': {'5': 5260}}
+        self.uplink.store(self.model.run / 'manet-dfs-contract.json',
+                          {'operating': plan})
+        for name in ('manet-dfs-peer-csa.json', 'manet-dfs-csa.json'):
+            path = self.model.run / name
+            self.uplink.store(path, {'plan': agreement.digest(plan)})
+            with self.assertRaisesRegex(ValueError, 'evacuating'):
+                self.model.prepare_ap()
+            self.uplink.follow_mesh()
+            self.assertFalse(self.model.ap_state)
+            path.unlink()
+        self.model.prepare_ap()
+        self.assertIn('chanlist=52', self.uplink.hostapd.read_text())
+
+    def test_mask_and_pending_job_do_not_spend_attempts(self):
+        self.model.ap_state = ''
+        realpath = os.path.realpath
+
+        def masked(path):
+            if str(path).endswith('/hostapd.service'):
+                return '/dev/null'
+            return realpath(path)
+
+        with mock.patch.object(os.path, 'realpath', side_effect=masked):
+            self.uplink.follow_mesh()
+        command = self.model.command
+
+        def starting(args, timeout):
+            if args[:2] == ['systemctl', 'show']:
+                return 'activating'
+            return command(args, timeout)
+
+        with mock.patch.object(self.model, 'command', side_effect=starting):
+            self.uplink.follow_mesh()
+        self.assertEqual(self.uplink.mesh_starts, 0)
+        self.assertGreater(self.uplink.mesh_settle, time.monotonic())
+        self.uplink.follow_mesh()
+        self.assertEqual(self.model.ap_state, 'ENABLED')
+
+    def test_policy_loss_stops_ap_and_keeps_mesh(self):
+        self.mode('auto')
+        port = self.model.sysnet / 'end0'
+        port.mkdir()
+        (port / 'master').symlink_to('../br0')
+        (port / 'carrier').write_text('1')
+        self.uplink.follow_mesh()
+        self.assertFalse(self.model.ap_state)
+        (port / 'carrier').write_text('0')
+        self.uplink.follow_mesh()
+        self.assertEqual(self.model.ap_state, 'ENABLED')
+        self.uplink.store(self.model.radio_state, {'desired': {'wlan1': 'down'}})
+        self.uplink.follow_mesh()
+        self.assertFalse(self.model.ap_state)
+        with self.assertRaisesRegex(ValueError, 'disabled'):
+            self.model.prepare_ap()
+        self.assertIn('wpa_supplicant@wlan1.service', self.radio.active)
+
+    def test_repair_and_cac_latch(self):
+        self.uplink.follow_mesh()
+        restart = 'systemctl restart hostapd.service --no-block'
+        self.assertNotIn(restart, self.radio.calls)
+        self.model.ap_state = 'DISABLED'
+        self.uplink.follow_mesh()
+        self.model.ap_freq = 5200
+        self.uplink.follow_mesh()
+        self.assertEqual(self.radio.calls.count(restart), 2)
+        self.radio.freq['wlan1'] = 5260
+        self.model.dfs_available = True
+        self.model.ap_state = 'DFS'
+        self.uplink.follow_mesh()
+        self.uplink.follow_mesh()
+        self.assertNotIn('hostapd.service', self.radio.active)
+        self.radio.freq['wlan1'] = 5200
+        self.uplink.follow_mesh()
+        self.assertIn('hostapd.service', self.radio.active)
+
+    def test_channel_lock_defers_restart_but_allows_csa(self):
+        self.model.ap_state = 'DISABLED'
+        with wifi.locked(self.model.channel_lock):
+            self.uplink.follow_mesh()
+            self.assertNotIn('systemctl restart hostapd.service --no-block', self.radio.calls)
+            self.assertGreater(self.uplink.mesh_settle, time.monotonic())
+            self.uplink.mesh_switch('wlan1', 5200, 5)
+            self.assertEqual(self.model.ap_freq, 5200)
+        self.uplink.follow_mesh()
+        self.assertIn('systemctl restart hostapd.service --no-block', self.radio.calls)
+
+    def test_pause_only_for_mesh_parent(self):
+        import manet_ap_mesh
+        with mock.patch.object(manet_ap_mesh, 'Transition', return_value=self.model):
+            manet_ap_mesh.pause_mesh_ap('wlan0')
+            self.assertIn('hostapd.service', self.radio.active)
+            manet_ap_mesh.pause_mesh_ap('wlan1')
+            self.assertNotIn('hostapd.service', self.radio.active)
+
+    def test_telemetry_keeps_both_roles(self):
+        import manet_interfaces
+        from manet_peer_radios import peer_status_panel
+        raw = [{'ifname': name, 'operstate': 'UP'} for name in ('wlan1', 'manetap')]
+        replies = {('ip', '-j', 'addr'): json.dumps(raw),
+                   ('batctl', 'if'): 'wlan1: active',
+                   ('iw', 'dev'): '  Interface wlan1\n    type mesh point\n  Interface manetap\n    type AP'}
+        with mock.patch.object(manet_interfaces, 'command', side_effect=lambda *a: replies.get(a, '')):
+            rows = manet_interfaces.collect(self.model.sysnet, self.lib / 'no_mesh_if')
+        panel = peer_status_panel({'INTERFACES_JSON': json.dumps(rows)})
+        roles = {row['name']: row['role'] for row in panel['interfaces']}
+        self.assertEqual((roles['wlan1'], roles['manetap']), ('mesh', 'ap'))
+
+    def test_remove_virtual_interface_on_wired_return(self):
+        self.model.to_mesh()
+        self.assertFalse((self.model.sysnet / wifi.AP_VIF).exists())
+        self.assertFalse((self.uplink.network / '05-manetap.network').exists())
+        self.assertIn('wpa_supplicant@wlan1.service', self.radio.active)
 
 
 class BuiltinUplinkTests(UplinkHarness):
@@ -253,6 +509,8 @@ class BuiltinUplinkTests(UplinkHarness):
         self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
 
     def test_existing_own_hotspot_is_disconnected_and_disabled(self):
+        conf = self.root / 'mesh.conf'
+        conf.write_text(conf.read_text().replace('lan_ap_ssid=EUD', 'lan_ap_ssid=Old'))
         self.choose(dict(PROFILE, ssid='EUD-5cc2'))
         conf = self.root / 'mesh.conf'
         conf.write_text(conf.read_text() + 'lan_ap_ssid=EUD\n')
@@ -283,6 +541,8 @@ class BuiltinUplinkTests(UplinkHarness):
         self.assertFalse(self.uplink.config.exists())
 
     def test_rejected_profile_stays_blocked_if_cleanup_needs_retry(self):
+        conf = self.root / 'mesh.conf'
+        conf.write_text(conf.read_text().replace('lan_ap_ssid=EUD', 'lan_ap_ssid=Old'))
         self.choose(dict(PROFILE, ssid='EUD-5cc2'))
         conf = self.root / 'mesh.conf'
         conf.write_text(conf.read_text() + 'lan_ap_ssid=EUD\n')
@@ -299,7 +559,8 @@ class BuiltinUplinkTests(UplinkHarness):
         result = self.choose()
         self.assertEqual(result['state'], 'connecting')
         self.assertEqual(self.read('wifi_uplink_if'), 'wlan1')
-        self.assertEqual(self.read('ap_interface'), 'manetap')
+        self.assertEqual(self.read('ap_interface'), '')
+        self.assertTrue(self.uplink.shared())
         self.assertNotIn('wlan1', self.read('mesh_if'))
         self.assertNotIn('wlan1', self.read('no_mesh_if'))
         self.assertNotIn('wlan1', self.radio.bat)
@@ -311,8 +572,8 @@ class BuiltinUplinkTests(UplinkHarness):
         self.assertNotIn(PROFILE['password'], (self.wpa / 'wpa_supplicant-wlan1-uplink.conf').read_text())
 
     def test_shared_release_writes_ap_in_current_pmf_format(self):
-        self.choose()  # enable a shared uplink; saves the pre-PMF AP snapshot
-        self.assertNotIn('ieee80211w', json.loads(self.uplink.saved.read_text())['hostapd'])
+        self.choose()
+        self.assertNotIn('hostapd', json.loads(self.uplink.saved.read_text()))
         # Even if the live AP config still lacks PMF, restoring the AP must write
         # the current format (PMF-optional), not revert to a config without it.
         (self.root / 'hostapd.conf').write_text(
@@ -323,7 +584,6 @@ class BuiltinUplinkTests(UplinkHarness):
     def test_wired_mode_either_band_and_restore_mesh(self):
         self.mode('wired')
         self.write('ap_interface', '')
-        self.write('ap_mesh_band', '')
         self.write('mesh_if', 'wlan0\nwlan1')
         self.write('mesh_5_if', 'wlan1')
         self.radio.bat.add('wlan1')
@@ -424,7 +684,6 @@ class BuiltinUplinkTests(UplinkHarness):
         self.conf(acs='y')
         self.mode('wired')
         self.write('ap_interface', '')
-        self.write('ap_mesh_band', '')
         (self.wpa / 'wpa_supplicant-wlan0.conf').write_text(
             'network={\nfrequency=2462\n}\n')
         (self.root / 'run/initial_time_synced').touch()
@@ -514,6 +773,14 @@ class BuiltinUplinkTests(UplinkHarness):
         self.assertFalse(self.uplink.profile()['enabled'])
         self.assertIsNone(self.read('wifi_uplink_if'))
 
+    def test_wifi_eud_24_keeps_5ghz_mesh_as_survivor(self):
+        # The hotspot shares the 5 GHz mesh radio, so no HaLow is needed.
+        self.write('mesh_5_if', 'wlan1')
+        self.radio.bat = {'wlan0', 'wlan1'}
+        self.choose(dict(PROFILE, iface='wlan0', freq=2412))
+        self.assertEqual(self.read('wifi_uplink_if'), 'wlan0')
+        self.assertIn('wlan1', self.radio.bat)
+
     def test_eud_mode_change_requires_disconnect_before_role_rebuild(self):
         import manet_eud_ap
         self.choose()
@@ -525,12 +792,15 @@ class BuiltinUplinkTests(UplinkHarness):
 
     def test_disconnect_preserves_local_ap_credentials(self):
         self.choose()
-        source = self.uplink.hostapd.read_text().replace('ssid=EUD', 'ssid=changed')
-        self.uplink.hostapd.write_text(source)
+        source = self.root / 'mesh.conf'
+        source.write_text(source.read_text().replace('lan_ap_ssid=EUD', 'lan_ap_ssid=changed')
+                          .replace('lan_ap_key=test-passphrase', 'lan_ap_key=changed-passphrase'))
         self.uplink.set_profile({'enabled': False})
-        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertEqual(self.read('ap_interface'), '')
+        self.assertEqual(self.model.ap_target()[0], 'manetap')
         self.assertFalse((self.root / 'net/manetap').exists())
-        self.assertIn('ssid=changed', self.uplink.hostapd.read_text())
+        self.assertIn('ssid=changed-abcd\n', self.uplink.hostapd.read_text())
+        self.assertIn('wpa_passphrase=changed-passphrase\n', self.uplink.hostapd.read_text())
         self.assertFalse((self.wpa / 'wpa_supplicant-wlan1-uplink.conf').exists())
 
     def test_scan_stops_ap_and_restores_after_success_or_error(self):
@@ -1141,7 +1411,7 @@ class BuiltinUplinkTests(UplinkHarness):
         result = subprocess.run(['bash', str(TOOLS / 'manet-ap-guard.sh'), 'wlan1'],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.model.to_mesh()['mode'], 'uplink')
+        self.assertFalse(self.model.to_mesh()['changed'])
         self.assertEqual(self.read('wifi_uplink_if'), 'wlan1')
 
 
@@ -1266,13 +1536,15 @@ class PresenceTests(UplinkHarness):
         self.assertTrue(status['enabled'])
         self.assertFalse(status['connected'])
         self.assertIsNone(self.read('wifi_uplink_if'))
-        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertEqual(self.read('ap_interface'), '')
+        self.assertEqual(self.model.ap_target()[0], 'manetap')
         self.assertFalse(self.uplink.saved.exists())
-        self.assertIn('interface=wlan1', (self.root / 'hostapd.conf').read_text())
+        self.assertIn('interface=manetap', (self.root / 'hostapd.conf').read_text())
         self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
         self.assertFalse((self.root / 'net/manetap').exists())
         self.uplink.refresh_policy.assert_called()
-        self.assertFalse(self.uplink.watch_pending())
+        self.assertFalse(self.uplink.client_pending())
+        self.assertTrue(self.uplink.watch_pending())
         # No retry this boot: later passes and setup leave the band alone.
         scans = len(self.scans())
         self.uplink.reconcile()
@@ -1290,6 +1562,42 @@ class PresenceTests(UplinkHarness):
         self.assertIn('wlan0', self.read('mesh_if').split())
         self.assertIn('wlan0', self.radio.bat)
 
+    def test_boot_client_restart_failures_return_radio_to_mesh_at_deadline(self):
+        self.joined(dict(PROFILE, iface='wlan0', freq=2412))
+        self.boot()
+        restart = 'systemctl restart manet-wifi-client@wlan0.service'
+        self.radio.fail_on.add(restart)
+        self.radio.calls.clear()
+        with mock.patch.dict(os.environ, {'MANET_RADIO_SETUP_LOCK': str(self.root / 'setup.lock')}), \
+                mock.patch.object(self.uplink, 'now', return_value=100) as now:
+            self.assertFalse(self.uplink.watch_once())
+            now.return_value += wifi.JOIN_WINDOW - 1
+            self.assertFalse(self.uplink.watch_once())
+            self.assertEqual(self.radio.calls.count(restart), 2)
+            self.assertNotIn('wlan0', self.radio.bat)
+            now.return_value += 1
+            self.uplink.watch_once()
+        self.assertEqual(self.radio.kind['wlan0'], 'mesh point')
+        self.assertIn('wlan0', self.radio.bat)
+        self.assertEqual(self.uplink.read_status()['state'], 'join-failed')
+        self.assertFalse(self.uplink.client_pending())
+
+    def test_failed_connect_on_other_radio_preserves_not_found(self):
+        self.joined(dict(PROFILE, iface='wlan0', freq=2412))
+        self.boot(scan='')
+        self.uplink.reconcile()
+        prior = self.uplink.presence()
+        self.assertEqual(prior['result'], 'not-found')
+        self.radio.fail_on.add('systemctl restart manet-wifi-client@wlan1.service')
+        with self.assertRaisesRegex(RuntimeError, 'previous profile restored'):
+            self.choose()
+        self.assertIn('wlan0', self.radio.bat)
+        self.assertEqual(self.uplink.presence(), prior)
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+        self.uplink.reserve_profile()
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertFalse(self.uplink.client_pending())
+
     def test_changed_access_point_waits_for_approval(self):
         self.joined()
         self.boot(scan=SCAN.replace('02:00:00:00:01:01', '02:00:00:00:01:09'))
@@ -1301,7 +1609,8 @@ class PresenceTests(UplinkHarness):
                                                'channel': 36, 'signal': -39.0})
         self.assertNotIn(PROFILE['password'], json.dumps(status))
         self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
-        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertEqual(self.read('ap_interface'), '')
+        self.assertEqual(self.model.ap_target()[0], 'manetap')
         old_attempt = self.uplink.profile()['save_id']
         result = self.uplink.accept_access_point()
         self.assertEqual(result['state'], 'connecting')
@@ -1343,6 +1652,73 @@ class PresenceTests(UplinkHarness):
         self.assertIsNone(self.read('wifi_uplink_if'))
         self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
 
+    def test_client_that_returns_by_itself_is_left_alone(self):
+        self.joined()
+        restart = 'systemctl restart manet-wifi-client@wlan1.service'
+        restarts = self.radio.calls.count(restart)
+        with mock.patch.object(wifi, 'RECONNECT_WINDOW', 15):
+            self.model.associated = None
+            self.uplink.reconcile()
+            self.assertAlmostEqual(self.uplink.return_left(), 15, delta=5)
+            self.model.associated = 5180
+            self.uplink.reconcile()
+            self.assertIsNone(self.uplink.return_left())
+        self.assertEqual(self.scans(), [])
+        self.assertEqual(self.radio.calls.count(restart), restarts)
+        self.assertIn('manet-wifi-client@wlan1.service', self.radio.active)
+        self.assertEqual(self.read('wifi_uplink_if'), 'wlan1')
+
+    def test_client_that_stays_away_is_judged_after_the_wait(self):
+        self.joined()
+        self.model.associated = None
+        self.model.scan_output = ''
+        with mock.patch.object(wifi, 'RECONNECT_WINDOW', 15):
+            self.uplink.reconcile()
+            self.assertEqual(self.scans(), [])
+            self.uplink.lost_at -= 16
+            self.uplink.reconcile()
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+        self.assertIsNone(self.uplink.return_left())
+
+    def test_failed_link_query_at_deadline_waits_for_confirmed_loss(self):
+        self.joined()
+        self.model.associated = None
+        self.model.scan_output = ''
+        with (mock.patch.object(wifi, 'RECONNECT_WINDOW', 15),
+              mock.patch.object(wifi.time, 'monotonic', return_value=100) as clock):
+            self.uplink.reconcile()
+            clock.return_value = 115
+            self.model.link_fails = True
+            self.uplink.reconcile()
+            self.assertEqual(self.scans(), [])
+            self.assertEqual(self.uplink.return_left(), 0)
+            self.model.link_fails = False
+            self.uplink.reconcile()
+        self.assertEqual(self.uplink.read_status()['state'], 'not-found')
+
+    def test_return_during_pass_gives_next_loss_a_full_window(self):
+        self.joined()
+        with (mock.patch.object(wifi, 'RECONNECT_WINDOW', 15),
+              mock.patch.object(wifi.time, 'monotonic', return_value=100) as clock):
+            with mock.patch.object(self.uplink, 'associated', return_value=False):
+                self.uplink.reconcile()
+            self.assertTrue(self.uplink.read_status()['connected'])
+            clock.return_value = 116
+            self.model.associated = None
+            self.uplink.reconcile()
+            self.assertEqual(self.scans(), [])
+            self.assertEqual(self.uplink.return_left(), 15)
+
+    def test_shared_hotspot_is_off_while_the_client_is_away(self):
+        self.joined()
+        self.model.associated = None
+        self.radio.active.add('hostapd.service')
+        with (mock.patch.object(wifi, 'RECONNECT_WINDOW', 15),
+              mock.patch.object(self.uplink, 'shared', return_value=True)):
+            self.uplink.reconcile()
+        self.assertNotIn('hostapd.service', self.radio.active)
+        self.assertEqual(self.scans(), [])
+
     def test_lost_connection_reconnects_while_network_is_heard(self):
         self.joined()
         self.model.associated = None
@@ -1368,7 +1744,8 @@ class PresenceTests(UplinkHarness):
             status = self.uplink.read_status()
         self.assertEqual(status['state'], 'join-failed')
         self.assertIsNone(self.read('wifi_uplink_if'))
-        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertEqual(self.read('ap_interface'), '')
+        self.assertEqual(self.model.ap_target()[0], 'manetap')
 
     def test_failed_handshake_flapping_does_not_extend_the_window(self):
         self.model.completes = False
@@ -1412,9 +1789,11 @@ class PresenceTests(UplinkHarness):
             self.uplink.reconcile()
         self.assertEqual(len(self.scans()), 2)
         self.assertEqual(self.uplink.read_status()['state'], 'not-found')
-        self.assertEqual(self.read('ap_interface'), 'wlan1')
+        self.assertEqual(self.read('ap_interface'), '')
+        self.assertEqual(self.model.ap_target()[0], 'manetap')
         self.assertIsNone(self.read('wifi_uplink_if'))
-        self.assertFalse(self.uplink.watch_pending())
+        self.assertFalse(self.uplink.client_pending())
+        self.assertTrue(self.uplink.watch_pending())
 
     def test_failed_link_query_is_not_a_lost_connection(self):
         self.joined()
@@ -1488,7 +1867,9 @@ class OnboardUplinkTests(UplinkHarness):
         (base / 'address').write_text('dc:a6:32:00:00:03\n')
         (base / 'flags').write_text('0x1')
         self.write('ap_interface', 'wlan3')
-        self.write('ap_mesh_band', '')
+        self.model.borrow_file.unlink(missing_ok=True)
+        self.model.ap_file.parent.mkdir(parents=True, exist_ok=True)
+        self.model.ap_file.write_text('wlan3\n')
         self.write('mesh_if', 'wlan0\nwlan1')
         self.write('mesh_24_if', 'wlan0')
         self.write('mesh_5_if', 'wlan1')
@@ -1550,11 +1931,10 @@ class OnboardUplinkTests(UplinkHarness):
     def test_hotspot_off_leaves_mesh_alone_and_restores(self):
         self.choose(ONBOARD)
         self.assertEqual(self.read('wifi_uplink_if'), 'wlan3')
-        self.assertEqual(self.read('ap_interface'), '')
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
         # Avahi serves the first no_mesh_if entry: not the house network.
         self.assertEqual(self.read('no_mesh_if'), '')
         self.assertNotIn('hostapd.service', self.radio.active)
-        self.assertIn('systemctl disable hostapd.service', self.radio.calls)
         self.assertEqual(self.radio.bat, {'wlan0', 'wlan1', 'wlan2'})
         self.assertFalse(any(call.startswith('batctl if del') for call in self.radio.calls))
         self.assertEqual(self.read('mesh_if').split(), ['wlan0', 'wlan1'])
@@ -1592,12 +1972,11 @@ class OnboardUplinkTests(UplinkHarness):
         calls = self.radio.calls
         ensure = calls.index('/usr/local/bin/manet-dhcp-isolation.py ensure')
         self.assertLess(ensure, calls.index('systemctl restart manet-wifi-client@wlan3.service'))
-        self.assertLess(calls.index('systemctl disable hostapd.service'), ensure)
+        self.assertLess(calls.index('systemctl stop hostapd.service'), ensure)
 
     def test_hotspot_password_changed_while_off_reaches_restored_hotspot(self):
         self.choose(ONBOARD)
         conf = self.root / 'mesh.conf'
-        # apply_local writes only mesh.conf while ap_interface is empty.
         conf.write_text(conf.read_text() + 'lan_ap_key=new-hotspot-key\n')
         self.uplink.set_profile({'enabled': False})
         values = wifi.load_kv_file(self.hostapd)
@@ -1615,41 +1994,42 @@ class OnboardUplinkTests(UplinkHarness):
 
     def test_hotspot_moves_to_5ghz_radio_and_back(self):
         self.choose(dict(ONBOARD, hotspot='move'))
-        self.assertEqual(self.read('ap_interface'), 'wlan1')
-        self.assertEqual(self.read('ap_mesh_band'), '5')
+        self.assertEqual(self.read('ap_interface'), 'wlan3')
+        self.assertEqual(self.model.ap_target(), ('manetap', False, '5'))
+        self.assertFalse(self.model.borrow_file.exists())
         conf = wifi.load_kv_file(self.hostapd)
         self.assertEqual((conf['interface'], conf['hw_mode'], conf['channel']),
-                         ('wlan1', 'a', '36'))
+                         ('manetap', 'a', '36'))
         self.assertEqual(conf['ieee80211w'], '1')
-        hotspot_net = self.uplink.network / '05-wlan1-hotspot.network'
-        self.assertIn('Unmanaged=yes', hotspot_net.read_text())
-        # The dispatcher starts it there, which takes the radio out of the mesh.
+        hotspot_net = self.uplink.network / '05-manetap.network'
+        self.assertFalse(hotspot_net.exists())
         self.model.prepare_ap()
         self.model.command(['systemctl', 'start', 'hostapd.service'])
-        self.assertNotIn('wlan1', self.read('mesh_if').split())
-        self.assertNotIn('wlan1', self.radio.bat)
+        self.assertIn('Unmanaged=yes', hotspot_net.read_text())
+        self.assertIn('wlan1', self.read('mesh_if').split())
+        self.assertIn('wlan1', self.radio.bat)
         self.assertEqual(self.uplink.read_status()['hotspot_now'], 'move')
-        self.hostapd.write_text(self.hostapd.read_text().replace('ssid=EUD', 'ssid=changed'))
+        config = self.root / 'mesh.conf'
+        config.write_text(config.read_text().replace('lan_ap_ssid=EUD', 'lan_ap_ssid=changed'))
         self.uplink.set_profile({'enabled': False})
         conf = wifi.load_kv_file(self.hostapd)
-        self.assertEqual((conf['interface'], conf['ssid']), ('wlan3', 'changed'))
+        self.assertEqual((conf['interface'], conf['ssid']), ('wlan3', 'changed-abcd'))
         self.assertEqual(self.read('ap_interface'), 'wlan3')
-        self.assertEqual(self.read('ap_mesh_band'), '')
         self.assertEqual(self.read('mesh_5_if'), 'wlan1')
         self.assertIn('wlan1', self.read('mesh_if').split())
         self.assertIn('wlan1', self.radio.bat)
         self.assertFalse(hotspot_net.exists())
 
-    def test_move_needs_another_mesh_radio(self):
+    def test_move_keeps_last_mesh_radio(self):
         self.radio.bat.intersection_update({'wlan1'})
-        with self.assertRaisesRegex(RuntimeError, 'working mesh radio'):
-            self.choose(dict(ONBOARD, hotspot='move'))
-        self.assertEqual(self.read('ap_interface'), 'wlan3')
-        self.assertEqual(self.hostapd.read_text(), self.original)
+        self.choose(dict(ONBOARD, hotspot='move'))
+        self.model.prepare_ap()
+        self.assertEqual(self.radio.bat, {'wlan1'})
 
     def test_wired_mode_asks_nothing_and_restores_roles(self):
         self.mode('wired')
-        self.write('ap_interface', '')
+        self.radio.active.discard('hostapd.service')
+        self.model.ap_file.unlink()
         self.assertEqual(self.choice()['hotspot'], [])
         self.choose(dict(ONBOARD, hotspot=''))
         self.assertEqual(self.read('no_mesh_if'), '')
@@ -1708,7 +2088,8 @@ class OnboardUplinkTests(UplinkHarness):
         with mock.patch.object(wifi, 'ONBOARD_SHARE', True):
             self.assertIn('share', self.choice()['hotspot'])
             self.choose(dict(ONBOARD, hotspot='share', freq=2412))
-            self.assertEqual(self.read('ap_interface'), wifi.AP_VIF)
+            self.assertEqual(self.read('ap_interface'), 'wlan3')
+            self.assertTrue(self.uplink.shared())
             self.assertEqual(self.read('no_mesh_if'), wifi.AP_VIF)
             self.assertEqual((self.root / 'net/manetap/phy80211/name').read_text(), 'phy3')
             self.model.associated = 2412

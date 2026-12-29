@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AP <-> mesh transitions of the provisioned EUD radio, on a simulated node.
+"""AP <-> mesh transitions of a runtime EUD borrow, on a simulated node.
 
 The Transition class is driven through its command/active/radio_info seams.
 A small radio model stands behind them: services, interface type and
@@ -44,6 +44,7 @@ class Radio:
         self.power = {IFACE: 5, OTHER: 23}
         self.ignore_power = False
         self.caps = CAPS
+        self.dfs = ''
         self.fail_attach = False
         self.fail_supplicant = False
         self.wrong_channel = None
@@ -64,7 +65,7 @@ class SimTransition(manet_ap_mesh.Transition):
         if ' '.join(args) in sim.fail_on:
             raise fail
         if args[:2] == ['systemctl', 'stop']:
-            sim.active.discard(args[2])
+            sim.active.difference_update(args[2:])
         elif args[:2] in (['systemctl', 'start'], ['systemctl', 'restart']):
             service = args[2]
             if service.startswith('wpa_supplicant@'):
@@ -88,7 +89,7 @@ class SimTransition(manet_ap_mesh.Transition):
             if args[3:5] == ['set', 'txpower'] and not sim.ignore_power:
                 iface = IFACE if args[2] == 'phy1' else OTHER
                 sim.power[iface] = float(args[6]) / 100 if args[5] == 'fixed' else 23
-            return sim.caps
+            return sim.dfs if args[-1] == 'channels' else sim.caps
         elif args[0] == 'wpa_cli':
             if f'wpa_supplicant@{args[4]}.service' not in sim.active:
                 raise fail
@@ -130,17 +131,21 @@ class Harness(unittest.TestCase):
             'MANET_RADIO_STATE_FILE': str(self.lib / 'mesh_radio_state.json'),
             'MANET_BOOT_ID_FILE': str(self.root / 'boot'),
             'MANET_STATIC_CHANNELS': str(self.plan), 'REGISTRY_FILE': str(self.registry),
-            'MANET_TIME_RUN_DIR': str(self.root / 'run')})
+            'MANET_TIME_RUN_DIR': str(self.root / 'run'),
+            'MANET_HOSTAPD_CONF': str(self.root / 'hostapd.conf'),
+            'MANET_AP_SSID_IDENTITY': str(self.root / 'ap-ssid')})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.conf(acs='n')
-        # Provisioned: wlan0 meshes on 2.4, wlan1 was the 5 GHz mesh radio
-        # before setup assigned it to the EUD AP and cleared its active roles.
-        self.write('ap_interface', IFACE)
-        self.write('ap_mesh_band', '5')
-        self.write('mesh_if', OTHER)
+        suffix = mock.patch('manet_eud_ap.ap_suffix', return_value='abcd')
+        suffix.start(); self.addCleanup(suffix.stop)
+        self.write('ap_interface', '')
+        self.write('mesh_if', OTHER + '\n' + IFACE)
         self.write('mesh_24_if', OTHER)
-        self.write('mesh_5_if', '')
+        self.write('mesh_5_if', IFACE)
+        manet_ap_mesh.Transition().borrow_file.parent.mkdir(parents=True, exist_ok=True)
+        manet_ap_mesh.Transition().borrow_file.write_text(IFACE + ' 5\n')
+        manet_ap_mesh.Transition().ap_file.write_text(IFACE + '\n')
         # The original bug: a supplicant file left from long ago.
         stale = 'network={\n    ssid="old"\n    frequency=5745\n    sae_password="old-key-1"\n}\n'
         (self.wpa / f'wpa_supplicant-{IFACE}.conf').write_text(stale)
@@ -152,7 +157,8 @@ class Harness(unittest.TestCase):
     def conf(self, acs='n', ssid='mesh-net', key='current-key-1'):
         (self.root / 'mesh.conf').write_text(
             f'mesh_ssid={ssid}\nmesh_key={key}\nregulatory_domain=US\nacs={acs}\n'
-            'max_euds_per_node=5\n')
+            'max_euds_per_node=5\neud=wired\nlan_ap_ssid=EUD\nlan_ap_key=test-passphrase\n')
+        (self.root / 'hostapd.conf').write_text(f'interface={IFACE}\nssid=EUD-abcd\n')
 
     def write(self, name, value):
         (self.lib / name).write_text(value + '\n' if value else '')
@@ -160,6 +166,22 @@ class Harness(unittest.TestCase):
     def read(self, name):
         path = self.lib / name
         return path.read_text().strip() if path.exists() else None
+
+    def meshing(self):
+        static.save('5', 5200, self.plan)
+        self.transition().to_mesh()
+        self.radio.active.discard('hostapd.service')
+        with (self.root / 'mesh.conf').open('a') as conf:
+            conf.write('eud=wireless\n')
+
+        phy = self.root / 'net/wlan1/phy80211'
+        phy.mkdir()
+        (phy.parent / 'flags').write_text('0x1')
+        (phy / 'name').write_text('phy1')
+        (phy / 'macaddress').write_text('00:11:22:33:44:55')
+        self.env_network = mock.patch.dict(os.environ, MANET_NETWORKD_DIR=str(self.root / 'network'))
+        self.env_network.start()
+        self.addCleanup(self.env_network.stop)
 
     def transition(self):
         return SimTransition(self.radio, self.wpa)
@@ -196,13 +218,14 @@ class PowerOwnershipTests(Harness):
                 self.assertRaisesRegex(RuntimeError, 'cap did not stick'):
             manet_ap_mesh.main()
 
-    def test_ap_power_requires_both_ap_type_and_no_active_mesh_role(self):
-        for kind, members, expected in [('AP', OTHER, True), ('mesh point', OTHER, False),
-                                        ('managed', OTHER, False), ('AP', OTHER + ' ' + IFACE, False)]:
-            with self.subTest(kind=kind, members=members):
+    def test_ap_power_requires_ap_type_and_runtime_ownership(self):
+        for kind, borrowed, expected in [('AP', True, True), ('mesh point', True, False),
+                                         ('managed', True, False), ('AP', False, False)]:
+            with self.subTest(kind=kind, borrowed=borrowed):
                 self.radio.kind[IFACE] = kind
                 self.radio.power[IFACE] = 23
-                self.write('mesh_if', members)
+                if not borrowed:
+                    self.transition().borrow_file.unlink()
                 self.radio.calls.clear()
                 self.assertEqual(self.transition().ap_power()['changed'], expected)
                 self.assertEqual('iw phy phy1 set txpower fixed 500' in self.radio.calls, expected)
@@ -216,10 +239,15 @@ class PowerOwnershipTests(Harness):
                     device.mkdir()
                     (device / 'driver').symlink_to(self.root / 'morse_usb')
                 self.radio.calls.clear()
+                self.write('ap_interface', IFACE)
+                with (self.root / 'mesh.conf').open('a') as conf:
+                    conf.write('eud=wireless\n')
                 for action in ('prepare_ap', 'ap_power', 'to_mesh'):
                     with self.assertRaisesRegex(ValueError, 'HaLow'):
                         getattr(self.transition(), action)()
-                self.assertFalse(self.radio.calls)
+                self.assertFalse(any(c.startswith(('ip ', 'iw ', 'batctl ')) for c in self.radio.calls))
+                self.transition().ap_file.parent.mkdir(parents=True, exist_ok=True)
+                self.transition().ap_file.write_text(IFACE + '\n')
 
     def test_successful_setter_without_effect_is_an_error(self):
         self.radio.ignore_power = True
@@ -302,11 +330,12 @@ class ToMeshTests(Harness):
     def rollback_case(self):
         before = {name: self.read(name) for name in ('mesh_if', 'mesh_24_if', 'mesh_5_if')}
         live = self.live()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
             self.transition().to_mesh()
         self.assertEqual({name: self.read(name) for name in before}, before)
         self.assertEqual(self.live(), live)
-        self.assertIn('hostapd.service', self.radio.active)
+        self.assertNotIn('hostapd.service', self.radio.active)
+        self.assertTrue(self.transition().borrow_file.exists())
         self.assertNotIn(IFACE, self.radio.bat)
         self.assertNotIn(f'wpa_supplicant@{IFACE}.service', self.radio.active)
 
@@ -324,7 +353,10 @@ class ToMeshTests(Harness):
             self.rollback_case()
 
     def test_ap_only_radio_is_never_meshed(self):
-        self.write('ap_mesh_band', '')
+        self.transition().borrow_file.unlink()
+        self.write('ap_interface', IFACE)
+        self.write('mesh_5_if', '')
+        self.write('mesh_if', OTHER)
         result = self.transition().to_mesh()
         self.assertEqual(result['mode'], 'off')
         self.assertIsNone(self.read('mesh_5_if') or None)
@@ -341,39 +373,34 @@ class ToMeshTests(Harness):
         self.assertNotIn(IFACE, self.radio.bat)
         self.assertNotIn(f'wpa_supplicant@{IFACE}.service', self.radio.active)
 
-    def test_missing_capability_metadata_refuses_without_touching_ap(self):
-        (self.lib / 'ap_mesh_band').unlink()
-        with self.assertRaises((ValueError, RuntimeError)):
-            self.transition().to_mesh()
-        self.assertIn('hostapd.service', self.radio.active)
-        self.assertEqual(self.read('mesh_5_if'), '')
-
-    def test_empty_role_files_are_handled(self):
-        for name in ('mesh_if', 'mesh_24_if', 'mesh_5_if'):
-            self.write(name, '')
-        static.save('5', 5180, self.plan)
-        result = self.transition().to_mesh()
-        self.assertEqual(result['mode'], 'mesh')
-        self.assertEqual(self.read('mesh_if').split(), [IFACE])
+    def test_no_borrow_after_reboot_leaves_provisioned_mesh_unchanged(self):
+        self.transition().borrow_file.unlink()
+        self.transition().ap_file.unlink()
+        self.radio.active.remove('hostapd.service')
+        self.assertFalse(self.transition().to_mesh()['changed'])
+        self.assertEqual(self.read('mesh_5_if'), IFACE)
+        self.assertEqual(self.radio.calls, [])
 
     def test_band_owned_by_another_radio_refuses(self):
         self.write('mesh_5_if', 'wlan3')
         with self.assertRaises(RuntimeError):
             self.transition().to_mesh()
         self.assertEqual(self.read('mesh_5_if'), 'wlan3')
-        self.assertIn('hostapd.service', self.radio.active)
+        self.assertTrue(self.transition().borrow_file.exists())
 
-    def test_forbidden_plan_frequency_keeps_ap(self):
+    def test_forbidden_plan_frequency_keeps_borrow_for_retry(self):
         static.save('5', 5260, self.plan)      # radar channel on this PHY
         with self.assertRaises((ValueError, RuntimeError)):
             self.transition().to_mesh()
-        self.assertIn('hostapd.service', self.radio.active)
+        self.assertNotIn('hostapd.service', self.radio.active)
+        self.assertTrue(self.transition().borrow_file.exists())
 
-    def test_malformed_static_plan_keeps_ap(self):
+    def test_malformed_static_plan_keeps_borrow_for_retry(self):
         self.plan.write_text('{')
         with self.assertRaises((ValueError, RuntimeError)):
             self.transition().to_mesh()
-        self.assertIn('hostapd.service', self.radio.active)
+        self.assertNotIn('hostapd.service', self.radio.active)
+        self.assertTrue(self.transition().borrow_file.exists())
 
     def test_acs_without_live_destination_uses_anchor(self):
         self.conf(acs='y')
@@ -438,21 +465,22 @@ class AgreementTests(Harness):
         self.keep(self.destination({'2.4': 2462}))
         self.assertEqual(self.transition().to_mesh()['frequency'], 5180)
 
-    def assert_ap_kept(self):
+    def assert_borrow_kept(self):
         before = {name: self.read(name) for name in ('mesh_if', 'mesh_24_if', 'mesh_5_if')}
         with self.assertRaises(RuntimeError):
             self.transition().to_mesh()
-        self.assertIn('hostapd.service', self.radio.active)
+        self.assertNotIn('hostapd.service', self.radio.active)
+        self.assertTrue(self.transition().borrow_file.exists())
         self.assertEqual({name: self.read(name) for name in before}, before)
         self.assertNotIn(IFACE, self.radio.bat)
 
-    def test_agreement_in_progress_keeps_serving_ap(self):
+    def test_agreement_in_progress_defers_mesh_rejoin(self):
         (self.root / 'run' / 'manet-acs-busy').write_text(f'{self.BOOT} 160.5\n')
         with mock.patch.object(manet_ap_mesh.time, 'clock_gettime', return_value=100.5):
             for step in (0, 3600, -3600, 137):
                 with self.subTest(step=step), mock.patch.object(manet_ap_mesh.time, 'time', return_value=1800000000 + step):
-                    self.assert_ap_kept()
-        self.assertNotIn('systemctl stop hostapd.service', self.radio.calls)
+                    self.assert_borrow_kept()
+        self.assertIn('systemctl stop hostapd.service ap-txpower.service', self.radio.calls)
 
     def test_expired_foreign_boot_and_malformed_busy_markers_do_not_block_ap_return(self):
         busy = self.root / 'run' / 'manet-acs-busy'
@@ -463,12 +491,12 @@ class AgreementTests(Harness):
                 freq, _ = self.transition().select_frequency(IFACE, '5', True)
                 self.assertEqual(freq, 5180)
 
-    def test_held_channel_lock_keeps_serving_ap(self):
+    def test_held_channel_lock_defers_mesh_rejoin(self):
         # A tourguide visit holds this lock for its whole duration.
         with open(self.root / 'run' / 'channel.lock', 'a') as held, \
                 mock.patch.object(manet_ap_mesh, 'LOCK_TIMEOUT', 0.2):
             fcntl.flock(held, fcntl.LOCK_EX)
-            self.assert_ap_kept()
+            self.assert_borrow_kept()
 
 
 class RegistryValidationTests(Harness):
@@ -489,41 +517,92 @@ class RegistryValidationTests(Harness):
 
 
 class PrepareApTests(Harness):
-    def meshing(self):
-        static.save('5', 5200, self.plan)
-        self.transition().to_mesh()
-        self.radio.active.discard('hostapd.service')
-
-    def test_prepare_ap_withdraws_roles_and_detaches(self):
+    def test_mesh_hotspot_keeps_supplicant_batman_and_power(self):
         self.meshing()
-        result = self.transition().prepare_ap()
-        self.assertEqual(result['mode'], 'ap')
-        self.assertEqual(self.read('mesh_5_if'), '')
-        self.assertEqual(self.read('mesh_if').split(), [OTHER])
-        self.assertEqual(self.read('mesh_24_if'), OTHER)
-        self.assertNotIn(IFACE, self.radio.bat)
-        self.assertNotIn(f'wpa_supplicant@{IFACE}.service', self.radio.active)
-        self.assertEqual(self.radio.kind[IFACE], 'managed')
+        radio = self.transition()
+        self.assertEqual(radio.prepare_ap()['mode'], 'mesh-ap')
+        self.assertEqual(self.read('mesh_5_if'), IFACE)
+        self.assertEqual(self.read('mesh_if').split(), [OTHER, IFACE])
+        self.assertFalse(radio.borrow_file.exists())
+        self.assertEqual(radio.ap_file.read_text().strip(), 'manetap')
+        self.assertIn(IFACE, self.radio.bat)
+        self.assertIn(f'wpa_supplicant@{IFACE}.service', self.radio.active)
+        self.assertEqual(self.radio.kind[IFACE], 'mesh point')
+        self.assertIn('channel=40\n', (self.root / 'hostapd.conf').read_text())
+        self.assertIn('beacon_int=100', self.live())
+        self.assertFalse(radio.ap_power()['changed'])
 
-    def test_prepare_ap_failure_restores_previous_mesh(self):
+    def test_prepare_ap_failure_leaves_mesh_alone(self):
         self.meshing()
-        self.radio.fail_on.add(f'iw dev {IFACE} set type managed')
-        with self.assertRaises(subprocess.CalledProcessError):
+        self.radio.fail_on.add('iw phy phy1 interface add manetap type __ap addr 02:11:22:33:44:55')
+        with self.assertRaises(RuntimeError):
             self.transition().prepare_ap()
         self.assertEqual(self.read('mesh_5_if'), IFACE)
-        self.assertIn(IFACE, self.read('mesh_if').split())
         self.assertIn(IFACE, self.radio.bat)
         self.assertEqual((self.radio.kind[IFACE], self.radio.freq[IFACE]), ('mesh point', 5200))
 
-    def test_round_trip_returns_on_the_plan_changed_while_ap(self):
+    def test_dedicated_ap_keeps_both_mesh_radios(self):
         self.meshing()
-        self.transition().prepare_ap()
-        self.radio.active.add('hostapd.service')
-        # An authenticated static change arrives while the radio is the AP;
-        # absent-band nodes save the plan without touching the radio.
-        static.save('5', 5220, self.plan)
+        self.write('ap_interface', 'wlan3')
+        self.assertEqual(self.transition().prepare_ap()['mode'], 'ap')
+        self.assertFalse(self.transition().borrow_file.exists())
+        self.assertEqual(self.transition().ap_file.read_text().strip(), 'wlan3')
+        self.assertEqual(self.radio.bat, {OTHER, IFACE})
+
+    def test_first_mesh_radio_is_borrowed_when_5_ghz_role_is_absent(self):
+        self.meshing()
+        self.write('mesh_5_if', '')
+        self.write('mesh_if', OTHER)
+        with mock.patch.object(sys, 'stderr', new_callable=io.StringIO) as warning:
+            self.transition().prepare_ap()
+        self.assertIn('Borrowing first mesh interface wlan0', warning.getvalue())
+        self.assertEqual(self.transition().borrow_file.read_text(), OTHER + ' 2.4\n')
+        self.assertEqual(self.read('mesh_24_if'), OTHER)
         self.transition().to_mesh()
-        self.assertEqual(self.radio.freq[IFACE], 5220)
+        self.assertIn(OTHER, self.radio.bat)
+
+    def test_wired_switch_uses_credentials_saved_after_setup(self):
+        from manet_eud_ap import EudSsid, apply_local
+        self.meshing()
+        self.conf(acs='n')
+        radio = self.transition()
+        name = EudSsid(radio.conf)
+        name.hostapd.unlink()
+        name.identity.write_text('\n')
+        radio.conf.write_text(radio.conf.read_text().replace('lan_ap_ssid=EUD', 'lan_ap_ssid=')
+                              .replace('lan_ap_key=test-passphrase', 'lan_ap_key='))
+        with mock.patch.dict(os.environ, MANET_RADIO_SETUP_LOCK=str(self.root / 'setup.lock')), \
+                mock.patch.object(manet_ap_mesh, 'Transition', return_value=radio), \
+                mock.patch('manet_eud_ap.restart_hostapd'):
+            apply_local({'lan_ap_key': 'new-ap-password'}, radio.conf)
+            self.assertFalse(name.hostapd.exists())
+            name.apply((1, 'Field'))
+            self.assertIn('interface=manetap\n', name.hostapd.read_text())
+            self.assertIn('wpa_passphrase=new-ap-password\n', name.hostapd.read_text())
+            self.assertFalse(radio.borrow_file.exists())
+            apply_local({'eud': 'wireless'}, radio.conf)
+            radio.prepare_ap()
+            self.assertFalse(radio.borrow_file.exists())
+            self.assertIn(IFACE, self.radio.bat)
+            apply_local({'eud': 'wired'}, radio.conf)
+            radio.to_mesh()
+            self.assertFalse(radio.borrow_file.exists())
+            self.assertIn(IFACE, self.radio.bat)
+
+    def test_no_start_before_mesh_or_radar_clearance(self):
+        self.meshing()
+        self.radio.freq[IFACE] = None
+        with self.assertRaisesRegex(ValueError, 'Waiting'):
+            self.transition().prepare_ap()
+        self.radio.freq[IFACE] = 5260
+        for state in ('unavailable', 'usable', 'available'):
+            self.radio.dfs = f'* 5260 MHz [52]\n  DFS state: {state} (for 9 sec)\n'
+            if state == 'available':
+                self.transition().prepare_ap()
+                self.assertIn('channel=52\n', (self.root / 'hostapd.conf').read_text())
+            else:
+                with self.assertRaisesRegex(ValueError, 'clearance'):
+                    self.transition().prepare_ap()
 
 
 if __name__ == '__main__':

@@ -21,7 +21,7 @@ import re
 import sys
 import tempfile
 
-from manet_config_io import ensure_ap_pmf
+from manet_config_io import ensure_ap_pmf, private_radio_config
 
 # Must match uses_eu_halow_region() in radio-setup.sh.
 EU_HALOW_COUNTRIES = frozenset(
@@ -57,6 +57,8 @@ def paths():
 def write(path, content):
     """Atomic replace, keeping the existing file's mode."""
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    if private_radio_config(path):
+        mode = 0o600
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.')
     try:

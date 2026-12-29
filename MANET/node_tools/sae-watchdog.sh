@@ -33,7 +33,7 @@ restart_mesh() {
     log "Triggered by: $reason"
     log "Restarting wpa_supplicant for all standard mesh interfaces..."
 
-    STANDARD_MESH_INTERFACES="$(cat "$MESH_IF_FILE" 2>/dev/null)"
+    STANDARD_MESH_INTERFACES="$(active_mesh_role "$MESH_IF_FILE")"
     for iface in $STANDARD_MESH_INTERFACES; do
         if ! radio_iface_enabled "$iface"; then
             log "Skipping wpa_supplicant@${iface}.service (radio-state says down)"
@@ -60,7 +60,7 @@ bat0_has_all_interfaces() {
     local members
     # Match interface-name prefixes in batctl if output, ignoring status text.
     members=$(batctl if 2>/dev/null) || return 1
-    for iface in $STANDARD_MESH_INTERFACES; do
+    for iface in $(active_mesh_role "$MESH_IF_FILE"); do
         radio_iface_enabled "$iface" || continue
         [[ $'\n'"$members" == *$'\n'"${iface}:"* ]] || return 1
     done
@@ -73,8 +73,7 @@ bat0_has_all_interfaces() {
 JOURNAL_ARGS=()
 waiting=""
 while :; do
-    STANDARD_MESH_INTERFACES=""
-    [ -s "$MESH_IF_FILE" ] && STANDARD_MESH_INTERFACES=$(<"$MESH_IF_FILE")
+    STANDARD_MESH_INTERFACES=$(active_mesh_role "$MESH_IF_FILE")
     JOURNAL_ARGS=()
     for iface in $STANDARD_MESH_INTERFACES; do
         radio_iface_enabled "$iface" || continue

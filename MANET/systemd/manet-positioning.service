@@ -7,7 +7,8 @@ Type=simple
 # Fixed public aliases; the daemon itself writes only its owned runtime dir.
 ExecStartPre=+/usr/bin/ln -sfn /run/manet-positioning/position.json /run/manet-position.json
 ExecStartPre=+/usr/bin/ln -sfn /run/manet-positioning/spoof.json /run/manet-spoof.json
-ExecStart=/usr/bin/python3 -B /usr/local/bin/manet-positioning.py
+ExecStartPre=+/usr/bin/python3 -B /usr/local/bin/manet-positioning.py --export-config /run/manet-positioning/config
+ExecStart=/usr/bin/python3 -B /usr/local/bin/manet-positioning.py --config /run/manet-positioning/config
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=10

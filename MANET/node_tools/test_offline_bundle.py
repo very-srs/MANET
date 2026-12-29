@@ -147,8 +147,9 @@ class FlasherToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exactly the programs'):
             PUBLISH.check_flasher_tools(json.dumps(missing))
 
-    def test_flasher_zip_carries_the_pins(self):
-        self.assertIn('flasher-tools.json', PUBLISH.PROVISIONING)
+    def test_flasher_zip_carries_the_pins_and_mesh_pki_helpers(self):
+        for name in ('flasher-tools.json', 'mesh-pki.py', 'mesh-pki.ps1', 'mesh-pki-install.sh'):
+            self.assertIn(name, PUBLISH.PROVISIONING)
 
 
 class OfflineManifestTests(unittest.TestCase):

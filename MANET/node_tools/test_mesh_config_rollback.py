@@ -145,6 +145,10 @@ class RollbackScriptTests(RollbackHarness):
         self.assertEqual(((self.state / 'state').stat().st_mode & 0o777), 0o600)
 
     def test_lost_peer_restores_snapshot_after_deadline_across_processes(self):
+        halow = self.wpa / 'wpa_supplicant-wlan1-s1g.conf'
+        halow.write_text(self.old_supplicant)
+        halow.chmod(0o644)
+        self.conf.chmod(0o644)
         self.assertIn('PEERS_BEFORE=1\n', self.arm())
         self.changed()
         self.peers([])
@@ -161,6 +165,8 @@ class RollbackScriptTests(RollbackHarness):
         result = self.call('check')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.conf.read_text(), self.old_config)
+        self.assertEqual(self.conf.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(halow.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.supplicant.read_text(), self.old_supplicant)
         self.assertFalse(self.state.exists())
         self.assertTrue(all(not (self.runtime / name).exists() for name in volatile))

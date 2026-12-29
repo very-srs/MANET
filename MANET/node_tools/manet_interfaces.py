@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from manet_peer_radios import WLAN_IFACES, interfaces_for_telemetry
+from manet_peer_radios import TELEMETRY_IFACES, interfaces_for_telemetry
 
 
 def command(*args):
@@ -56,7 +56,7 @@ def collect(sysnet=Path('/sys/class/net'), no_mesh=Path('/var/lib/no_mesh_if')):
     result = []
     for row in raw:
         name = row.get('ifname')
-        if name not in WLAN_IFACES:
+        if name not in TELEMETRY_IFACES:
             continue
         iw = wireless.get(name, {}).copy()
         driver_path = sysnet / name / 'device/driver'
@@ -70,7 +70,9 @@ def collect(sysnet=Path('/sys/class/net'), no_mesh=Path('/var/lib/no_mesh_if')):
             from manet_radio import get_halow_driver_info
             iw.update(get_halow_driver_info(name))
         role = 'other'
-        if name == owner:
+        if name == 'manetap':
+            role = 'ap'
+        elif name == owner:
             role = 'uplink'
         elif name in bat or (name not in excluded and iw.get('type') != 'AP' and name not in mastered):
             role = 'mesh'

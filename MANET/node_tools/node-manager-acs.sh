@@ -863,6 +863,7 @@ should_perform_tourguide() {
 log "Starting Mesh Node Manager."
 MY_MAC=$(cat "/sys/class/net/${CONTROL_IFACE}/address")
 log "Node MAC: ${MY_MAC}"
+RADIO_CERT_FP=$(radio_cert_fingerprint) || log "WARN: cannot fingerprint the radio certificate"
 load_mesh_roles
 log "Mesh roles: 2.4G=${WPA_IFACE_2_4:-unset}, 5G=${WPA_IFACE_5_0:-unset}"
 
@@ -896,9 +897,9 @@ while true; do
     sync_alfred_command "$RADIO_STATE_SYNC" 71 || true
 
     # === ALFRED CONFIG SYNC ===
-    # Same shape for mesh configuration: stage what the operator broadcast,
-    # publish an ACK, and apply once activate_at passes.
-    sync_alfred_command "$CONFIG_SYNC" 70 || true
+    # Stage and ACK shared configuration, then apply it once due. Check
+    # telemetry for an EUD Wi-Fi name even when no transaction is live.
+    sync_alfred_command "$CONFIG_SYNC" 70 eud-catch-up || true
 
     # Check locally whether a disruptive config change needs rollback.
     [ -x "$CONFIG_ROLLBACK" ] && "$CONFIG_ROLLBACK" check || true
@@ -945,6 +946,7 @@ while true; do
                 "--ipv4-chunk-size" "$(cat /var/run/my_ipv4_chunk_size 2>/dev/null || echo 0)"
             )
             [ -n "$MY_CHUNK" ] && [ -n "$IDENT_IPV4" ] && IDENTITY_ARGS+=("--ipv4-address" "$IDENT_IPV4")
+            [ -n "$RADIO_CERT_FP" ] && IDENTITY_ARGS+=("--radio-cert-fp" "$RADIO_CERT_FP")
 
             IDENTITY_PAYLOAD=$("$ENCODER_PATH" identity "${IDENTITY_ARGS[@]}" 2>/dev/null)
             if [ -n "$IDENTITY_PAYLOAD" ]; then
@@ -1042,6 +1044,7 @@ while true; do
             [ -n "$IS_NTP_FLAG" ] && ENCODER_ARGS+=("$IS_NTP_FLAG")
             [ -n "$IS_MEDIAMTX_FLAG" ] && ENCODER_ARGS+=("$IS_MEDIAMTX_FLAG")
             [ -n "$IS_MUMBLE_FLAG" ] && ENCODER_ARGS+=("$IS_MUMBLE_FLAG")
+            [ -s /run/manet-ots/vip ] && ENCODER_ARGS+=("--is-tak-server")
             # Bootstrap election needs every lobby node's scan report replicated
             [ "$BOOTSTRAPPING" = true ] && \
                 ENCODER_ARGS+=("--channel-report-json" "$(fresh_scan_report)")
@@ -1193,6 +1196,7 @@ while true; do
             [ -n "$IS_NTP_FLAG" ] && ENCODER_ARGS+=("$IS_NTP_FLAG")
             [ -n "$IS_MEDIAMTX_FLAG" ] && ENCODER_ARGS+=("$IS_MEDIAMTX_FLAG")
             [ -n "$IS_MUMBLE_FLAG" ] && ENCODER_ARGS+=("$IS_MUMBLE_FLAG")
+            [ -s /run/manet-ots/vip ] && ENCODER_ARGS+=("--is-tak-server")
             [ -n "$LIMP_MODE_FLAG" ] && ENCODER_ARGS+=("$LIMP_MODE_FLAG")
 
             # --- GPS Location ---

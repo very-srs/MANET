@@ -60,6 +60,9 @@ hop_to_lobby_frequency() {
     local conf=$3
 
     sed -i "s/frequency=.*/frequency=${freq}/" "$conf"
+    if [ "$iface" = "$WPA_IFACE_5_0" ] && [ "$(active_eud_ap)" = manetap ]; then
+        python3 "${MANET_TOOLS_DIR:-/usr/local/bin}/manet_ap_mesh.py" pause "$iface" || return 1
+    fi
     timeout 3 wpa_cli -i "$iface" reconfigure >/dev/null 2>&1 || return 1
 
     # Extract MHz from iw's parenthesized channel frequency.
@@ -92,6 +95,9 @@ hop_to_data_frequency() {
     local landed i
     sed -i "s/frequency=.*/frequency=${freq}/" "$conf" || return 1
     timeout 2 iw dev "$iface" set bitrates
+    if [ "$iface" = "$WPA_IFACE_5_0" ] && [ "$(active_eud_ap)" = manetap ]; then
+        python3 "${MANET_TOOLS_DIR:-/usr/local/bin}/manet_ap_mesh.py" pause "$iface" || return 1
+    fi
     timeout 3 wpa_cli -i "$iface" reconfigure >/dev/null 2>&1
     for i in {1..20}; do
         landed=$(timeout 2 iw dev "$iface" info 2>/dev/null | grep -oP 'channel.*\((\K[0-9]+)' || true)

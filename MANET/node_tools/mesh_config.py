@@ -1,8 +1,7 @@
 """Split per-node EUD/AP settings from mesh-wide config packages.
 
-Alfred type 70 is for settings every radio must share (mesh SSID, SAE key,
-CIDR, services). EUD AP settings stay local to avoid renaming other nodes'
-client access points.
+Alfred type 70 stages shared settings, including the EUD Wi-Fi base name.
+The EUD mode and AP password belong to each radio.
 """
 
 import ipaddress
@@ -11,21 +10,41 @@ import re
 
 from manet_config_io import atomic_write, rewrite_keys
 
-SAFE_KEYS = ('admin_password', 'mtx', 'mumble', 'auto_update')
+SAFE_KEYS = ('admin_password', 'mtx', 'mumble', 'auto_update', 'lan_ap_ssid')
 DANGEROUS_KEYS = ('mesh_ssid', 'mesh_key', 'ipv4_network')
 MESH_KEYS = frozenset(SAFE_KEYS + DANGEROUS_KEYS + ('regulatory_domain', 'acs'))
 
 LOCAL_KEYS = frozenset({
     'eud',
-    'lan_ap_ssid',
     'lan_ap_key',
     'max_euds_per_node',
-    'operator_name',
+    'device_name',
 })
 
 # These flash-time settings are stripped from Alfred, but never rewritten.
-LOCAL_APPLY_KEYS = LOCAL_KEYS - {'max_euds_per_node', 'lan_ap_ssid'}
-AP_SSID_FIXED = 'AP SSID is set at flash and cannot be changed on this node'
+LOCAL_APPLY_KEYS = LOCAL_KEYS - {'max_euds_per_node'}
+AP_SSID_MESH_ONLY = 'Change the EUD Wi-Fi name through mesh configuration'
+MAX_EUD_SSID_EPOCH = 2**32 - 1
+EUD_SSID_REQUIRED = 'Set and apply the mesh EUD Wi-Fi name first.'
+EUD_KEY_REQUIRED = 'Enter this radio’s EUD Wi-Fi password (8-63 printable ASCII characters).'
+
+
+def valid_eud_ssid_epoch(epoch, minimum=0):
+    """Accept an integer in the telemetry counter range."""
+    return type(epoch) is int and minimum <= epoch <= MAX_EUD_SSID_EPOCH
+
+
+def package_eud_ssid(package):
+    """Return an explicit type-70 name and epoch, or reject malformed metadata."""
+    config = package['config']
+    if 'lan_ap_ssid' not in config:
+        if 'eud_ssid_epoch' in package:
+            raise ValueError('EUD Wi-Fi epoch requires a name')
+        return None
+    epoch, base = package.get('eud_ssid_epoch'), config['lan_ap_ssid']
+    if not valid_eud_ssid_epoch(epoch, minimum=1) or not valid_value('lan_ap_ssid', base)[0]:
+        raise ValueError('Invalid mesh EUD Wi-Fi name or epoch')
+    return epoch, base
 
 
 def valid_value(key, value):
@@ -34,6 +53,8 @@ def valid_value(key, value):
         return False, 'unknown setting'
     if not isinstance(value, str):
         return False, 'not a string'
+    if key == 'lan_ap_key':
+        return (True, '') if re.fullmatch(r'[ -~]{8,63}', value) else (False, EUD_KEY_REQUIRED)
     # Reject quote delimiters, C0 controls and DEL before rendering config.
     if re.search(r'["\'\x00-\x1f\x7f]', value):
         return False, 'contains a quote or control character'
@@ -47,11 +68,9 @@ def valid_value(key, value):
         limit = 27 if key == 'lan_ap_ssid' else 32  # -xxxx node suffix
         if not 1 <= length <= limit:
             return False, f'SSID must be 1-{limit} UTF-8 bytes before the node suffix'
-    elif key in ('mesh_key', 'lan_ap_key'):
+    elif key == 'mesh_key':
         if not 8 <= length <= 63:
             return False, 'wireless key must be 8-63 bytes'
-        if key == 'lan_ap_key' and not value.isascii():
-            return False, 'AP key must be printable ASCII'
     elif key == 'admin_password':
         if not value:
             return False, 'admin password must not be empty'
@@ -72,8 +91,8 @@ def valid_value(key, value):
         return False, 'must be a 2-letter country code'
     elif key == 'max_euds_per_node' and (not value.isascii() or not value.isdigit() or int(value) > 253):
         return False, 'must be a number 0-253'
-    elif key == 'operator_name' and length > 32:
-        return False, 'operator name must be 32 UTF-8 bytes or fewer'
+    elif key == 'device_name' and length > 32:
+        return False, 'must be 32 UTF-8 bytes or fewer'
     return True, ''
 
 
@@ -81,10 +100,10 @@ def validate_config(config, current=None, local=False):
     """Check allowed settings and room for the provisioned node allocation."""
     if not isinstance(config, dict) or not config:
         return False, 'No configuration provided'
-    allowed = MESH_KEYS | LOCAL_KEYS if local else MESH_KEYS
+    allowed = LOCAL_KEYS if local else MESH_KEYS
     for key, value in config.items():
         if key == 'lan_ap_ssid' and local:
-            return False, AP_SSID_FIXED
+            return False, AP_SSID_MESH_ONLY
         if key not in allowed:
             return False, f'unknown setting {key!r}'
         ok, why = valid_value(key, value)
@@ -104,16 +123,27 @@ def validate_config(config, current=None, local=False):
     return True, ''
 
 
+def validate_eud_mode(changes, current):
+    """Check local mode changes against the applied name and effective password."""
+    if changes.get('eud') in ('wireless', 'auto'):
+        if not valid_value('lan_ap_ssid', current.get('lan_ap_ssid', ''))[0]:
+            return False, EUD_SSID_REQUIRED
+        if not valid_value('lan_ap_key', changes.get('lan_ap_key', current.get('lan_ap_key', '')))[0]:
+            return False, EUD_KEY_REQUIRED
+    return True, ''
+
+
 def submitted_changes(config, current):
     """Keep changed form fields and unknown keys (which validation must reject).
 
     Existing values need not pass current rules when editing an unrelated
-    setting. Empty fields leave the value alone except operator_name, which
-    can be cleared to remove the optional label.
+    setting. Empty fields generally leave the value alone. A device name can
+    be cleared, and an attempt to clear the mesh EUD Wi-Fi name is validated.
     """
     return {key: value for key, value in config.items()
             if key not in MESH_KEYS | LOCAL_KEYS
-            or (not (value == '' and key != 'operator_name'
+            or (key == 'lan_ap_ssid' and value == '')
+            or (not (value == '' and key not in {'device_name', 'lan_ap_ssid'}
                      and key in MESH_KEYS | LOCAL_APPLY_KEYS)
                 and value != current.get(key, ''))}
 
@@ -126,14 +156,14 @@ def strip_local_keys(config):
 
 
 def local_changes(config, current):
-    """Local edits, allowing an empty operator name to clear its label."""
+    """Local edits, allowing an empty device name to clear its label."""
     if not isinstance(config, dict):
         return {}
     current = current or {}
     changed = {}
     for key in LOCAL_APPLY_KEYS:
         val = config.get(key)
-        if val is None or (val == '' and key != 'operator_name'):
+        if val is None or (val == '' and key != 'device_name'):
             continue
         if str(val) != str(current.get(key, '')):
             changed[key] = val
@@ -159,7 +189,7 @@ def apply_local_to_conf(changes, mesh_conf):
     if not changes:
         return []
     if 'lan_ap_ssid' in changes:
-        raise ValueError(AP_SSID_FIXED)
+        raise ValueError(AP_SSID_MESH_ONLY)
     changes = {k: v for k, v in changes.items() if k in LOCAL_APPLY_KEYS}
     if not changes:
         return []

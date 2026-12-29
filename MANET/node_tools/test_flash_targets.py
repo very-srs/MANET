@@ -107,7 +107,8 @@ class FlashTargetTests(unittest.TestCase):
     def test_flasher_holds_before_rpiboot_and_releases_on_exit(self):
         source = (Path(__file__).resolve().parents[1] / 'provisioning/linux-flasher.sh').read_text()
         self.assertLess(source.index('flash-target.py" hold-cm4'), source.index('sudo rpiboot\n'))
-        self.assertIn('trap release_automount_hold EXIT', source)
+        self.assertIn('trap cleanup_flash EXIT', source)
+        self.assertIn('cleanup_flash() {\n        release_automount_hold', source)
 
     def test_disk_sequence_change_invalidates_confirmation(self):
         with patch.object(Path, 'read_text', return_value='10'):

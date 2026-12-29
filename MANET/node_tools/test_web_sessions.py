@@ -192,9 +192,9 @@ class WebSessionTests(unittest.TestCase):
                              'mesh_key=radio-password\nlan_ap_key=ap-password\n')
 
     def request(self, method, path, body=b'', cookie='', client='127.0.0.1',
-                host='manet.local'):
+                host='manet.local', extra_headers=()):
         headers = [f'{method} {path} HTTP/1.1', f'Host: {host}',
-                   f'Content-Length: {len(body)}']
+                   f'Content-Length: {len(body)}', *extra_headers]
         if cookie:
             headers.append(f'Cookie: {status.PERF_AUTH_COOKIE}={cookie}')
         raw = ('\r\n'.join(headers) + '\r\n\r\n').encode() + body
@@ -204,6 +204,37 @@ class WebSessionTests(unittest.TestCase):
         response.begin()
         response.payload = response.read()
         return response
+
+    def test_wipe_order_requires_an_admin_session_and_same_origin_json(self):
+        endpoint = '/api/admin/radio-wipe'
+        headers = ('Content-Type: application/json', 'Origin: http://manet.local')
+        fp = 'ab' * 16
+        body = json.dumps({'fingerprint': fp, 'name': 'North', 'replace_oldest': ''}).encode()
+        token = self.store.login(self.password)
+        with patch.object(status, 'WipeState') as state:
+            self.assertEqual(self.request('POST', endpoint, body, extra_headers=headers).status, 401)
+            self.assertEqual(self.request('POST', endpoint, body, cookie=token).status, 415)
+            other = (headers[0], 'Origin: http://other.local')
+            self.assertEqual(self.request('POST', endpoint, body, cookie=token, extra_headers=other).status, 403)
+            self.assertEqual(self.request('POST', endpoint, b'[]', cookie=token, extra_headers=headers).status, 400)
+            state.assert_not_called()
+            response = self.request('POST', endpoint, body, cookie=token, extra_headers=headers)
+            self.assertEqual(response.status, 202)
+            state.return_value.issue.assert_called_once_with(fp, 'North', '')
+
+    def test_pages_admit_only_localhost_and_this_radios_pool(self):
+        dhcp = self.conf.parent / 'mesh-eud.conf'
+        with patch.object(status, 'ATAK_DHCP_CONF', dhcp):
+            # Before the radio claims a pool, a mesh address is refused.
+            self.assertEqual(self.request('GET', '/', client='10.30.2.5').status, 403)
+            self.assertEqual(self.request('GET', '/manage/', client='127.0.0.1').status, 401)
+            dhcp.write_text('dhcp-range=10.30.2.128,10.30.2.131,4m\n')
+            self.assertEqual(self.request('GET', '/manage/', client='10.30.2.130').status, 401)
+            # Another radio's EUD or the radio itself is outside this pool.
+            for client in ('10.30.2.140', '10.30.2.5'):
+                self.assertEqual(self.request('GET', '/manage/', client=client).status, 403)
+                self.assertEqual(self.request('POST', '/manage/login', b'password=x',
+                                              client=client).status, 403)
 
     def test_local_phone_management_pins_address_before_login(self):
         dhcp = self.conf.parent / 'mesh-eud.conf'
@@ -233,9 +264,10 @@ class WebSessionTests(unittest.TestCase):
                                         cookie=token, client='10.30.2.130',
                                         host='10.30.2.127')
                 self.assertEqual(response.status, 200)
-            # APIs and remote/tunnel clients retain their existing origin.
+            # Clients outside this radio's pool are refused, and APIs keep
+            # their existing origin.
             self.assertEqual(self.request('GET', '/manage/',
-                             client='10.30.2.140').status, 401)
+                             client='10.30.2.140').status, 403)
             self.assertEqual(self.request('GET', '/manage/api/uplink/wifi',
                              client='10.30.2.129').status, 401)
 
@@ -380,6 +412,59 @@ class WebSessionTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(response.getheader('Cache-Control'), 'no-store')
             config.assert_called_once()
+
+    def test_ots_host_requires_an_admin_session_and_same_origin_local_eud(self):
+        path = '/manage/api/ots'
+        body = b'{"enabled":true}'
+        headers = ('Content-Type: application/json',)
+        _, token = self.login()
+        with patch('manet_manage.OTS_READY') as prepared, \
+                patch('manet_manage.subprocess.run') as systemctl, \
+                patch.object(status, 'local_eud', return_value=False) as local:
+            prepared.is_file.return_value = True
+            self.assertEqual(self.request('POST', path, body, extra_headers=headers).status, 401)
+            self.assertEqual(self.request('POST', path, body, token, extra_headers=headers).status, 403)
+            local.return_value = True
+            foreign = headers + ('Origin: http://other.example',)
+            self.assertEqual(self.request('POST', path, body, token, extra_headers=foreign).status, 403)
+            systemctl.assert_not_called()
+            same_origin = headers + ('Origin: http://manet.local',)
+            self.assertEqual(self.request('POST', path, body, token, extra_headers=same_origin).status, 202)
+            self.assertEqual(systemctl.call_args.args[0],
+                             ['systemctl', '--no-block', 'enable', '--now', 'manet-ots.service'])
+
+    def test_ots_migration_targets_require_an_admin_on_the_active_host(self):
+        path = '/manage/api/ots/targets'
+        self.assertEqual(self.request('GET', path).status, 401)
+        _, token = self.login()
+        with patch('manet_manage.ots_status', return_value={'can_plan_migration': False}) as host, \
+                patch('manet_manage.STATUS_CACHE') as cache:
+            self.assertEqual(self.request('GET', path, cookie=token).status, 409)
+            cache.get.assert_not_called()
+            host.return_value['can_plan_migration'] = True
+            cache.get.return_value = [{'id': '01', 'hostname': 'peer', 'mbps': 43.2, 'state': 'ACTIVE'}]
+            self.assertEqual(self.request('GET', path, cookie=token).status, 200)
+
+    def test_ots_replica_checks_require_an_admin_session_and_local_eud(self):
+        path = '/manage/api/ots/replicas/check'
+        body = b'{"id":"020000000002"}'
+        headers = ('Content-Type: application/json', 'Origin: http://manet.local')
+        self.assertEqual(self.request('GET', '/manage/api/ots/replicas').status, 401)
+        _, token = self.login()
+        with patch('manet_manage.start_ots_check', return_value=(202, None)) as start, \
+                patch.object(status, 'local_eud', return_value=False) as local:
+            self.assertEqual(self.request('POST', path, body, extra_headers=headers).status, 401)
+            self.assertEqual(self.request('POST', path, body, token, extra_headers=headers).status, 403)
+            local.return_value = True
+            self.assertEqual(self.request('POST', path, b'{"id":"../x"}', token,
+                                         extra_headers=headers).status, 400)
+            start.assert_not_called()
+            self.assertEqual(self.request('POST', path, body, token, extra_headers=headers).status, 202)
+            start.assert_called_once_with('020000000002')
+            response = self.request('GET', '/manage/api/ots/replicas', cookie=token)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.payload),
+                             {'checks': {}, 'copies': [], 'actions': {}, 'handover': None})
 
     def test_password_change_and_missing_config_revoke_sessions(self):
         _, token = self.login()

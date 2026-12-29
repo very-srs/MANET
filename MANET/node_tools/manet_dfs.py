@@ -27,6 +27,31 @@ def netlink_messages(data):
         data = data[(size + 3) & ~3:]
 
 
+def subscribe_wireless(net):
+    """Subscribe a generic netlink socket to nl80211 MLME and config events."""
+    net.bind((0, 0))
+    net.settimeout(2)
+    body = struct.pack('BBH', 3, 1, 0) + attr(2, b'nl80211\0')
+    net.sendto(struct.pack('IHHII', 16 + len(body), 16, 1, 1, 0) + body, (0, 0))
+    data, address = net.recvfrom(65536)
+    if address[0] != 0:
+        raise ValueError('non-kernel netlink family reply')
+    families = [dict(attributes(body[4:])) for kind, seq, body in netlink_messages(data)
+                if kind == 16 and seq == 1 and len(body) >= 4]
+    if len(families) != 1:
+        raise ValueError('cannot resolve radar event family')
+    family = families[0]
+    family_id, = struct.unpack('H', family[1])
+    groups = {}
+    for _, group in attributes(family[7]):
+        fields = dict(attributes(group))
+        groups[fields[1].rstrip(b'\0')] = struct.unpack('I', fields[2])[0]
+    for name in (b'mlme', b'config'):
+        net.setsockopt(270, 1, groups[name])  # SOL_NETLINK, ADD_MEMBERSHIP
+    net.setblocking(False)
+    return family_id
+
+
 class RadarEvents:
     """Sleep on nl80211 and file changes. No timed wakeups or debugfs polling."""
 
@@ -36,26 +61,7 @@ class RadarEvents:
         self.fd = -1
         self.deferred = []
         try:
-            self.net.bind((0, 0))
-            self.net.settimeout(2)
-            body = struct.pack('BBH', 3, 1, 0) + attr(2, b'nl80211\0')
-            self.net.sendto(struct.pack('IHHII', 16 + len(body), 16, 1, 1, 0) + body, (0, 0))
-            data, address = self.net.recvfrom(65536)
-            if address[0] != 0:
-                raise ValueError('non-kernel netlink family reply')
-            families = [dict(attributes(body[4:])) for kind, seq, body in netlink_messages(data)
-                        if kind == 16 and seq == 1 and len(body) >= 4]
-            if len(families) != 1:
-                raise ValueError('cannot resolve radar event family')
-            family = families[0]
-            self.family, = struct.unpack('H', family[1])
-            groups = {}
-            for _, group in attributes(family[7]):
-                fields = dict(attributes(group))
-                groups[fields[1].rstrip(b'\0')] = struct.unpack('I', fields[2])[0]
-            for name in (b'mlme', b'config'):
-                self.net.setsockopt(270, 1, groups[name])  # SOL_NETLINK, ADD_MEMBERSHIP
-            self.net.setblocking(False)
+            self.family = subscribe_wireless(self.net)
             self.selector.register(self.net, selectors.EVENT_READ, 'net')
             self.libc = ctypes.CDLL(None, use_errno=True)
             self.libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
@@ -191,6 +197,17 @@ def dfs_frequencies(text):
     return sorted(set(found))
 
 
+def dfs_states(text):
+    """Read clearance per frequency. Only 'iw phy PHY channels' prints it."""
+    states = {}
+    for block in re.split(r'(?=\* \d+(?:\.\d+)? MHz)', text):
+        match = re.match(r'\* (\d+)(?:\.0+)? MHz', block)
+        state = re.search(r'DFS state: (\w+)', block)
+        if match and state:
+            states[int(match[1])] = state[1]
+    return states
+
+
 def defer_busy(error):
     """Contention is not evidence of lost hardware support or clearance."""
     if error.errno in (errno.EBUSY, errno.EAGAIN):
@@ -227,7 +244,7 @@ def supplicant_control(iface, message):
     """Send a bounded request to this interface's running control endpoint."""
     if not isinstance(iface, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', iface):
         raise ValueError('invalid DFS mesh interface')
-    return subprocess.run(['wpa_cli', '-i', iface, 'raw', message], check=True,
+    return subprocess.run(['wpa_cli', '-s', '/run', '-i', iface, 'raw', message], check=True,
                           capture_output=True, text=True, timeout=2).stdout.strip()
 
 

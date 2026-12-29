@@ -65,8 +65,27 @@ class CompletionTests(unittest.TestCase):
         for name in ('manet-common.sh', 'manet-runtime-client.sh'):
             (root / name).write_text((TOOLS / name).read_text())
         source = (TOOLS / 'radio-setup.sh').read_text()
-        return source[:source.index('# Refuse a changed flash-time AP name')].replace(
+        return source[:source.index('# Verify the last authorized AP name')].replace(
             '/run/lock/manet-radio-setup.lock', str(root / 'setup.lock'))
+
+    def test_setup_records_only_dedicated_ap_in_all_eud_modes(self):
+        source = (TOOLS / 'radio-setup.sh').read_text()
+        selection = source[source.index('# Record only a dedicated'):
+                           source.index('# === CLEANUP STALE PER-INTERFACE')]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for eud in ('wired', 'wireless', 'auto'):
+                for dedicated in ('', 'wlan3\n'):
+                    with self.subTest(eud=eud, dedicated=dedicated):
+                        (root / 'no_mesh_if').write_text(dedicated)
+                        (root / 'mesh_if').write_text('wlan0\nwlan1\n')
+                        (root / 'mesh_5_if').write_text('wlan1\n')
+                        subprocess.run(['bash', '-c', selection.replace('/var/lib', scratch)],
+                                       check=True, env=dict(os.environ, eud=eud))
+                        self.assertEqual((root / 'ap_interface').read_text().strip(), dedicated.strip())
+                        self.assertEqual((root / 'mesh_if').read_text(), 'wlan0\nwlan1\n')
+                        self.assertEqual((root / 'mesh_5_if').read_text(), 'wlan1\n')
+        self.assertIn('manet_eud_ap.py setup-hostapd', source)
 
     def test_overlapping_setup_does_not_enter_or_clear_state_and_retry_keeps_exit_code(self):
         with tempfile.TemporaryDirectory() as scratch:
