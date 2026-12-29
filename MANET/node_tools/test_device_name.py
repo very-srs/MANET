@@ -12,7 +12,7 @@ from manet_config_io import load_kv_file
 from test_web_sessions import MemoryConnection, status
 
 
-class OperatorNameTests(unittest.TestCase):
+class DeviceNameTests(unittest.TestCase):
     """Keep public edits local and independent of management credentials."""
 
     def setUp(self):
@@ -36,7 +36,7 @@ class OperatorNameTests(unittest.TestCase):
         self.addCleanup(status.STATUS_CACHE.invalidate)
 
     def request(self, payload, *, client='10.30.2.129', headers=None,
-                path='/api/operator-name', method='POST'):
+                path='/api/device-name', method='POST'):
         """Send an unauthenticated request through the real HTTP handler."""
         body = payload if isinstance(payload, bytes) else json.dumps(
             payload).encode()
@@ -64,14 +64,14 @@ class OperatorNameTests(unittest.TestCase):
                         patch.object(status, 'require_clock') as clock, \
                         patch.object(status, 'apply_local_settings') as ap, \
                         patch.object(status.STATUS_CACHE, 'invalidate') as cache:
-                    response = self.request({'operator_name': name}, headers={
+                    response = self.request({'device_name': name}, headers={
                         'Origin': 'http://manet.local',
                         'Referer': 'http://manet.local/'})
                     self.assertEqual(response.status, 200, response.payload)
                     self.assertEqual(json.loads(response.payload),
-                                     {'ok': True, 'operator_name': name})
+                                     {'ok': True, 'device_name': name})
                     after = load_kv_file(self.conf)
-                    self.assertEqual(after.pop('operator_name'), name)
+                    self.assertEqual(after.pop('device_name'), name)
                     self.assertEqual(after, before)
                     self.assertTrue(self.conf.read_text().startswith(
                         '# Local radio\n'))
@@ -85,11 +85,11 @@ class OperatorNameTests(unittest.TestCase):
         for client in ('10.30.2.140', '192.168.1.2', '127.0.0.1', '::1'):
             with self.subTest(client=client):
                 self.assertEqual(self.request(
-                    {'operator_name': 'wrong radio'}, client=client).status,
+                    {'device_name': 'wrong radio'}, client=client).status,
                     403)
                 self.assertEqual(self.conf.read_text(), self.original)
         status.ATAK_DHCP_CONF.unlink()
-        self.assertEqual(self.request({'operator_name': 'no pool'}).status,
+        self.assertEqual(self.request({'device_name': 'no pool'}).status,
                          403)
 
     def test_rejects_foreign_origins_and_non_json_requests(self):
@@ -103,7 +103,7 @@ class OperatorNameTests(unittest.TestCase):
                 ({'Content-Type': 'text/plain'}, 415),
                 ({'Content-Type': 'application/x-www-form-urlencoded'}, 415)):
             with self.subTest(headers=headers):
-                response = self.request({'operator_name': 'bad'},
+                response = self.request({'device_name': 'bad'},
                                         headers=headers)
                 self.assertEqual(response.status, code)
                 self.assertEqual(self.conf.read_text(), self.original)
@@ -112,13 +112,13 @@ class OperatorNameTests(unittest.TestCase):
         """The public route accepts exactly one validated display label."""
         for payload in (
                 {}, [], None, b'{bad', b'\xff',
-                {'operator_name': None}, {'operator_name': 123},
+                {'device_name': None}, {'device_name': 123},
                 {'admin_password': 'replacement'},
-                {'operator_name': 'A', 'node': 'peer'},
-                {'operator_name': 'A', 'mesh_ssid': 'replacement'},
-                {'operator_name': 'a' * 33}, {'operator_name': 'é' * 17},
-                {'operator_name': '\ud800'}, {'operator_name': 'A\nB'},
-                {'operator_name': '"A"'}):
+                {'device_name': 'A', 'node': 'peer'},
+                {'device_name': 'A', 'mesh_ssid': 'replacement'},
+                {'device_name': 'a' * 33}, {'device_name': 'é' * 17},
+                {'device_name': '\ud800'}, {'device_name': 'A\nB'},
+                {'device_name': '"A"'}):
             with self.subTest(payload=repr(payload)):
                 response = self.request(payload)
                 self.assertEqual(response.status, 400, response.payload)
@@ -130,16 +130,16 @@ class OperatorNameTests(unittest.TestCase):
         """Failed saves and concurrent changes cannot report success."""
         with patch.object(status, 'apply_local_to_conf',
                           side_effect=OSError('disk failure')):
-            response = self.request({'operator_name': 'A'})
+            response = self.request({'device_name': 'A'})
             self.assertEqual(response.status, 503)
             self.assertIn('could not be saved', response.payload.decode())
         with status.MANAGEMENT_WRITE:
-            self.assertEqual(self.request({'operator_name': 'A'}).status, 503)
+            self.assertEqual(self.request({'device_name': 'A'}).status, 503)
         self.assertEqual(self.conf.read_text(), self.original)
 
     def test_get_cannot_write_and_admin_settings_still_require_login(self):
         """The public exception does not open configuration or GET writes."""
-        self.assertEqual(self.request({'operator_name': 'A'},
+        self.assertEqual(self.request({'device_name': 'A'},
                                       method='GET').status, 404)
         self.assertEqual(self.request({'config': {'mesh_ssid': 'B'}},
                                       path='/api/admin/stage').status, 401)
