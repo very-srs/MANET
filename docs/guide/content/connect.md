@@ -91,8 +91,9 @@ DHCP server cannot answer the same local request.
 
 Leases last four minutes. Many phones use a new hardware address when they join
 a Wi-Fi network again, so a pool of one address could lock out the phone that
-just left. When a phone joins a hotspot that shares the 5 GHz radio with the
-mesh, the node frees the leases of phones that have left.
+just left. On a hotspot that shares a radio with the mesh or a Wi-Fi uplink, the
+node frees the leases of phones it saw leave as soon as another phone joins. In
+other cases the old lease can last up to four minutes.
 
 Traffic addressed to another device in the shared subnet crosses the bridge
 and BATMAN path. Internet traffic instead follows the client's default

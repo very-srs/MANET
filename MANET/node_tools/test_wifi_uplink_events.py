@@ -342,43 +342,70 @@ class LinuxEventTransportTests(existing.UplinkHarness):
         def tell(event, mac):
             server.sendto(f'<3>AP-STA-{event} {mac}'.encode(), peer)
             self.assertEqual(stream.wait(.05), set())
+        a, b = '02:00:00:00:00:01', '02:00:00:00:00:02'
         with mock.patch.object(events, 'release_leases') as release:
-            released = []
-            release.side_effect = lambda macs: released.append(set(macs))
-            tell('CONNECTED', '02:00:00:00:00:01')
-            tell('DISCONNECTED', '02:00:00:00:00:01')
-            tell('CONNECTED', '02:00:00:00:00:01')  # Same address: keep its lease
-            self.assertEqual(released, [])
-            tell('DISCONNECTED', '02:00:00:00:00:01')
-            tell('CONNECTED', '02:00:00:00:00:02')
-            tell('CONNECTED', '02:00:00:00:00:03')
-            self.assertEqual(released, [{'02:00:00:00:00:01'}])
+            release.side_effect = lambda macs, command: macs  # Nobody else is there
+            tell('CONNECTED', a)
+            release.assert_not_called()
+            tell('DISCONNECTED', a)
+            self.assertEqual(stream.departed, {a})
+            release.side_effect = lambda macs, command: set()
+            tell('CONNECTED', b)
+            self.assertEqual(release.call_args.args, ({a}, self.uplink.radio.command))
+            release.reset_mock()
+            tell('CONNECTED', a)
+            release.assert_not_called()
 
-    def test_release_names_only_departed_leases_and_both_node_addresses(self):
-        leases, config = self.uplink.run / 'leases', self.uplink.run / 'mesh-eud.conf'
+    def release(self, departed, stations, fdb=''):
+        """Run a release against sockets that stand in for both br0 addresses."""
+        leases = self.uplink.run / 'leases'
         leases.write_text('99 02:00:00:00:00:01 10.30.2.212 * 01:02:00:00:00:00:01\n'
                           '99 02:00:00:00:00:02 10.30.2.213 phone *\n')
-        config.write_text('dhcp-option=3,127.0.0.2\n')
+        answers = {'iw': ''.join(f'Station {m} (on manetap)\n\tauthorized:\t{state}\n'
+                                 for m, state in stations.items()),
+                   'bridge': fdb,
+                   'ip': '6: br0    inet 127.0.0.1/8 scope host br0\n'
+                         '6: br0    inet 127.0.0.2/8 scope host br0\n'}
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as one, \
                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as two:
             one.bind(('127.0.0.2', 0))
             port = one.getsockname()[1]
             two.bind(('127.0.0.1', port))
+            left = events.release_leases(departed, lambda args: answers[args[0]], leases, port)
+            packets = []
             for sock in (one, two):
-                sock.settimeout(1)
-            events.release_leases({'02:00:00:00:00:01'}, leases, config, port)
-            for sock in (one, two):
-                packet = sock.recv(2000)
-                self.assertEqual(packet[12:16], socket.inet_aton('10.30.2.212'))
-                self.assertEqual(packet[28:34], bytes.fromhex('020000000001'))
-                self.assertEqual(packet[236:], b'\x63\x82\x53\x63\x35\x01\x07\x36\x04' +
-                                 socket.inet_aton(sock.getsockname()[0]) +
-                                 b'\x3d\x07\x01' + bytes.fromhex('020000000001') + b'\xff')
                 sock.settimeout(.05)
-                self.assertRaises(TimeoutError, sock.recv, 2000)
-        leases.unlink()
+                try:
+                    while True:
+                        packets.append((sock.getsockname()[0], sock.recv(2000)))
+                except TimeoutError:
+                    pass
+        return left, packets
+
+    def test_release_names_only_departed_leases_and_every_node_address(self):
+        a, b = '02:00:00:00:00:01', '02:00:00:00:00:02'
+        # The bridge still knows a on the hotspot port. That does not count.
+        left, packets = self.release({a}, {a: 'no', b: 'yes'}, a + ' dev manetap master br0\n')
+        self.assertEqual(left, set())
+        self.assertEqual([server for server, _ in packets], ['127.0.0.2', '127.0.0.1'])
+        for server, packet in packets:
+            self.assertEqual(packet[12:16], socket.inet_aton('10.30.2.212'))
+            self.assertEqual(packet[28:34], bytes.fromhex('020000000001'))
+            self.assertEqual(packet[236:], b'\x63\x82\x53\x63\x35\x01\x07\x36\x04' +
+                             socket.inet_aton(server) +
+                             b'\x3d\x07\x01' + bytes.fromhex('020000000001') + b'\xff')
+
+    def test_release_spares_present_phones_and_waits_for_another(self):
+        a, b = '02:00:00:00:00:01', '02:00:00:00:00:02'
+        # A rejoin that no event reported, and a move to Ethernet.
+        self.assertEqual(self.release({a}, {a: 'yes', b: 'yes'}), (set(), []))
+        self.assertEqual(self.release({a}, {b: 'yes'}, a + ' dev end0 master br0\n'), (set(), []))
+        self.assertEqual(self.release({a}, {}), ({a}, []))
+
+    def test_a_failed_release_leaves_the_lease_to_expire(self):
+        command = mock.Mock(side_effect=OSError('no iw'))
         with mock.patch('sys.stderr'):
-            events.release_leases({'02:00:00:00:00:01'}, leases, config, port)
+            self.assertEqual(events.release_leases({'02:00:00:00:00:01'}, command), set())
 
     def test_socket_directory_creation_and_restart_reattach(self):
         stream = self.source()

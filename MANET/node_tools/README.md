@@ -1309,6 +1309,8 @@ tie-break. `dnsmasq` is configured for the pool when a node needs it.
 Leases last four minutes. When a phone joins the shared hotspot,
 `manet_wifi_events.py` sends `dnsmasq` a DHCPRELEASE for every phone that has
 left, because the same phone may come back with a new hardware address.
+It first checks the hotspot and the bridge, so a phone that is still connected
+keeps its address.
 The [allocation and collision-recovery explanation](../../docs/node-tools-internals.md#ipv4-allocation-and-collision-recovery)
 covers the address calculation, occupied-range selection, mixed block widths,
 startup window, and why simultaneous claims still require later repair.
