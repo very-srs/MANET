@@ -2684,7 +2684,8 @@ function Assert-OtsBundle {
             throw "The OTS bundle in $dir is damaged: $($file.Name). Build or copy it again."
         }
     }
-    $version = [IO.File]::ReadAllText((Join-Path $dir 'VERSION')).TrimEnd("`n")
+    # Latin-1 keeps every byte, so a byte order mark is refused here as on the radio.
+    $version = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $dir 'VERSION'))).TrimEnd("`n")
     if ($version -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+~-]*:arm64\z') {
         throw "The OTS bundle's VERSION must have the form <version>:arm64."
     }
