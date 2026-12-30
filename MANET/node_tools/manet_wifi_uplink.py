@@ -1427,8 +1427,23 @@ class WifiUplink:
 
         Quiet moves stop data at once, as radar rules ask. The MANET hostapd
         accepts a repeated request, so the watcher, the agreement and the
-        radar guardian may all ask for the same move.
+        radar guardian may all ask for the same move. One of them that gets
+        no answer must not stop a hotspot that is already on its way.
         """
+        record = self.run / 'manet-hotspot-move.json'
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if self.request_move(iface, freq, beacons, quiet, timeout):
+            try:
+                self.store(record, {'frequency': freq, 'quiet': quiet, 'until': now + beacons * .1024})
+            except OSError as error:
+                print(f'Cannot record hotspot move: {error}', file=sys.stderr)
+            return True
+        move = read_json(record)
+        return (move.get('frequency') == freq and now < move.get('until', 0)
+                and (move.get('quiet') or not quiet))
+
+    def request_move(self, iface, freq, beacons, quiet, timeout):
+        """Return whether hostapd accepted this move."""
         if not self.set_backup(freq, timeout):
             return False
         # "cleared" keeps hostapd from starting a radar check of its own.

@@ -166,19 +166,6 @@ class RadarFallbackTests(unittest.TestCase):
         self.assertEqual(len([c for c in self.calls if 'switch' in c]), 2)
         self.assertNotIn(['ip', 'link', 'set', 'dev', 'mesh5', 'down'], self.calls)
 
-    def test_one_refused_repetition_does_not_stop_a_moving_hotspot(self):
-        hotspot = Mock()
-        for quiet, answers, stopped in ((False, [False, True], False), (False, [False, False], True),
-                                        (True, [False, True], True)):
-            hotspot.announce_move.side_effect = answers
-            with self.subTest(quiet=quiet, answers=answers), \
-                    patch.object(runtime, 'mesh_hotspot', return_value=hotspot), \
-                    patch.object(runtime.time, 'monotonic', return_value=5), \
-                    patch.object(runtime.time, 'sleep'), \
-                    patch.object(runtime, 'fence_mesh_hotspot') as stop:
-                runtime.move_mesh_hotspot('mesh5', self.runner.run_dir, 5260, beacons=9, quiet=quiet)
-                self.assertEqual(stop.called, stopped)
-
     def test_three_second_csa_keeps_mesh_bss_and_sae(self):
         self.pending()
         self.lands_at = 103.2

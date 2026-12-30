@@ -327,14 +327,7 @@ def move_mesh_hotspot(iface, run, freq, *, beacons=RADAR_BEACONS, quiet=True):
         hotspot = mesh_hotspot(iface, run)
         if hotspot is None:
             return
-        started = time.monotonic()
-        moved = hotspot.announce_move(iface, freq, beacons, quiet=quiet, timeout=.2)
-        if not moved and not quiet and beacons > 3 and time.monotonic() - started < .15:
-            # The agreement may have announced this move already. One refused
-            # repetition must not stop a hotspot that is on its way.
-            time.sleep(.05)
-            moved = hotspot.announce_move(iface, freq, beacons - 1, quiet=quiet, timeout=.2)
-        if moved:
+        if hotspot.announce_move(iface, freq, beacons, quiet=quiet, timeout=.2):
             if quiet:
                 check = threading.Timer(HOTSPOT_MOVE_SECONDS, check_hotspot_moved, (iface, run, freq))
                 check.daemon = True

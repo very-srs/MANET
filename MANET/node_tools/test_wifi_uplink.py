@@ -398,6 +398,25 @@ class MeshHotspotTests(UplinkHarness):
         self.assertFalse([c for c in self.radio.calls if 'chan_switch' in c])
         self.assertTrue(self.uplink.set_backup(5200))
 
+    def test_a_failed_repetition_does_not_stop_a_hotspot_on_its_way(self):
+        self.model.moves_to_radar = True
+        self.uplink.store(self.model.run / 'manet-dfs-contract.json', {'operating': {
+            'channels': {'5': 5260}, 'dfs': {'fallback': {'5': 5200}}}})
+        stop = 'systemctl --no-block stop hostapd.service'
+        for freq, quiet, later, stopped in ((5260, False, .5, False), (5260, False, 1.5, True),
+                                            (5260, True, .5, True), (5280, False, .5, True)):
+            self.model.sets_backup = True
+            self.uplink.mesh_switching = False
+            with self.subTest(freq=freq, quiet=quiet, later=later), \
+                    mock.patch.object(wifi.time, 'clock_gettime', return_value=100) as clock:
+                self.assertTrue(self.uplink.announce_move('wlan1', 5260, 9))
+                self.model.sets_backup = False
+                self.radio.calls.clear()
+                clock.return_value += later
+                with mock.patch.object(wifi, 'radar_backup', return_value=5200):
+                    self.uplink.mesh_switch('wlan1', freq, 5, quiet=quiet)
+                self.assertEqual(stop in self.radio.calls, stopped)
+
     def test_radar_report_leaves_time_for_the_announced_move(self):
         from manet_dfs import attr
         events = wifi.UplinkEvents.__new__(wifi.UplinkEvents)
