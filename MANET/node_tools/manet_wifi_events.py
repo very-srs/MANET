@@ -289,9 +289,6 @@ class UplinkEvents:
             else:
                 self.phones.discard(mac)
                 self.departed.add(mac)
-            if self.phones and self.departed:
-                release_leases(self.departed)
-                self.departed.clear()
             return set()
         if event not in CONTROL_EVENTS:
             return set()
@@ -308,6 +305,16 @@ class UplinkEvents:
         if event == 'CTRL-EVENT-CHANNEL-SWITCH' and path.name == self.iface:
             return {'change', 'csa-complete'}
         return {'change'}
+
+    def free_departed(self, sock):
+        """Release old leases once no reconnect can wait in the socket."""
+        if not self.phones or not self.departed:
+            return
+        try:
+            sock.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            release_leases(self.departed)
+            self.departed.clear()
 
     def mesh_events(self, data):
         """Reply to mesh CSA immediately, before any policy or lock waits."""
@@ -402,6 +409,8 @@ class UplinkEvents:
                         result.update(self.net_events(self.net.recv(65536)))
                     elif key.data in self.controls:
                         result.update(self.control_events(key.data, key.fileobj.recv(65536)))
+                        if key.data in self.controls and key.data.name == 'manetap':
+                            self.free_departed(key.fileobj)
                 except BlockingIOError:
                     continue
                 except OSError as error:

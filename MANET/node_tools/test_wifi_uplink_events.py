@@ -356,7 +356,15 @@ class LinuxEventTransportTests(existing.UplinkHarness):
             tell('CONNECTED', c)
             tell('DISCONNECTED', b)  # Reported late, c is already waiting
             self.assertEqual(released, [{a}, {b}])
+            tell('CONNECTED', a)
+            released.clear()
+            for event in ('DISCONNECTED', 'CONNECTED'):  # Back before anyone looked
+                server.sendto(f'<3>AP-STA-{event} {a}'.encode(), peer)
+            self.assertEqual(stream.wait(.05), set())
+            self.assertEqual(released, [])
             tell('DISCONNECTED', c)
+            self.assertEqual(released, [{c}])
+            tell('DISCONNECTED', a)
             stream.drop_control(stream.canonical(path))
             self.assertEqual((stream.phones, stream.departed), (set(), set()))
 
