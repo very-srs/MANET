@@ -83,8 +83,11 @@ def mesh_certificate(pki=PKI):
     roots = x509.load_pem_x509_certificates((Path(pki) / 'root.pem').read_bytes())
     if len(roots) != 1:
         raise ValueError('root.pem must hold exactly one certificate')
+    issuer = x509.load_pem_x509_certificate((Path(pki) / 'issuer.pem').read_bytes())
     try:
-        roots[0].verify_directly_issued_by(roots[0])
+        # A radio of this mesh was certified by this root, not by another one.
+        for certificate in (*roots, issuer):
+            certificate.verify_directly_issued_by(roots[0])
     except (InvalidSignature, TypeError) as error:
         raise ValueError('root.pem is not the mesh root') from error
     # Written out again, so nothing else in the file can ever be served.

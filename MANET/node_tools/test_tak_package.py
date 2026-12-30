@@ -323,6 +323,7 @@ class StatusPageTests(ProvisionedRadio):
         # A key left in that file by mistake stays on the radio.
         mixed = self.pki / 'mixed'
         mixed.mkdir()
+        (mixed / 'issuer.pem').write_bytes((self.pki / 'issuer.pem').read_bytes())
         (mixed / 'root.pem').write_bytes(root + b'-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n')
         self.assertNotIn(b'PRIVATE', real(mixed))
         # Only the root itself, never a radio's issuer or a choice of several.
