@@ -327,7 +327,14 @@ def move_mesh_hotspot(iface, run, freq, *, beacons=RADAR_BEACONS, quiet=True):
         hotspot = mesh_hotspot(iface, run)
         if hotspot is None:
             return
-        if hotspot.announce_move(iface, freq, beacons, quiet=quiet, timeout=.2):
+        started = time.monotonic()
+        moved = hotspot.announce_move(iface, freq, beacons, quiet=quiet, timeout=.2)
+        if not moved and not quiet and beacons > 3 and time.monotonic() - started < .15:
+            # The agreement may have announced this move already. One refused
+            # repetition must not stop a hotspot that is on its way.
+            time.sleep(.05)
+            moved = hotspot.announce_move(iface, freq, beacons - 1, quiet=quiet, timeout=.2)
+        if moved:
             if quiet:
                 check = threading.Timer(HOTSPOT_MOVE_SECONDS, check_hotspot_moved, (iface, run, freq))
                 check.daemon = True
@@ -1021,12 +1028,24 @@ class Runtime:
             if self.peer_csa_started(plan, iface) is not None:
                 return True
             frequency = plan['dfs']['fallback']['5']
-            try:
-                self.request_radar_move(plan, iface)
-                move_mesh_hotspot(iface, self.run_dir, frequency)
-                write_frequency(interface[1], frequency)
-                return True
-            except (OSError, ValueError, subprocess.SubprocessError):
+            for retry in (False, True):
+                try:
+                    if retry:
+                        # The kernel refuses the mesh a channel other than the
+                        # one the hotspot has announced. That happens when
+                        # hostapd heard of the radar while its backup was being
+                        # changed. Without the hotspot the mesh still moves
+                        # together with its peers.
+                        if not mesh_hotspot(iface, self.run_dir):
+                            break
+                        fence_mesh_hotspot(iface, self.run_dir)
+                    self.request_radar_move(plan, iface)
+                    if not retry:
+                        move_mesh_hotspot(iface, self.run_dir, frequency)
+                    write_frequency(interface[1], frequency)
+                    return True
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
                 # A peer's CSA may have completed first. Preserve its landing.
                 try:
                     info = command(['iw', 'dev', iface, 'info'], timeout=2)
@@ -1037,18 +1056,6 @@ class Runtime:
                     pass
                 if self.peer_csa_started(plan, iface) is not None:
                     return True
-                # The kernel refuses the mesh a channel other than the one
-                # the hotspot has announced. That happens when hostapd heard
-                # of the radar while its backup was being changed. Without
-                # the hotspot the mesh still moves together with its peers.
-                try:
-                    if mesh_hotspot(iface, self.run_dir):
-                        fence_mesh_hotspot(iface, self.run_dir)
-                        self.request_radar_move(plan, iface)
-                        write_frequency(interface[1], frequency)
-                        return True
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
         if on_dfs:
             command(['ip', 'link', 'set', 'dev', iface, 'down'], timeout=2)
             fence_mesh_hotspot(iface, self.run_dir)

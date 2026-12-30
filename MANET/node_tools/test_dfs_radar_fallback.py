@@ -146,6 +146,39 @@ class RadarFallbackTests(unittest.TestCase):
                 self.assertEqual(['ip', 'link', 'set', 'dev', 'mesh5', 'down'] in self.calls, not released)
                 self.assertEqual('frequency=5200' in self.config.read_text(), released)
 
+    def test_a_peer_that_starts_during_the_repetition_keeps_the_mesh_up(self):
+        from manet_ap_mesh import ACTIVE_AP, Transition
+        marker = self.runner.run_dir / ACTIVE_AP
+        marker.parent.mkdir()
+        marker.write_text('manetap')
+        fence = ['ip', 'link', 'set', 'dev', 'manetap', 'down']
+
+        def command(args, **kwargs):
+            self.calls.append(args)
+            if 'switch' in args:
+                raise subprocess.CalledProcessError(240, args, stderr='Device or resource busy (-16)')
+            return 'channel 52 (5260 MHz)' if args[-1] == 'info' else 'OK'
+        with patch.object(Transition, 'mesh_parent', return_value='mesh5'), \
+                patch.object(self.runner, 'peer_csa_started',
+                             side_effect=lambda *_: 100 if fence in self.calls else None), \
+                patch.object(runtime, 'command', side_effect=command):
+            self.assertTrue(self.runner.vacate_dfs(self.plan))
+        self.assertEqual(len([c for c in self.calls if 'switch' in c]), 2)
+        self.assertNotIn(['ip', 'link', 'set', 'dev', 'mesh5', 'down'], self.calls)
+
+    def test_one_refused_repetition_does_not_stop_a_moving_hotspot(self):
+        hotspot = Mock()
+        for quiet, answers, stopped in ((False, [False, True], False), (False, [False, False], True),
+                                        (True, [False, True], True)):
+            hotspot.announce_move.side_effect = answers
+            with self.subTest(quiet=quiet, answers=answers), \
+                    patch.object(runtime, 'mesh_hotspot', return_value=hotspot), \
+                    patch.object(runtime.time, 'monotonic', return_value=5), \
+                    patch.object(runtime.time, 'sleep'), \
+                    patch.object(runtime, 'fence_mesh_hotspot') as stop:
+                runtime.move_mesh_hotspot('mesh5', self.runner.run_dir, 5260, beacons=9, quiet=quiet)
+                self.assertEqual(stop.called, stopped)
+
     def test_three_second_csa_keeps_mesh_bss_and_sae(self):
         self.pending()
         self.lands_at = 103.2
