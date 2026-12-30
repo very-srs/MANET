@@ -344,19 +344,19 @@ class LinuxEventTransportTests(existing.UplinkHarness):
             self.assertEqual(stream.wait(.05), set())
         a, b = '02:00:00:00:00:01', '02:00:00:00:00:02'
         with mock.patch.object(events, 'release_leases') as release:
-            release.side_effect = lambda macs, command: macs  # Nobody else is there
+            release.side_effect = lambda macs, command, joined: macs  # Nobody else is there
             tell('CONNECTED', a)
             release.assert_not_called()
             tell('DISCONNECTED', a)
             self.assertEqual(stream.departed, {a})
-            release.side_effect = lambda macs, command: set()
+            release.side_effect = lambda macs, command, joined: set()
             tell('CONNECTED', b)
-            self.assertEqual(release.call_args.args, ({a}, self.uplink.radio.command))
+            self.assertEqual(release.call_args.args, ({a}, self.uplink.radio.command, b))
             release.reset_mock()
             tell('CONNECTED', a)
             release.assert_not_called()
 
-    def release(self, departed, stations, fdb=''):
+    def release(self, departed, stations, fdb='', joined=''):
         """Run a release against sockets that stand in for both br0 addresses."""
         leases = self.uplink.run / 'leases'
         leases.write_text('99 02:00:00:00:00:01 10.30.2.212 * 01:02:00:00:00:00:01\n'
@@ -371,7 +371,8 @@ class LinuxEventTransportTests(existing.UplinkHarness):
             one.bind(('127.0.0.2', 0))
             port = one.getsockname()[1]
             two.bind(('127.0.0.1', port))
-            left = events.release_leases(departed, lambda args: answers[args[0]], leases, port)
+            left = events.release_leases(departed, lambda args: answers[args[0]],
+                                         joined, leases, port)
             packets = []
             for sock in (one, two):
                 sock.settimeout(.05)
@@ -401,6 +402,12 @@ class LinuxEventTransportTests(existing.UplinkHarness):
         self.assertEqual(self.release({a}, {a: 'yes', b: 'yes'}), (set(), []))
         self.assertEqual(self.release({a}, {b: 'yes'}, a + ' dev end0 master br0\n'), (set(), []))
         self.assertEqual(self.release({a}, {}), ({a}, []))
+        self.assertEqual(self.release({a}, {a: 'no'}, joined=a), (set(), []))
+
+    def test_a_join_counts_before_the_kernel_authorizes_the_phone(self):
+        a, b = '02:00:00:00:00:01', '02:00:00:00:00:02'
+        left, packets = self.release({a}, {b: 'no'}, joined=b)
+        self.assertEqual((left, len(packets)), (set(), 2))
 
     def test_a_failed_release_leaves_the_lease_to_expire(self):
         command = mock.Mock(side_effect=OSError('no iw'))

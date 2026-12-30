@@ -56,7 +56,7 @@ def present_phones(command):
     return stations, present
 
 
-def release_leases(departed, command, leases=LEASES, port=67):
+def release_leases(departed, command, joined='', leases=LEASES, port=67):
     """Give back the addresses of phones that left the hotspot.
 
     Phones may use a new hardware address each time they join. On a radio with
@@ -67,6 +67,10 @@ def release_leases(departed, command, leases=LEASES, port=67):
     try:
         # Events can be late or lost, so the live state decides who has left.
         stations, present = present_phones(command)
+        if joined:
+            # hostapd reports a phone just before the kernel authorizes it.
+            stations.add(joined)
+            present.add(joined)
         departed = departed - present
         if not stations or not departed:
             return departed
@@ -301,10 +305,12 @@ class UplinkEvents:
             return {'change'} if message == 'OK' else set()
         event, _, detail = message.partition('>')[2].partition(' ')
         if event in ('AP-STA-CONNECTED', 'AP-STA-DISCONNECTED') and path.name == 'manetap':
-            if event == 'AP-STA-DISCONNECTED':
-                self.departed.add(detail.split(' ', 1)[0].lower())
+            mac = detail.split(' ', 1)[0].lower()
+            joined = mac if event == 'AP-STA-CONNECTED' else ''
+            if not joined:
+                self.departed.add(mac)
             if self.departed:
-                self.departed = release_leases(self.departed, self.uplink.radio.command)
+                self.departed = release_leases(self.departed, self.uplink.radio.command, joined)
             return set()
         if event not in CONTROL_EVENTS:
             return set()
