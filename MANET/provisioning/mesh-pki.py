@@ -77,7 +77,7 @@ def create(profile, password):
         # first writer blocked when OpenSSL has already returned an error.
         key = openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072").stdout
         openssl("req", "-new", "-x509", "-config", "/dev/null", "-key", "/dev/stdin",
-                "-sha256", "-days", ROOT_DAYS, "-subj", f"/CN=MANET Mesh {mesh_id}",
+                "-sha256", "-days", ROOT_DAYS, "-subj", f"/O=MANET/CN=MANET Mesh {mesh_id}",
                 "-set_serial", "0x" + secrets.token_hex(16), "-out", root,
                 *(arg for ext in ROOT_EXTENSIONS for arg in ("-addext", ext)),
                 data=key)
@@ -103,7 +103,9 @@ def load_root(profile, password):
     if not re.fullmatch(r"[0-9a-f]{32}", mesh_id):
         raise ValueError("Invalid mesh ID.")
     subject = openssl("x509", "-in", root, "-noout", "-subject", "-nameopt", "RFC2253").stdout
-    if subject.strip() != f"subject=CN=MANET Mesh {mesh_id}".encode():
+    # Profiles made before the organization was added carry only the common name.
+    name = f"subject=CN=MANET Mesh {mesh_id}"
+    if subject.strip() not in (f"{name},O=MANET".encode(), name.encode()):
         raise ValueError("The mesh ID and CA certificate do not match.")
     if openssl("x509", "-in", root, "-noout", "-checkend", ISSUER_DAYS * 86400,
                check=False).returncode:

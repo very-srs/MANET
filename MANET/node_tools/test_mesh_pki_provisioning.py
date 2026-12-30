@@ -62,6 +62,13 @@ class MeshPkiTests(unittest.TestCase):
         self.assertIn(b"TLS Web Client Authentication", extensions)
         self.assertNotIn(b"TLS Web Server Authentication", extensions)
 
+    def test_mesh_certificate_names_an_organization(self):
+        """Android shows the organization, and "null" without one."""
+        name = subprocess.run(['openssl', 'x509', '-in', str(self.mesh / 'root.pem'), '-noout',
+                               '-subject', '-nameopt', 'RFC2253'],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        self.assertRegex(name, r'\Asubject=CN=MANET Mesh [0-9a-f]{32},O=MANET\Z')
+
     def test_two_radios_share_a_root_and_firstboot_clears_staging(self):
         pi, one = self.firstboot("firstrun.sh.template", "pi")
         rock, two = self.firstboot("rock3a-provision.sh.template", "rock")

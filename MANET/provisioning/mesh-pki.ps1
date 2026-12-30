@@ -101,7 +101,7 @@ function New-MeshRoot {
     $key = New-MeshRsa 3072
     $cert = $null
     try {
-        $request = New-MeshCertificateRequest "CN=MANET Mesh $meshId" $key 1
+        $request = New-MeshCertificateRequest "CN=MANET Mesh $meshId, O=MANET" $key 1
         $now = [DateTimeOffset]::UtcNow
         $cert = $request.CreateSelfSigned($now, $now.AddDays(3650))
         [File]::WriteAllText((Join-Path $Directory 'root.pem'), (Format-MeshPem 'CERTIFICATE' $cert.RawData))
@@ -128,7 +128,8 @@ function Open-MeshRoot {
                                       $archivePassword, [X509KeyStorageFlags]::EphemeralKeySet)
     } finally { $archivePassword.Dispose() }
     try {
-        if (-not $root.HasPrivateKey -or $root.Subject -cne "CN=MANET Mesh $meshId" -or
+        if (-not $root.HasPrivateKey -or
+            $root.Subject -cnotin @("CN=MANET Mesh $meshId, O=MANET", "CN=MANET Mesh $meshId") -or
             [Convert]::ToBase64String($root.RawData) -cne [Convert]::ToBase64String($der)) {
             throw 'The mesh ID, root certificate and private key do not match.'
         }
