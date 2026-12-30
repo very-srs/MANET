@@ -4,59 +4,93 @@ The hotspot often stopped its beacons for good when it moved together with the
 mesh beside it, the mesh sometimes. The first countdown to end finishes the
 switch for both interfaces. If the other one still sends its last countdown
 beacon after the new beacon has come down, the firmware stops it. Send the
-current beacons once more 0.2 to 0.3 s later.
+current beacons once more a quarter of a second later.
 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/half.c b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/half.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+@@ -472,6 +472,7 @@ bool mt7915_half_fits(struct mt7915_phy
+ void mt7915_half_init(struct mt7915_phy *phy)
+ {
+ 	wiphy_work_init(&phy->half.work, mt7915_half_work);
++	wiphy_delayed_work_init(&phy->csa_beacon_work, mt7915_csa_beacon_work);
+ 	phy->half.retry = jiffies;
+ 	phy->half.wish = is_mt7916(&phy->dev->mt76) &&
+ 			 half_clock_bands & BIT(phy->mt76->band_idx);
 diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
 --- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
 +++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
-@@ -2661,6 +2661,26 @@ static void mt7915_mac_tx_paths_policy(s
+@@ -2661,6 +2661,39 @@ static void mt7915_mac_tx_paths_policy(s
  	}
  }
  
-+/* The firmware ends a countdown by itself and then waits for a new beacon. With
-+ * two interfaces on a band the first countdown to end finishes the switch for
-+ * both. When the last beacon of the other countdown goes out after its new
-+ * beacon has come down, the firmware stops that beacon for good.
-+ */
 +static void
 +mt7915_csa_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
 +{
 +	struct ieee80211_hw *hw = priv;
 +	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 +
-+	if (vif->type == NL80211_IFTYPE_STATION || !vif->bss_conf.enable_beacon)
++	/* a new switch has brought its own beacon */
++	if (vif->type == NL80211_IFTYPE_STATION || vif->bss_conf.csa_active ||
++	    !vif->bss_conf.enable_beacon)
 +		return;
 +
 +	guard(mutex)(&dev->mt76.mutex);
-+	/* a new switch has brought its own beacon */
-+	if (!vif->bss_conf.csa_active)
-+		mt7915_mcu_add_beacon(hw, vif, true, BSS_CHANGED_BEACON);
++	mt7915_mcu_add_beacon(hw, vif, true, BSS_CHANGED_BEACON);
++}
++
++/* The firmware ends a countdown by itself and then waits for a new beacon. With
++ * two interfaces on a band the first countdown to end finishes the switch for
++ * both. When the last beacon of the other countdown goes out after its new
++ * beacon has come down, the firmware stops that beacon for good. The wiphy lock
++ * keeps beacons from being changed or stopped meanwhile.
++ */
++void mt7915_csa_beacon_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct mt7915_phy *phy = container_of(work, struct mt7915_phy,
++					      csa_beacon_work.work);
++	struct ieee80211_hw *hw = phy->mt76->hw;
++
++	if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
++		ieee80211_iterate_active_interfaces_mtx(hw,
++			IEEE80211_IFACE_ITER_RESUME_ALL,
++			mt7915_csa_vif_beacon, hw);
 +}
 +
  void mt7915_mac_work(struct work_struct *work)
  {
  	struct mt7915_phy *phy;
-@@ -2703,6 +2723,11 @@ void mt7915_mac_work(struct work_struct
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -225,6 +225,7 @@ static void mt7915_stop(struct ieee80211
+ 	phy->half.error = 0;
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+ 	clear_bit(MT76_TXQ_RECONFIG, &phy->mt76->state);
++	wiphy_delayed_work_cancel(hw->wiphy, &phy->csa_beacon_work);
  
- 	mutex_unlock(&mphy->dev->mutex);
- 
-+	if (atomic_read(&phy->csa_beacon) && atomic_dec_and_test(&phy->csa_beacon))
-+		ieee80211_iterate_active_interfaces(mphy->hw,
-+			IEEE80211_IFACE_ITER_RESUME_ALL,
-+			mt7915_csa_vif_beacon, mphy->hw);
-+
- 	mt76_tx_status_check(mphy->dev, false);
- 
- 	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
+ 	if (phy != &dev->phy) {
+ 		mt76_connac_mcu_set_pm(&dev->mt76, phy->mt76->band_idx, 1);
 diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
 --- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
 +++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
-@@ -312,6 +312,8 @@ mt7915_mcu_rx_csa_notify(struct mt7915_d
+@@ -299,6 +299,7 @@ mt7915_mcu_rx_csa_notify(struct mt7915_d
+ {
+ 	struct mt76_phy *mphy = &dev->mt76.phy;
+ 	struct mt7915_mcu_csa_notify *c;
++	struct mt7915_phy *phy;
+ 
+ 	c = (struct mt7915_mcu_csa_notify *)skb->data;
+ 
+@@ -312,6 +313,11 @@ mt7915_mcu_rx_csa_notify(struct mt7915_d
  	ieee80211_iterate_active_interfaces_atomic(mphy->hw,
  			IEEE80211_IFACE_ITER_RESUME_ALL,
  			mt7915_mcu_csa_finish, mphy->hw);
 +
-+	atomic_set(&((struct mt7915_phy *)mphy->priv)->csa_beacon, 3);
++	phy = mphy->priv;
++	if (test_bit(MT76_STATE_RUNNING, &mphy->state))
++		wiphy_delayed_work_queue(mphy->hw->wiphy, &phy->csa_beacon_work,
++					 HZ / 4);
  }
  
  static void
@@ -67,7 +101,15 @@ diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wi
  #endif
  
  	u8 tx_paths_tick; /* mac_work runs between policy passes */
-+	atomic_t csa_beacon; /* mac_work runs until beacons are sent down again */
++	struct wiphy_delayed_work csa_beacon_work; /* sends beacons again */
  	u32 streams_epoch;
  	bool streams_active; /* there may be peers put on joint by streams.c */
  	struct mt7915_align align;
+@@ -821,6 +822,7 @@ int mt7915_half_get(struct mt7915_phy *p
+ int mt7915_half_set(struct mt7915_phy *phy, bool on);
+ bool mt7915_half_fits(struct mt7915_phy *phy);
+ void mt7915_half_work(struct wiphy *wiphy, struct wiphy_work *work);
++void mt7915_csa_beacon_work(struct wiphy *wiphy, struct wiphy_work *work);
+ bool mt7915_half_radar(struct mt7915_phy *phy);
+ void mt7915_mac_update_tx_mib(struct mt7915_phy *phy);
+ int mt7915_mcu_set_tx_paths(struct mt7915_dev *dev, struct ieee80211_vif *vif,

@@ -477,7 +477,8 @@ MANET WM, and every radio of a mesh needs the same band width.
   without data has made it.
 - **Channel moves** (0054, mac80211 0011 and 0012). The card ends the countdown of the mesh and the
   hotspot together, and can then stop the beacons of one of them for good. The
-  driver sends the current beacons down again 0.2 to 0.3 s after each move.
+  driver sends the current beacons down again a quarter of a second after
+  each move.
   A mesh that shares its channel counts at least five beacons before it follows
   a neighbor, so the hotspot can announce the move too.
 - 0047 keeps a peer that is gone from holding up the band with repeated block
