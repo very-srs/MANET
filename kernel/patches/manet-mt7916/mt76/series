@@ -51,3 +51,4 @@
 0051-serve-a-hotspot-beside-the-mesh.patch
 0052-10-mhz-on-2.4-ghz-by-default.patch
 0053-lock-the-station-table-window.patch
+0054-send-beacons-again-after-a-channel-switch.patch

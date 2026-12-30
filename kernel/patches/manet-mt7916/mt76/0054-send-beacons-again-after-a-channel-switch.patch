@@ -1,0 +1,73 @@
+Send the beacons down again after a channel switch
+
+The hotspot often stopped its beacons for good when it moved together with the
+mesh beside it, the mesh sometimes. The first countdown to end finishes the
+switch for both interfaces. If the other one still sends its last countdown
+beacon after the new beacon has come down, the firmware stops it. Send the
+current beacons once more 0.2 to 0.3 s later.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -2661,6 +2661,26 @@ static void mt7915_mac_tx_paths_policy(s
+ 	}
+ }
+ 
++/* The firmware ends a countdown by itself and then waits for a new beacon. With
++ * two interfaces on a band the first countdown to end finishes the switch for
++ * both. When the last beacon of the other countdown goes out after its new
++ * beacon has come down, the firmware stops that beacon for good.
++ */
++static void
++mt7915_csa_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
++{
++	struct ieee80211_hw *hw = priv;
++	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++
++	if (vif->type == NL80211_IFTYPE_STATION || !vif->bss_conf.enable_beacon)
++		return;
++
++	guard(mutex)(&dev->mt76.mutex);
++	/* a new switch has brought its own beacon */
++	if (!vif->bss_conf.csa_active)
++		mt7915_mcu_add_beacon(hw, vif, true, BSS_CHANGED_BEACON);
++}
++
+ void mt7915_mac_work(struct work_struct *work)
+ {
+ 	struct mt7915_phy *phy;
+@@ -2703,6 +2723,11 @@ void mt7915_mac_work(struct work_struct
+ 
+ 	mutex_unlock(&mphy->dev->mutex);
+ 
++	if (atomic_read(&phy->csa_beacon) && atomic_dec_and_test(&phy->csa_beacon))
++		ieee80211_iterate_active_interfaces(mphy->hw,
++			IEEE80211_IFACE_ITER_RESUME_ALL,
++			mt7915_csa_vif_beacon, mphy->hw);
++
+ 	mt76_tx_status_check(mphy->dev, false);
+ 
+ 	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -312,6 +312,8 @@ mt7915_mcu_rx_csa_notify(struct mt7915_d
+ 	ieee80211_iterate_active_interfaces_atomic(mphy->hw,
+ 			IEEE80211_IFACE_ITER_RESUME_ALL,
+ 			mt7915_mcu_csa_finish, mphy->hw);
++
++	atomic_set(&((struct mt7915_phy *)mphy->priv)->csa_beacon, 3);
+ }
+ 
+ static void
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -437,6 +437,7 @@ struct mt7915_phy {
+ #endif
+ 
+ 	u8 tx_paths_tick; /* mac_work runs between policy passes */
++	atomic_t csa_beacon; /* mac_work runs until beacons are sent down again */
+ 	u32 streams_epoch;
+ 	bool streams_active; /* there may be peers put on joint by streams.c */
+ 	struct mt7915_align align;

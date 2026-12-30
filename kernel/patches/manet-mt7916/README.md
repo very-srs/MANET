@@ -10,7 +10,7 @@ application transaction. The `series` file orders three component series:
   reservation-v2 runtime transition that was benched separately, passive DFS
   observations, and main-detector transfer. Patches 0015 through 0018 add
   per-station power limits, thermal duty steps, per-peer transmit paths,
-  and automatic per-peer transmit power. Patches 0019 through 0053 add reset
+  and automatic per-peer transmit power. Patches 0019 through 0054 add reset
   recovery, the long range mesh modes, and a hotspot beside the mesh.
 - mac80211: mesh CSA precedence retention, DFS handling after a local CSA,
   radar detector start and restart, and group frames sent to each peer.
@@ -41,13 +41,13 @@ objects. From the repository root, with the development venv activated:
 export MANET_KERNEL_WORK=/absolute/path/to/separate-work
 python3 kernel/build/prepare-sources.py --board cm4
 git -C "$MANET_KERNEL_WORK/real_work/morse-driver-1.16" submodule update --init --recursive
-BUILD=/absolute/path/to/build-cm4 LOCALVERSION=-r6 JOBS=7 \
+BUILD=/absolute/path/to/build-cm4 LOCALVERSION=-r7 JOBS=7 \
   bash kernel/patches/manet-mt7916/build-cm4.sh
 bash kernel/patches/manet-mt7916/package-cm4.sh \
   /absolute/path/to/build-cm4 /absolute/path/to/cm4-overlay /absolute/path/to/output
 ```
 
-The current CM4 release is `6.18.57-manet-r6`, the Rock 3A release is
+The current CM4 release is `6.18.57-manet-r7`, the Rock 3A release is
 `6.18.57-manet-r2`. The build includes all configured
 modules, fresh Morse SPI/USB modules, and batman-adv 2026.3 built out of
 tree. Packaging includes every compiled Pi overlay, `overlay_map.dtb`, the
@@ -83,7 +83,7 @@ BUILD=/absolute/path/to/build-r3a OVERLAY=/absolute/path/to/r3a-overlay \
 The wrapper adds the Rock 3A PCIe startup-delay DT fix and builds Morse for
 USB only. The stock `kernel/build/build-r3a.sh` applies the older feature
 set, without the hold, runtime transition, detector transfer, background
-CAC, or patches 0015 through 0053. A Rock 3A takes its kernel only from an
+CAC, or patches 0015 through 0054. A Rock 3A takes its kernel only from an
 install archive; the field updater does not activate Rock 3A kernels.
 
 For the Rock 3A bench, use a disposable source snapshot containing the pinned
