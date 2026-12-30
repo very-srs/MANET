@@ -7,12 +7,14 @@ service lifecycle notifications. All inputs are hints to re-read live state.
 
 import ctypes
 import errno
+import ipaddress
 import os
 from pathlib import Path
 import selectors
 import shutil
 import socket
 import struct
+import sys
 import tempfile
 import time
 
@@ -30,6 +32,45 @@ CONTROL_EVENTS = (
     'MESH-GROUP-STARTED', 'MESH-GROUP-REMOVED', 'AP-ENABLED', 'AP-DISABLED', 'AP-CSA-FINISHED', 'DFS-CAC-START',
     'DFS-CAC-COMPLETED', 'DFS-RADAR-DETECTED',
 )
+
+LEASES = Path('/var/lib/misc/dnsmasq.leases')
+EUD_DHCP = Path('/etc/dnsmasq.d/mesh-eud.conf')
+
+
+def release_leases(departed, leases=LEASES, config=EUD_DHCP, port=67):
+    """Give back the addresses of phones that left the hotspot.
+
+    Phones may use a new hardware address each time they join. On a radio with
+    one EUD address, the lease of the last visit would lock the same phone out
+    until it expires. DHCPRELEASE frees it without restarting dnsmasq.
+    """
+    try:
+        rows = [line.split() for line in leases.read_text().splitlines()]
+        gateway = next(line.split(',')[1].strip() for line in config.read_text().splitlines()
+                       if line.startswith('dhcp-option=3,'))
+        # dnsmasq answers with either br0 address of this node, the primary or
+        # the gateway after it, and ignores a release that names the other one.
+        servers = gateway, str(ipaddress.IPv4Address(gateway) - 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for row in rows:
+                if len(row) != 5 or row[1].lower() not in departed:
+                    continue
+                _, mac, ip, _, client = row
+                identity = b''
+                if client != '*':
+                    value = bytes.fromhex(client.replace(':', ''))
+                    identity = bytes((61, len(value))) + value
+                for server in servers:
+                    packet = (struct.pack('!4BIHH', 1, 1, 6, 0, 0, 0, 0) +
+                              socket.inet_aton(ip) + bytes(12) +
+                              bytes.fromhex(mac.replace(':', '')).ljust(16, b'\0') +
+                              bytes(192) + b'\x63\x82\x53\x63' +
+                              bytes((53, 1, 7, 54, 4)) + socket.inet_aton(server) +
+                              identity + b'\xff')
+                    sock.sendto(packet, (server, port))
+    except (OSError, ValueError, StopIteration) as error:
+        # The lease still expires by itself. The hotspot must keep running.
+        print(f'Could not free an old EUD address: {error}', file=sys.stderr)
 
 
 class UplinkEvents:
@@ -63,6 +104,7 @@ class UplinkEvents:
         self.iface = ''
         self.links = {}
         self.pending = set()
+        self.departed = set()  # Phones that left since the last join
 
     def __enter__(self):
         return self
@@ -232,7 +274,17 @@ class UplinkEvents:
         if message in ('OK', 'PONG'):
             self.controls[path]['deadline'] = None
             return {'change'} if message == 'OK' else set()
-        event = message.partition('>')[2].split(' ', 1)[0]
+        event, _, detail = message.partition('>')[2].partition(' ')
+        if event in ('AP-STA-CONNECTED', 'AP-STA-DISCONNECTED') and path.name == 'manetap':
+            mac = detail.split(' ', 1)[0].lower()
+            if event == 'AP-STA-DISCONNECTED':
+                self.departed.add(mac)
+            else:
+                self.departed.discard(mac)
+                if self.departed:
+                    release_leases(self.departed)
+                    self.departed.clear()
+            return set()
         if event not in CONTROL_EVENTS:
             return set()
         if event == 'CTRL-EVENT-REGDOM-CHANGE':

@@ -1306,6 +1306,9 @@ bookkeeping and not isolation. `manet-ui-firewall.sh` is what separates them.
 The first five addresses network-wide are reserved for services. A chunk is
 claimed from those peers have not taken, and a collision is resolved by a MAC
 tie-break. `dnsmasq` is configured for the pool when a node needs it.
+Leases last four minutes. When a phone joins the shared hotspot,
+`manet_wifi_events.py` sends `dnsmasq` a DHCPRELEASE for every phone that has
+left, because the same phone may come back with a new hardware address.
 The [allocation and collision-recovery explanation](../../docs/node-tools-internals.md#ipv4-allocation-and-collision-recovery)
 covers the address calculation, occupied-range selection, mixed block widths,
 startup window, and why simultaneous claims still require later repair.

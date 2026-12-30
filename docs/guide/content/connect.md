@@ -89,6 +89,11 @@ radio's block and supplies the radio's second address as the client gateway.
 Bridge filtering keeps the DHCP request and reply off `bat0`, so another radio's
 DHCP server cannot answer the same local request.
 
+Leases last four minutes. Many phones use a new hardware address when they join
+a Wi-Fi network again, so a pool of one address could lock out the phone that
+just left. When a phone joins a hotspot that shares the 5 GHz radio with the
+mesh, the node frees the leases of phones that have left.
+
 Traffic addressed to another device in the shared subnet crosses the bridge
 and BATMAN path. Internet traffic instead follows the client's default
 gateway to the radio, then the radio's selected uplink or mesh gateway

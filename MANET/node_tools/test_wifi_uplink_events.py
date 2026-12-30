@@ -331,6 +331,55 @@ class LinuxEventTransportTests(existing.UplinkHarness):
             server.sendto(('<3>' + event + ' freq=5260').encode(), peer)
             self.assertEqual(stream.wait(.1), {'change'})
 
+    def test_a_joining_phone_frees_addresses_of_phones_that_left(self):
+        server, path = self.server('hostapd/manetap')
+        stream = self.source()
+        stream.sync('wlan1')
+        _, peer = server.recvfrom(8192)
+        server.sendto(b'OK\n', peer)
+        stream.wait(.1)
+
+        def tell(event, mac):
+            server.sendto(f'<3>AP-STA-{event} {mac}'.encode(), peer)
+            self.assertEqual(stream.wait(.05), set())
+        with mock.patch.object(events, 'release_leases') as release:
+            released = []
+            release.side_effect = lambda macs: released.append(set(macs))
+            tell('CONNECTED', '02:00:00:00:00:01')
+            tell('DISCONNECTED', '02:00:00:00:00:01')
+            tell('CONNECTED', '02:00:00:00:00:01')  # Same address: keep its lease
+            self.assertEqual(released, [])
+            tell('DISCONNECTED', '02:00:00:00:00:01')
+            tell('CONNECTED', '02:00:00:00:00:02')
+            tell('CONNECTED', '02:00:00:00:00:03')
+            self.assertEqual(released, [{'02:00:00:00:00:01'}])
+
+    def test_release_names_only_departed_leases_and_both_node_addresses(self):
+        leases, config = self.uplink.run / 'leases', self.uplink.run / 'mesh-eud.conf'
+        leases.write_text('99 02:00:00:00:00:01 10.30.2.212 * 01:02:00:00:00:00:01\n'
+                          '99 02:00:00:00:00:02 10.30.2.213 phone *\n')
+        config.write_text('dhcp-option=3,127.0.0.2\n')
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as one, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as two:
+            one.bind(('127.0.0.2', 0))
+            port = one.getsockname()[1]
+            two.bind(('127.0.0.1', port))
+            for sock in (one, two):
+                sock.settimeout(1)
+            events.release_leases({'02:00:00:00:00:01'}, leases, config, port)
+            for sock in (one, two):
+                packet = sock.recv(2000)
+                self.assertEqual(packet[12:16], socket.inet_aton('10.30.2.212'))
+                self.assertEqual(packet[28:34], bytes.fromhex('020000000001'))
+                self.assertEqual(packet[236:], b'\x63\x82\x53\x63\x35\x01\x07\x36\x04' +
+                                 socket.inet_aton(sock.getsockname()[0]) +
+                                 b'\x3d\x07\x01' + bytes.fromhex('020000000001') + b'\xff')
+                sock.settimeout(.05)
+                self.assertRaises(TimeoutError, sock.recv, 2000)
+        leases.unlink()
+        with mock.patch('sys.stderr'):
+            events.release_leases({'02:00:00:00:00:01'}, leases, config, port)
+
     def test_socket_directory_creation_and_restart_reattach(self):
         stream = self.source()
         stream.sync('wlan1')
