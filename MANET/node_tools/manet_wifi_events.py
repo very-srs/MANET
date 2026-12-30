@@ -7,14 +7,13 @@ service lifecycle notifications. All inputs are hints to re-read live state.
 
 import ctypes
 import errno
+import ipaddress
 import os
 from pathlib import Path
-import re
 import selectors
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import time
@@ -35,50 +34,24 @@ CONTROL_EVENTS = (
 )
 
 LEASES = Path('/var/lib/misc/dnsmasq.leases')
+EUD_DHCP = Path('/etc/dnsmasq.d/mesh-eud.conf')
 
 
-def present_phones(command):
-    """Return hardware addresses that are on the hotspot or on another EUD port."""
-    present = set()
-    mac = ''
-    for line in command(['iw', 'dev', 'manetap', 'station', 'dump']).splitlines():
-        fields = line.split()
-        if fields[:1] == ['Station']:
-            mac = fields[1].lower()
-        elif fields[:2] == ['authorized:', 'yes']:
-            present.add(mac)
-    stations = set(present)
-    for line in command(['bridge', 'fdb', 'show', 'br', 'br0']).splitlines():
-        fields = line.split()
-        # The bridge remembers a phone on the hotspot port after it has left.
-        if fields and 'dev' in fields and fields[fields.index('dev') + 1] != 'manetap':
-            present.add(fields[0].lower())
-    return stations, present
-
-
-def release_leases(departed, command, joined='', leases=LEASES, port=67):
+def release_leases(departed, leases=LEASES, config=EUD_DHCP, port=67):
     """Give back the addresses of phones that left the hotspot.
 
     Phones may use a new hardware address each time they join. On a radio with
     one EUD address, the lease of the last visit would lock the same phone out
-    until it expires. DHCPRELEASE frees it without restarting dnsmasq.
-    Return the phones that still wait for somebody else to join.
+    until it expires. DHCPRELEASE frees it without restarting dnsmasq. This runs
+    between channel events, so it reads two small files and starts no command.
     """
     try:
-        # Events can be late or lost, so the live state decides who has left.
-        stations, present = present_phones(command)
-        if joined:
-            # hostapd reports a phone just before the kernel authorizes it.
-            stations.add(joined)
-            present.add(joined)
-        departed = departed - present
-        if not stations or not departed:
-            return departed
         rows = [line.split() for line in leases.read_text().splitlines()]
-        # dnsmasq ignores a release that names another server than its offer did.
-        # That was one of this node's br0 addresses.
-        servers = re.findall(r' inet ([0-9.]+)/', command(
-            ['ip', '-4', '-o', 'addr', 'show', 'dev', 'br0']))
+        gateway = next(line.split(',')[1].strip() for line in config.read_text().splitlines()
+                       if line.startswith('dhcp-option=3,'))
+        # dnsmasq answers with either br0 address of this node, the primary or
+        # the gateway after it, and ignores a release that names the other one.
+        servers = gateway, str(ipaddress.IPv4Address(gateway) - 1)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             for row in rows:
                 if len(row) != 5 or row[1].lower() not in departed:
@@ -96,10 +69,9 @@ def release_leases(departed, command, joined='', leases=LEASES, port=67):
                               bytes((53, 1, 7, 54, 4)) + socket.inet_aton(server) +
                               identity + b'\xff')
                     sock.sendto(packet, (server, port))
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, StopIteration) as error:
         # The lease still expires by itself. The hotspot must keep running.
         print(f'Could not free an old EUD address: {error}', file=sys.stderr)
-    return set()
 
 
 class UplinkEvents:
@@ -133,7 +105,8 @@ class UplinkEvents:
         self.iface = ''
         self.links = {}
         self.pending = set()
-        self.departed = set()  # Phones whose address may be free
+        self.phones = set()    # On the hotspot, as far as its events tell
+        self.departed = set()  # Left it, and may still hold an address
 
     def __enter__(self):
         return self
@@ -257,6 +230,10 @@ class UplinkEvents:
 
     def drop_control(self, path):
         endpoint = self.controls.pop(path)
+        if path.name == 'manetap':
+            # A phone can return unseen until the next attach.
+            self.phones.clear()
+            self.departed.clear()
         sock = endpoint['socket']
         try:
             sock.send(b'DETACH')
@@ -306,11 +283,15 @@ class UplinkEvents:
         event, _, detail = message.partition('>')[2].partition(' ')
         if event in ('AP-STA-CONNECTED', 'AP-STA-DISCONNECTED') and path.name == 'manetap':
             mac = detail.split(' ', 1)[0].lower()
-            joined = mac if event == 'AP-STA-CONNECTED' else ''
-            if not joined:
+            if event == 'AP-STA-CONNECTED':
+                self.phones.add(mac)
+                self.departed.discard(mac)
+            else:
+                self.phones.discard(mac)
                 self.departed.add(mac)
-            if self.departed:
-                self.departed = release_leases(self.departed, self.uplink.radio.command, joined)
+            if self.phones and self.departed:
+                release_leases(self.departed)
+                self.departed.clear()
             return set()
         if event not in CONTROL_EVENTS:
             return set()
