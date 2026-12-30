@@ -8,3 +8,5 @@
 0008-mesh-group-frames-to-each-peer.patch
 0009-give-the-radar-reason-to-mesh-neighbors.patch
 0010-keep-a-quiet-switch-of-another-interface.patch
+0011-time-to-follow-a-mesh-switch.patch
+0012-read-the-beacon-after-a-switch.patch

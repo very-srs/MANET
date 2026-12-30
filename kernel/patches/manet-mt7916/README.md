@@ -41,13 +41,13 @@ objects. From the repository root, with the development venv activated:
 export MANET_KERNEL_WORK=/absolute/path/to/separate-work
 python3 kernel/build/prepare-sources.py --board cm4
 git -C "$MANET_KERNEL_WORK/real_work/morse-driver-1.16" submodule update --init --recursive
-BUILD=/absolute/path/to/build-cm4 LOCALVERSION=-r7 JOBS=7 \
+BUILD=/absolute/path/to/build-cm4 LOCALVERSION=-r8 JOBS=7 \
   bash kernel/patches/manet-mt7916/build-cm4.sh
 bash kernel/patches/manet-mt7916/package-cm4.sh \
   /absolute/path/to/build-cm4 /absolute/path/to/cm4-overlay /absolute/path/to/output
 ```
 
-The current CM4 release is `6.18.57-manet-r7`, the Rock 3A release is
+The current CM4 release is `6.18.57-manet-r8`, the Rock 3A release is
 `6.18.57-manet-r2`. The build includes all configured
 modules, fresh Morse SPI/USB modules, and batman-adv 2026.3 built out of
 tree. Packaging includes every compiled Pi overlay, `overlay_map.dtb`, the

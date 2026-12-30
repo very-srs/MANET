@@ -23,7 +23,7 @@ Companion documents:
 
 | Target | SoC | Kernel tree | Kernel version | Morse bus | Module |
 |--------|-----|-------------|----------------|-----------|--------|
-| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r7 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
+| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r8 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
 | RPi5 | BCM2712 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet | SPI | mm6108 |
 | Rock 3A | RK3568 | `linux-6.18` (stable) | 6.18.57-manet-r2 | USB (M.2 E-key) | MM8108B2, Gateworks GW16167 |
 
@@ -446,7 +446,7 @@ same capped and uncapped. No throughput gain appeared at these distances.
 ### 4.9 MT7916 long range mesh modes
 
 Patches 0019 to 0054 in `kernel/patches/manet-mt7916/mt76/series`, with
-mac80211 patches 0002 to 0010, give weak mesh links more reach. They need the
+mac80211 patches 0002 to 0012, give weak mesh links more reach. They need the
 MANET WM, and every radio of a mesh needs the same band width.
 
 - **10 MHz on 2.4 GHz** (0030, 0046, 0048, 0052). The firmware tunes to 10 MHz
@@ -475,9 +475,11 @@ MANET WM, and every radio of a mesh needs the same band width.
   share the 5 GHz band on one channel. 0053 locks the station table window.
   mac80211 0010 keeps both quiet until the last one that announced a move
   without data has made it.
-- **Channel moves** (0054). The card ends the countdown of the mesh and the
+- **Channel moves** (0054, mac80211 0011 and 0012). The card ends the countdown of the mesh and the
   hotspot together, and can then stop the beacons of one of them for good. The
   driver sends the current beacons down again 0.2 to 0.3 s after each move.
+  A mesh that shares its channel counts at least five beacons before it follows
+  a neighbor, so the hotspot can announce the move too.
 - 0047 keeps a peer that is gone from holding up the band with repeated block
   ack requests.
 
