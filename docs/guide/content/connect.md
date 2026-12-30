@@ -35,12 +35,12 @@ An end-user device, or **EUD**, is the phone or computer attached to a radio. To
 
 The hotspot uses dedicated Wi-Fi when available. Otherwise it shares the 5 GHz
 mesh radio and its channel, and that radio stays in the mesh. When the mesh
-changes channel, the hotspot tells its phones the new channel and they move
-along, also when radar forces the change. A phone that misses the message
-reconnects by itself after a few seconds. The hotspot is off while the 5 GHz
+changes channel (automatic channel selection or radar), the hotspot tells its
+phones the new channel and they move along. A phone that misses the message
+reconnects automatically after a few seconds. The hotspot is off while the 5 GHz
 mesh is off or waiting for a radar check. A radio with no 5 GHz mesh lends
-another mesh Wi-Fi radio to the hotspot and takes it back when the hotspot
-turns off. You can change the connection mode in [Node config](settings.md).
+another mesh Wi-Fi radio to the hotspot and takes it back when the hotspot turns
+off. You can change the connection mode in [Node config](settings.md).
 
 ### Open the local dashboard
 

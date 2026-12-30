@@ -43,19 +43,18 @@ has to be flashed again.
 
 ### Weak links
 
-Each radio tries out how it reaches each of its neighbors best, and keeps
-trying as you move:
+Each radio compares these ways of sending to each neighbor and picks the best
+one automatically as you move:
 
 - **Two streams** at once for the highest speed nearby.
 - **One stream from both antennas**, matched so that they add up at the
   neighbor.
 - **A steered stream**, aimed with what the neighbor reports about the signal.
-- **Extended range** on 2.4 GHz, slow and very sturdy, when nothing else gets
-  through.
+- **Extended range** on 2.4 GHz, a slower mode for signals too weak for the
+  others.
 
-Messages for everyone, such as the traffic that finds other devices on the
-network, take the same care when a radio has only a few neighbors. There is
-nothing to set.
+Broadcast and multicast traffic, such as address lookups and ATAK multicast,
+uses the same modes when a radio has only a few neighbors on a band.
 
 With automatic channel selection enabled, radios share what they measure and
 agree on one Wi-Fi channel plan. Radios still connected through HaLow belong to
@@ -105,10 +104,10 @@ uses one when:
 4. **The group has agreed on a regular backup channel.**
 
 If radar appears, the radio that hears it stops transmitting at once and
-switches to the backup. The other radios follow its announcement, or the
-message passed through 2.4 GHz and HaLow. A hotspot on the same radio tells
-its phones to move there too. The mesh then reconnects on the
-backup by itself and stays off radar channels for 30 minutes.
+switches to the backup. The other radios follow its announcement, or the message
+passed through 2.4 GHz and HaLow. A hotspot on the same radio tells its phones
+to move to that channel. The mesh then reconnects on the backup automatically
+and stays off radar channels for 30 minutes.
 
 Radar protection stays on while a radio changes settings or installs an update.
 If a radio cannot keep listening for radar, it leaves the radar channel first.

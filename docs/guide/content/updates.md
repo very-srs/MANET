@@ -36,11 +36,12 @@ clock for this check. The tools version shown can change before the kernel
 check finishes. A radio that already runs the release's kernel updates its
 tools without the extra restart.
 
-If the check fails, the radio returns to its previous kernel by itself and does
-not try that kernel again on its own. A weak power supply is a common reason.
-Fix it, run `sudo node-update.sh --cancel-kernel-trial`, and update again. If the new kernel cannot start at all, the firmware
-falls back to the old one on the next restart. A sealed radio may need one power
-cycle for that, so keep access to its power supply.
+If the check fails, the radio returns to its previous kernel automatically and
+does not try the new one again. A weak power supply is a common reason. Fix it,
+run `sudo node-update.sh --cancel-kernel-trial`, and update again. If the new
+kernel cannot start at all, the firmware falls back to the old one on the next
+restart. A sealed radio may need one power cycle for that, so keep access to its
+power supply.
 
 Radios flashed before mid-October still have a Raspberry Pi setting,
 `auto_initramfs=1`, in their boot files. The update tries the new kernel
@@ -51,11 +52,11 @@ keeps its old kernel and the updater says why.
 
 Rock 3A and RPi5 radios update their tools only.
 
-Update all radios of a mesh in one go. An older radio does not hear an updated
-one on 2.4 GHz, and the two stay connected over 5 GHz and HaLow until both have
-the same version. A Rock 3A needs a new flash for this, because its kernel does
-not come with an update. See [choosing channels](mesh.md#user-choosing-channels).
-Change shared settings only once all radios are updated.
+Update all radios of a mesh together. An older radio cannot hear an updated one
+on 2.4 GHz. The two stay connected over 5 GHz and HaLow until both have the same
+version. A Rock 3A needs a new flash for this, because its kernel does not come
+with an update. See [choosing channels](mesh.md#user-choosing-channels). Change
+shared settings only once all radios are updated.
 
 To turn off kernel updates on a CM4, run `sudoedit /etc/manet-kernel-update.conf`
 and save `enabled=n`. Tools updates still work. Save `enabled=y` to allow kernel

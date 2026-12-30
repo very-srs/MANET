@@ -376,24 +376,23 @@ scan repair live under `/run/manet-wifi-uplink/`, and the gateway marker lives
 at `/run/manet-uplink/mesh-gateway.state`. Input and control-socket directories
 are watched directly, so unrelated `/run` activity leaves the follower asleep.
 
-The client starts only after the watcher hears the saved network: at boot,
-after the client exits, and after a completed join loses association and does
-not return by itself within 15 seconds. The wait covers a full reset of the
-Wi-Fi card, and a shared hotspot stops before it. A connection request from the menu skips this check because it comes from a
-fresh scan. The watcher stops the client and any shared hotspot and runs one
-passive scan of the reserved band, 250 TU per channel. That is long enough to
-hear two beacons at the usual 102.4 TU interval, and the scan sends no probes.
-brcmfmac ignores the dwell and listens 120 ms per channel, so the onboard
-radio scans its saved network's band twice and merges the results. A hotspot
-moved to the 5 GHz radio keeps serving during the check.
-A refused scan gets one retry. A radio that still cannot scan counts as
-hearing nothing.
-The saved BSSID means present. The same SSID and security from other BSSIDs
-only records `ap-changed`, with the strongest as the candidate. Anything else
-records `not-found`. A started client has 30 seconds to reach supplicant
-`COMPLETED`, or the result becomes `join-failed`. Association that drops
-during the handshake cannot restart that window. After a completed join, only
-an explicit `Not connected` from `iw` counts as loss.
+The client starts only after the watcher hears the saved network: at boot, after
+the client exits, and after a completed join loses association and does not
+reconnect within 15 seconds. The wait covers a full reset of the Wi-Fi card, and
+a shared hotspot stops before it. A connection request from the menu skips this
+check because it comes from a fresh scan. The watcher stops the client and any
+shared hotspot and runs one passive scan of the reserved band, 250 TU per
+channel. That is long enough to hear two beacons at the usual 102.4 TU interval,
+and the scan sends no probes. brcmfmac ignores the dwell and listens 120 ms per
+channel, so the onboard radio scans its saved network's band twice and merges
+the results. A hotspot moved to the 5 GHz radio keeps serving during the check.
+A refused scan gets one retry. A radio that still cannot scan counts as hearing
+nothing. The saved BSSID means present. The same SSID and security from other
+BSSIDs only records `ap-changed`, with the strongest as the candidate. Anything
+else records `not-found`. A started client has 30 seconds to reach supplicant
+`COMPLETED`, or the result becomes `join-failed`. Association that drops during
+the handshake cannot restart that window. After a completed join, only an
+explicit `Not connected` from `iw` counts as loss.
 
 These three results release the band through the normal disconnect path and
 keep the profile enabled. They live in `/run/manet-wifi-uplink/presence.json`

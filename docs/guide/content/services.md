@@ -41,10 +41,10 @@ Likewise, a MediaMTX server does not create a camera feed on its own.
 If the mesh profile prepared the radios for OpenTAKServer, connect your phone
 directly to your radio by Ethernet or its EUD Wi-Fi. Open `http://manet.local/`
 in the phone's browser. Enter your callsign in **ATAK Callsign** and choose
-**Generate ATAK package**. Callsigns use up to 24 letters, digits, dots, dashes and
-underscores, and cannot be `administrator`. Open the downloaded ZIP with ATAK, or import it from ATAK's Import
-Manager. ATAK then connects to the mesh's OpenTAKServer under that callsign,
-whichever radio hosts it.
+**Generate ATAK package**. Callsigns use up to 24 letters, digits, dots, dashes,
+and underscores, and cannot be `administrator`. Open the downloaded ZIP with
+ATAK, or import it from ATAK's Import Manager. ATAK then connects to the mesh's
+OpenTAKServer under that callsign, whichever radio hosts it.
 
 Make a separate package for each phone. Several people can take packages from
 one radio, such as a vehicle's, and its Radio Device Name stays the same. The ZIP holds the key that identifies
@@ -83,12 +83,12 @@ host sends it each change over the mesh. A copy that has caught up shows
 **Current copy** with a green radio button. You can keep copies on several
 radios. **Stop copying** ends a copy.
 
-To move the service, select a current copy and choose **Move service here**.
-The host stops serving, hands its last changes and files to the copy, and
-stays stopped. The copy starts OTS and takes over `tak.mesh.local`. TAK
-clients reconnect to the same name with their existing certificates. On the
-bench a move took a little over a minute. To move it back later, copy the
-service to the old host from the new one, then move it there.
+To move the service, select a current copy and choose **Move service here**. The
+host stops serving, hands its last changes and files to the copy, and stays
+stopped. The copy starts OTS and takes over `tak.mesh.local`. TAK clients
+reconnect to the same name with their existing certificates. A move takes a
+little over a minute. To move it back later, copy the service to the old host
+from the new one, then move it there.
 
 If the move cannot finish, the panel says why. **Resume OTS here** or **Ask
 the new host again** appears when it needs your choice. Radios with a copy
@@ -111,16 +111,16 @@ it keeps working when the service moves to another radio. The same button is in 
 **OpenTAKServer on this radio**. Install the certificate only for a mesh
 whose owner you trust.
 
-To share with another TAK server, open **Federation** on that page. Upload
-the other server's CA certificate, add it as a federate with the name on its
-server certificate and automatic group mapping, and add a connection to its
-address on port 9001 with the groups to share. Give its administrator the
-file from **Download mesh certificate** to trust.
-They grant your server the same groups and turn on federated group mapping. The other server must be reachable from the mesh,
-usually through a radio with internet. If the link drops, OpenTAKServer tries
-again after the connection's reconnect interval. Turn on unlimited retries so
-it never gives up. A move keeps the link, because the new host presents the
-same identity.
+To share with another TAK server, open **Federation** on that page. Upload the
+other server's CA certificate, add it as a federate with the name on its server
+certificate and automatic group mapping, and add a connection to its address on
+port 9001 with the groups to share. Give its administrator the file from
+**Download mesh certificate** to trust. They grant your server the same groups
+and turn on federated group mapping. The other server must be reachable from the
+mesh, usually through a radio with internet. If the link drops, OpenTAKServer
+tries again after the connection's reconnect interval. Turn on unlimited retries
+to keep it trying. A move keeps the link, because the new host presents the same
+identity.
 
 ### Find the current host and address
 
@@ -170,13 +170,13 @@ The status page's `POST /api/atak/package` builds the package on the radio the
 phone is attached to. The same DHCP-pool and same-origin JSON checks apply as
 for the other password-free writes. `manet_tak_package.py` creates an RSA 2048
 key and a client certificate named by the callsign, with organizational unit
-`MANET EUD`. The radio's intermediate signs
-it, and it takes the intermediate's validity period, so a radio whose clock is
-not yet set still issues usable certificates. The Mission Package holds the
-key, the certificate and the intermediate in a legacy PKCS #12 file that
-Android reads. It also holds the mesh root as the truststore, a `cot_streams`
-entry for `tak.mesh.local:8089:ssl`, and `locationCallsign`. The radio keeps no
-record of the package.
+`MANET EUD`. The radio's intermediate signs it, and it takes the intermediate's
+validity period, so a radio whose clock is not yet set still issues usable
+certificates. The Mission Package holds the key, the certificate, and the
+intermediate in a legacy PKCS #12 file that Android reads. It also holds the
+mesh root as the truststore, a `cot_streams` entry for
+`tak.mesh.local:8089:ssl`, and `locationCallsign`. The radio keeps no record of
+the package.
 
 TLS checks the chain to the mesh root. For phones that send only their client
 certificate, the active OTS host learns the radio issuer from the mesh. It
@@ -255,24 +255,25 @@ The active OTS host checks another radio through TCP 8190 on that radio's mesh
 address. Radios with OTS installed listen there through a socket unit bound to
 `br0`, and each connection starts one short-lived process. Both radios sign
 statements with the radio certificate issued when they were flashed, and each
-statement covers a nonce from both sides. The shared admin password encrypts
-the request and the reply. The registry entry only locates the radio: the
-check fails unless the radio at that address proves the selected bridge MAC.
-The destination compares its own OTS package, server certificate, free space,
-PostgreSQL cluster and files with the host's description. It refuses a copy
-over a separate OTS database or uploads. A cluster with the
-host's system identifier counts as an earlier copy only when it was stopped
-cleanly and its last checkpoint lies within the host's timeline history. A
-former host that kept writing after its copy was promoted fails this check.
+statement covers a nonce from both sides. The shared admin password encrypts the
+request and the reply. The registry entry only locates the radio: the check
+fails unless the radio at that address proves the selected bridge MAC. The
+destination compares its own OTS package, server certificate, free space,
+PostgreSQL cluster, and files with the host's description. It refuses a copy
+over a separate OTS database or uploads. A cluster with the host's system
+identifier counts as an earlier copy only when it was stopped cleanly and its
+last checkpoint lies within the host's timeline history. A former host that kept
+writing after its copy was promoted fails this check.
 
-A copy runs a PostgreSQL standby that streams through a relay on TCP 8191.
-Each end accepts only the other's certificate fingerprint, exchanged over the
-authenticated request. The host reads each copy's progress and delay from
-its own replication statistics. During a move the host stops OTS, waits for
-the copy to hold the final files, shuts PostgreSQL down cleanly and writes a
-fence before it asks the copy to promote. The copy promotes only after it has
-replayed the host's last checkpoint. Tokens and federation use a signing
-identity that belongs to the service and moves with its files. [OTS deployment guide](../../../MANET/share/manet/ots/README.md#copies-and-moving-the-service)
+A copy runs a PostgreSQL standby that streams through a relay on TCP 8191. Each
+end accepts only the other's certificate fingerprint, exchanged over the
+authenticated request. The host reads each copy's progress and delay from its
+own replication statistics. During a move the host stops OTS, waits for the copy
+to hold the final files, shuts PostgreSQL down cleanly, and writes a fence
+before it asks the copy to promote. The copy promotes only after it has replayed
+the host's last checkpoint. Tokens and federation use a signing identity that
+belongs to the service and moves with its files. [OTS deployment
+guide](../../../MANET/share/manet/ots/README.md#copies-and-moving-the-service)
 
 ### OpenTAKServer network and web page
 
