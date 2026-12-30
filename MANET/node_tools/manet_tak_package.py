@@ -54,9 +54,15 @@ CERTIFICATE_HELP = f"""<div class="mesh-certificate">
     <li>In Keychain Access, open the certificate whose name starts with <b>MANET Mesh</b>.</li>
     <li>Under <b>Trust</b>, choose <b>Always Trust</b>, then close the window.</li>
   </ol></details>
-  <details><summary>Linux, and Firefox on any computer</summary><ol>
+  <details><summary>Chrome on Linux</summary><ol>
+    <li>Download the certificate.</li>
+    <li>In Chrome's settings, search for <b>Manage certificates</b> and open it.</li>
+    <li>Under <b>Local certificates</b>, open <b>Custom</b>, then <b>Trusted Certificates</b>.</li>
+    <li>Choose <b>Import</b> and the downloaded file.</li>
+  </ol></details>
+  <details><summary>Firefox on any computer</summary><ol>
     <li>Download the certificate. Firefox may offer to trust it right away.</li>
-    <li>Otherwise open the browser's settings and search for <b>certificates</b>.</li>
+    <li>Otherwise open Firefox's settings and search for <b>certificates</b>.</li>
     <li>Under <b>Authorities</b>, import the file and trust it to identify websites.</li>
   </ol></details>
   </details>
@@ -72,10 +78,17 @@ def available(pki=PKI):
 def mesh_certificate(pki=PKI):
     """Return the mesh root certificate, which is public, as PEM."""
     from cryptography import x509
+    from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.serialization import Encoding
-    root = x509.load_pem_x509_certificate((Path(pki) / 'root.pem').read_bytes())
+    roots = x509.load_pem_x509_certificates((Path(pki) / 'root.pem').read_bytes())
+    if len(roots) != 1:
+        raise ValueError('root.pem must hold exactly one certificate')
+    try:
+        roots[0].verify_directly_issued_by(roots[0])
+    except (InvalidSignature, TypeError) as error:
+        raise ValueError('root.pem is not the mesh root') from error
     # Written out again, so nothing else in the file can ever be served.
-    return root.public_bytes(Encoding.PEM)
+    return roots[0].public_bytes(Encoding.PEM)
 
 
 def check_callsign(callsign):

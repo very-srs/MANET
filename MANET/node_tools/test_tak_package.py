@@ -325,6 +325,12 @@ class StatusPageTests(ProvisionedRadio):
         mixed.mkdir()
         (mixed / 'root.pem').write_bytes(root + b'-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n')
         self.assertNotIn(b'PRIVATE', real(mixed))
+        # Only the root itself, never a radio's issuer or a choice of several.
+        issuer = (self.pki / 'issuer.pem').read_bytes()
+        for wrong in (issuer, issuer + root, root + issuer, b''):
+            (mixed / 'root.pem').write_bytes(wrong)
+            with self.assertRaises(ValueError):
+                real(mixed)
         self.get_certificate(client='192.0.2.200').send_403.assert_called_once_with()
         self.assertEqual(self.status(self.get_certificate(available=False)), 404)
         for page in (self.web.render_status_page, manet_manage.render_dashboard):
