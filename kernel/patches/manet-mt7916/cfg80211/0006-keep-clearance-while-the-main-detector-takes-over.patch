@@ -1,0 +1,25 @@
+Keep a radar clearance while the main detector takes over
+
+When a mesh moved to a channel that the background detector had cleared, the
+background detector stopped before the interfaces were recorded on the
+channel. The channel then looked unused for a moment, and its clearance could
+expire. The hotspot beside the mesh was stopped a moment after it arrived.
+
+diff --git a/net/wireless/chan.c b/net/wireless/chan.c
+--- a/net/wireless/chan.c
++++ b/net/wireless/chan.c
+@@ -1049,6 +1049,14 @@ static bool
+ cfg80211_offchan_chain_is_active(struct cfg80211_registered_device *rdev,
+ 				 struct ieee80211_channel *channel)
+ {
++	/* The main detector has taken this channel over. The interfaces are
++	 * recorded on it only a moment later, and it must not expire until then.
++	 */
++	if (rdev->hold_main_active &&
++	    cfg80211_chandef_valid(&rdev->hold_main_chandef) &&
++	    cfg80211_is_sub_chan(&rdev->hold_main_chandef, channel, false))
++		return true;
++
+ 	if (!rdev->background_radar_wdev)
+ 		return false;
+ 
