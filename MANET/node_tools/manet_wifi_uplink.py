@@ -1430,17 +1430,23 @@ class WifiUplink:
         radar guardian may all ask for the same move. One of them that gets
         no answer must not stop a hotspot that is already on its way.
         """
-        record = self.run / 'manet-hotspot-move.json'
-        now = time.clock_gettime(time.CLOCK_BOOTTIME)
-        if self.request_move(iface, freq, beacons, quiet, timeout):
+        started = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if not self.request_move(iface, freq, beacons, quiet, timeout):
+            return self.move_accepted(freq, quiet)
+        # A repeated request is accepted too, but does not make the move longer.
+        if not self.move_accepted(freq, quiet):
             try:
-                self.store(record, {'frequency': freq, 'quiet': quiet, 'until': now + beacons * .1024})
+                self.store(self.run / 'manet-hotspot-move.json',
+                           {'frequency': freq, 'quiet': quiet, 'until': started + min(beacons, 10) * .1024})
             except OSError as error:
                 print(f'Cannot record hotspot move: {error}', file=sys.stderr)
-            return True
-        move = read_json(record)
-        return (move.get('frequency') == freq and now < move.get('until', 0)
-                and (move.get('quiet') or not quiet))
+        return True
+
+    def move_accepted(self, freq, quiet):
+        """Return whether the hotspot is still counting down to this move."""
+        move = read_json(self.run / 'manet-hotspot-move.json')
+        return (move.get('frequency') == freq and (move.get('quiet') or not quiet)
+                and time.clock_gettime(time.CLOCK_BOOTTIME) < move.get('until', 0))
 
     def request_move(self, iface, freq, beacons, quiet, timeout):
         """Return whether hostapd accepted this move."""
@@ -1464,7 +1470,8 @@ class WifiUplink:
                 # hostapd itself asks the kernel whether a radar channel is
                 # cleared, so an empty channel cache does not matter there.
                 and (freq in self.radio.csa_channels or
-                     5250 < freq < 5730 and self.radar_channel_ready(.05))
+                     5250 < freq < 5730 and
+                     (self.radar_channel_ready(.05) or self.move_accepted(freq, quiet)))
                 # Announce as long as the mesh does, for phones that sleep.
                 # The AP must not finish last, or it would hold back the mesh.
                 # Each call may take at most half a 100 TU beacon.

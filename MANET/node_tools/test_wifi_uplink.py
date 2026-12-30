@@ -405,17 +405,26 @@ class MeshHotspotTests(UplinkHarness):
         stop = 'systemctl --no-block stop hostapd.service'
         for freq, quiet, later, stopped in ((5260, False, .5, False), (5260, False, 1.5, True),
                                             (5260, True, .5, True), (5280, False, .5, True)):
-            self.model.sets_backup = True
+            self.model.sets_backup = self.model.moves_to_radar = True
+            (self.model.run / 'manet-hotspot-move.json').unlink(missing_ok=True)
             self.uplink.mesh_switching = False
             with self.subTest(freq=freq, quiet=quiet, later=later), \
                     mock.patch.object(wifi.time, 'clock_gettime', return_value=100) as clock:
                 self.assertTrue(self.uplink.announce_move('wlan1', 5260, 9))
-                self.model.sets_backup = False
+                self.model.sets_backup = self.model.moves_to_radar = False
                 self.radio.calls.clear()
                 clock.return_value += later
                 with mock.patch.object(wifi, 'radar_backup', return_value=5200):
                     self.uplink.mesh_switch('wlan1', freq, 5, quiet=quiet)
                 self.assertEqual(stop in self.radio.calls, stopped)
+        # Repeating a move does not keep its record alive.
+        self.model.sets_backup = self.model.moves_to_radar = True
+        with mock.patch.object(wifi.time, 'clock_gettime', return_value=200) as clock:
+            for clock.return_value in (200, 200.8):
+                self.assertTrue(self.uplink.announce_move('wlan1', 5260, 100))
+            self.assertTrue(self.uplink.move_accepted(5260, False))
+            clock.return_value = 201.1
+            self.assertFalse(self.uplink.move_accepted(5260, False))
 
     def test_radar_report_leaves_time_for_the_announced_move(self):
         from manet_dfs import attr
