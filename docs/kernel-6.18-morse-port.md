@@ -23,9 +23,9 @@ Companion documents:
 
 | Target | SoC | Kernel tree | Kernel version | Morse bus | Module |
 |--------|-----|-------------|----------------|-----------|--------|
-| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r9 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
+| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r10 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
 | RPi5 | BCM2712 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet | SPI | mm6108 |
-| Rock 3A | RK3568 | `linux-6.18` (stable) | 6.18.57-manet-r2 | USB (M.2 E-key) | MM8108B2, Gateworks GW16167 |
+| Rock 3A | RK3568 | `linux-6.18` (stable) | 6.18.57-manet-r3 | USB (M.2 E-key) | MM8108B2, Gateworks GW16167 |
 
 Driver: **morse_driver 1.16.4**, built from the **Gateworks fork**
 (`https://github.com/Gateworks/morse_driver.git`, branch `1.16.4-gateworks`),
@@ -445,11 +445,11 @@ rollback. A fixed 150 Mbit/s UDP load and TCP on the same path ran the
 same capped and uncapped. No throughput gain appeared at these distances.
 ### 4.9 MT7916 long range mesh modes
 
-Patches 0019 to 0054 in `kernel/patches/manet-mt7916/mt76/series`, with
+Patches 0019 to 0056 in `kernel/patches/manet-mt7916/mt76/series`, with
 mac80211 patches 0002 to 0012, give weak mesh links more reach. They need the
 MANET WM, and every radio of a mesh needs the same band width.
 
-- **10 MHz on 2.4 GHz** (0030, 0046, 0048, 0052). The firmware tunes to 10 MHz
+- **10 MHz on 2.4 GHz** (0030, 0046, 0048, 0052, 0055). The firmware tunes to 10 MHz
   channels but never sends a real 10 MHz signal, so the driver runs the band's
   converters, receiver and MAC timing at half speed. A small routine in the
   firmware's memory restarts one receive block that otherwise stays deaf after
@@ -457,6 +457,17 @@ MANET WM, and every radio of a mesh needs the same band width.
   speed while it is a Wi-Fi uplink or an access point without a mesh. The
   module parameter `half_clock_bands` is a bit per band, default 1 (2.4 GHz);
   debugfs `mt76/half_clock` shows the state.
+  The firmware calibrates its transmitter for a halved transmit clock only on
+  the channels of a short list in its memory: 1, 2, 12, 13, and 48. On any other
+  channel the calibration did not match the signal, and MCS 9 to 11 were
+  distorted at full power. 0055 puts the mesh channel in that list before the
+  channel is set. The list holds frequencies, so the other band keeps its own
+  calibration.
+- **More power for slow rates at 10 MHz** (0056). The factory power limits are
+  made for 20 MHz. MCS 0 to 5 get up to 4 dB more and MCS 6 and 7 up to 2 dB,
+  through the firmware's own table of offsets per rate. Beacons and
+  acknowledgments gain too. A rate never exceeds the power that is set, and
+  20 MHz keeps the factory values. debugfs `mt76/txpower_sku` shows the result.
 - **Transmit mode per peer** (0025 to 0027, 0032, 0033, 0038, 0042, 0050). Each
   mesh peer gets two streams, one stream with both antennas in step, or one
   steered stream, whichever reaches the higher rate. `mt76/tx_align` and

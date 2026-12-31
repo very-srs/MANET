@@ -1,0 +1,119 @@
+Calibrate the transmitter for 10 MHz
+
+At half clock, MCS 9 to 11 were distorted at full power, except on channels 1,
+2, 12 and 13, so two radios near each other got half the speed or less. The
+firmware calibrates with the transmit stretch set, and half clock clears it
+only afterwards. The firmware has a list of channels on which it clears the
+stretch itself and calibrates that way. Put the channel in that list before it
+is set.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/half.c b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/half.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+@@ -54,6 +54,15 @@ MODULE_PARM_DESC(half_clock_bands,
+ #define HALF_WATCHDOG_MASK	GENMASK(8, 0) /* enable and allowance */
+ #define HALF_LONGEST		5484 /* us, by the clock of the MAC */
+ 
++/* The firmware halves the transmit clock itself on these channels, in MHz, and
++ * calibrates the transmitter that way: 2412, 2417, 2467, 2472 and 5240. It
++ * keeps them as 16 bit values.
++ */
++#define HALF_TUNE_LIST		0x022335bc
++#define HALF_TUNE_2G_HIGH	0x09a809a3	/* 2467, 2472 */
++#define HALF_TUNE_5G		0x00001478	/* 5240 */
++#define HALF_TUNE_FIRST		GENMASK(15, 0)
++
+ #define HALF_GATE(_n)		(0x8102600c + (_n) * 4)
+ #define HALF_GATE_ON		BIT(15)
+ 
+@@ -276,10 +285,53 @@ static bool mt7915_half_check(struct mt7
+ 	       mt7915_half_guard_runs(phy);
+ }
+ 
++static bool mt7915_half_allowed(struct mt7915_phy *phy)
++{
++	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
++
++	/* The radar detector was never tried at half clock */
++	return (chandef->width == NL80211_CHAN_WIDTH_20 ||
++		chandef->width == NL80211_CHAN_WIDTH_20_NOHT) &&
++	       !(chandef->chan->flags & IEEE80211_CHAN_RADAR) &&
++	       chandef->chan->band != NL80211_BAND_6GHZ &&
++	       !mt7915_half_radar(phy);
++}
++
++/* Before the firmware sets the channel. Half clock clears the transmit
++ * stretch. If that happens only after the calibration, the calibration does not
++ * match, and MCS 9 to 11 are distorted at full power. So put the channel in the
++ * firmware's own list. The other band has other frequencies and is not
++ * affected.
++ */
++void mt7915_half_tune(struct mt7915_phy *phy)
++{
++	struct ieee80211_channel *chan = phy->mt76->chandef.chan;
++	struct mt7915_dev *dev = phy->dev;
++	bool is_2g = chan->band == NL80211_BAND_2GHZ;
++	u32 addr = HALF_TUNE_LIST + (is_2g ? 4 : 8);
++	u32 full = is_2g ? HALF_TUNE_2G_HIGH : HALF_TUNE_5G;
++	u32 val = full;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	if (!dev->half_wm_compatible || chan->band == NL80211_BAND_6GHZ)
++		return;
++
++	if (phy->half.want && !phy->mt76->offchannel &&
++	    mt7915_half_allowed(phy) &&
++	    !(is_2g && (chan->center_freq == 2412 ||
++			chan->center_freq == 2417 ||
++			chan->center_freq == 2472)))
++		val = (full & ~HALF_TUNE_FIRST) |
++		      FIELD_PREP(HALF_TUNE_FIRST, chan->center_freq);
++
++	if (mt76_rr(dev, addr) != val)
++		mt76_wr(dev, addr, val);
++}
++
+ /* At the end of a channel switch, the registers hold the 20 MHz values */
+ int mt7915_half_start(struct mt7915_phy *phy)
+ {
+-	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
+ 	struct mt7915_half *h = &phy->half;
+ 	struct mt7915_dev *dev = phy->dev;
+ 	u32 val;
+@@ -291,12 +343,7 @@ int mt7915_half_start(struct mt7915_phy
+ 	    !test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
+ 		return 0;
+ 
+-	/* The radar detector was never tried at half clock */
+-	if ((chandef->width != NL80211_CHAN_WIDTH_20 &&
+-	     chandef->width != NL80211_CHAN_WIDTH_20_NOHT) ||
+-	    chandef->chan->flags & IEEE80211_CHAN_RADAR ||
+-	    chandef->chan->band == NL80211_BAND_6GHZ ||
+-	    mt7915_half_radar(phy)) {
++	if (!mt7915_half_allowed(phy)) {
+ 		ret = -EOPNOTSUPP;
+ 		goto out;
+ 	}
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -522,6 +522,7 @@ int mt7915_set_channel(struct mt76_phy *
+ 			goto out;
+ 	}
+ 
++	mt7915_half_tune(phy);
+ 	ret = mt7915_mcu_set_chan_info(phy, MCU_EXT_CMD(CHANNEL_SWITCH));
+ 	if (ret)
+ 		goto out;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -813,6 +813,7 @@ void mt7915_align_init(struct mt7915_phy
+ void mt7915_align_work(struct work_struct *work);
+ void mt7915_align_tick(struct mt7915_phy *phy);
+ void mt7915_half_init(struct mt7915_phy *phy);
++void mt7915_half_tune(struct mt7915_phy *phy);
+ int mt7915_half_start(struct mt7915_phy *phy);
+ void mt7915_half_stop(struct mt7915_phy *phy);
+ void mt7915_half_timing(struct mt7915_phy *phy);

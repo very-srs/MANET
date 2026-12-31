@@ -1,0 +1,252 @@
+More power for the slow rates at 10 MHz
+
+The factory limits the power of each rate for 20 MHz. At 10 MHz, MCS 0 to 5
+stay clean with 4 dB more, and MCS 6 and 7 with 2 dB. Add that with the
+firmware's own table of offsets, which it applies after its limits and again
+at each new calculation. It counts for data, acknowledgments and beacons. The
+result never exceeds the power that is set, and 20 MHz keeps the factory
+values.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/half.c b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/half.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/half.c
+@@ -23,6 +23,8 @@
+  * or an access point and no mesh interface runs at full speed.
+  */
+ #include "mt7915.h"
++#include "mcu.h"
++#include "eeprom.h"
+ 
+ static int half_clock_bands = BIT(0);
+ module_param(half_clock_bands, int, 0444);
+@@ -63,6 +65,9 @@ MODULE_PARM_DESC(half_clock_bands,
+ #define HALF_TUNE_5G		0x00001478	/* 5240 */
+ #define HALF_TUNE_FIRST		GENMASK(15, 0)
+ 
++#define HALF_LIFT		8	/* half dB */
++#define HALF_LIFT_FULL		6	/* rates with all of it, half for 2 more */
++
+ #define HALF_GATE(_n)		(0x8102600c + (_n) * 4)
+ #define HALF_GATE_ON		BIT(15)
+ 
+@@ -329,6 +334,85 @@ void mt7915_half_tune(struct mt7915_phy
+ 		mt76_wr(dev, addr, val);
+ }
+ 
++/* Before new power limits and before 20 MHz */
++int mt7915_half_unlift(struct mt7915_phy *phy)
++{
++	static const u8 groups[] = {
++		SKU_OFDM, SKU_HT_BW20, SKU_VHT_BW20, SKU_HE_RU106, SKU_HE_RU242,
++	};
++	s8 offs[12] = {};
++	int i, ret;
++
++	lockdep_assert_held(&phy->dev->mt76.mutex);
++
++	if (!phy->half.lifted)
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(groups); i++) {
++		ret = mt7915_mcu_set_rate_offset(phy, groups[i], offs);
++		if (ret) {
++			dev_warn(phy->dev->mt76.dev,
++				 "band %u: rate powers not cleared (%d)\n",
++				 phy->mt76->band_idx, ret);
++			return ret;
++		}
++	}
++	phy->half.lifted = false;
++
++	return 0;
++}
++
++/* The factory powers are made for 20 MHz. At 10 MHz MCS 0 to 5 stay clean with
++ * 4 dB more, MCS 6 and 7 with 2 dB, and the faster ones have no room. This also
++ * lifts acknowledgments and beacons. It never exceeds the power that is set.
++ */
++int mt7915_half_lift(struct mt7915_phy *phy)
++{
++	static const struct {
++		u8 group;
++		u8 first;
++	} groups[] = {
++		{ SKU_OFDM, 4 }, { SKU_HT_BW20, 12 }, { SKU_VHT_BW20, 29 },
++		{ SKU_HE_RU106, 101 }, { SKU_HE_RU242, 113 },
++	};
++	s8 power[MT7915_SKU_RATE_NUM], offs[12];
++	struct mt7915_half *h = &phy->half;
++	bool on = h->on && phy->mt76->chandef.chan->band == NL80211_BAND_2GHZ;
++	int i, j, ret;
++
++	ret = mt7915_half_unlift(phy);
++	if (ret)
++		return ret;
++
++	if (!on)
++		return 0;
++
++	ret = mt7915_mcu_get_txpower_sku(phy, power, sizeof(power));
++	if (ret)
++		goto out;
++
++	h->lifted = true;
++	for (i = 0; i < ARRAY_SIZE(groups); i++) {
++		memset(offs, 0, sizeof(offs));
++		for (j = 0; j < HALF_LIFT_FULL + 2; j++)
++			offs[j] = clamp(phy->mt76->txpower_cur -
++					power[groups[i].first + j], 0,
++					j < HALF_LIFT_FULL ? HALF_LIFT :
++							     HALF_LIFT / 2);
++		ret = mt7915_mcu_set_rate_offset(phy, groups[i].group, offs);
++		if (ret)
++			goto out;
++	}
++
++out:
++	if (ret)
++		dev_warn(phy->dev->mt76.dev,
++			 "band %u: rate powers not set (%d)\n",
++			 phy->mt76->band_idx, ret);
++
++	return ret;
++}
++
+ /* At the end of a channel switch, the registers hold the 20 MHz values */
+ int mt7915_half_start(struct mt7915_phy *phy)
+ {
+@@ -410,6 +494,7 @@ void mt7915_half_stop(struct mt7915_phy
+ 
+ 	lockdep_assert_held(&phy->dev->mt76.mutex);
+ 
++	mt7915_half_unlift(phy);
+ 	if (!h->on)
+ 		return;
+ 
+@@ -427,10 +512,12 @@ void mt7915_half_forget(struct mt7915_de
+ 
+ 	dev->phy.half.on = false;
+ 	dev->phy.half.rates_pending = false;
++	dev->phy.half.lifted = false;
+ 	dev->phy.half.error = 0;
+ 	if (phy2) {
+ 		phy2->half.on = false;
+ 		phy2->half.rates_pending = false;
++		phy2->half.lifted = false;
+ 		phy2->half.error = 0;
+ 	}
+ 	dev->half_guard_loaded = false;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -537,8 +537,10 @@ int mt7915_set_channel(struct mt76_phy *
+ 
+ 	mt7915_mac_reset_counters(phy);
+ 	phy->noise = 0;
+-	if (!ret)
++	if (!ret) {
+ 		mt7915_half_start(phy);
++		mt7915_half_lift(phy);
++	}
+ 
+ out:
+ 	if (ret && transfer) {
+@@ -678,7 +680,9 @@ static int mt7915_config(struct ieee8021
+ 
+ 	if (changed & (IEEE80211_CONF_CHANGE_POWER |
+ 		       IEEE80211_CONF_CHANGE_CHANNEL)) {
++		mutex_lock(&dev->mt76.mutex);
+ 		ret = mt7915_mcu_set_txpower_sku(phy);
++		mutex_unlock(&dev->mt76.mutex);
+ 		if (ret)
+ 			return ret;
+ 	}
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -3950,6 +3950,10 @@ int mt7915_mcu_set_txpower_sku(struct mt
+ 	int i, idx;
+ 	int tx_power;
+ 
++	i = mt7915_half_unlift(phy);
++	if (i)
++		return i;
++
+ 	tx_power = mt76_get_power_bound(mphy, hw->conf.power_level);
+ 	tx_power = mt76_get_rate_power_limits(mphy, mphy->chandef.chan,
+ 					      &limits_array, tx_power);
+@@ -3975,7 +3979,34 @@ int mt7915_mcu_set_txpower_sku(struct mt
+ 		idx += len;
+ 	}
+ 
+-	return mt76_mcu_send_msg(&dev->mt76,
++	i = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TX_POWER_FEATURE_CTRL),
++			      &req, sizeof(req), true);
++	if (i)
++		return i;
++
++	return mt7915_half_lift(phy);
++}
++
++/* Half dB for the first 12 rates of a group. The firmware adds them after its
++ * own limits, whenever it calculates the powers again.
++ */
++int mt7915_mcu_set_rate_offset(struct mt7915_phy *phy, u8 group, const s8 *offs)
++{
++	struct {
++		u8 format_id;
++		u8 band_idx;
++		u8 group;
++		s8 offs[12];
++		u8 rsv;
++	} __packed req = {
++		.format_id = TX_POWER_RATE_OFFSET,
++		.band_idx = phy->mt76->band_idx,
++		.group = group,
++	};
++
++	memcpy(req.offs, offs, sizeof(req.offs));
++
++	return mt76_mcu_send_msg(&phy->dev->mt76,
+ 				 MCU_EXT_CMD(TX_POWER_FEATURE_CTRL), &req,
+ 				 sizeof(req), true);
+ }
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.h b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.h
+@@ -456,6 +456,7 @@ enum {
+ 	TX_POWER_LIMIT_ENABLE,
+ 	TX_POWER_LIMIT_TABLE = 0x4,
+ 	TX_POWER_LIMIT_INFO = 0x7,
++	TX_POWER_RATE_OFFSET = 0xe,
+ 	TX_POWER_LIMIT_FRAME = 0x11,
+ 	TX_POWER_LIMIT_FRAME_MIN = 0x12,
+ };
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -380,6 +380,7 @@ struct mt7915_half {
+ 	bool want; /* wish, and it suits interfaces and firmware */
+ 	bool on; /* the registers are set */
+ 	bool rates_pending; /* home tune can finish before the rate refresh */
++	bool lifted; /* the firmware holds power offsets for slow rates */
+ 	int error; /* why the last start failed */
+ 	u32 starts;
+ 	u32 repairs; /* registers found changed */
+@@ -815,6 +816,8 @@ void mt7915_align_tick(struct mt7915_phy
+ void mt7915_half_init(struct mt7915_phy *phy);
+ void mt7915_half_tune(struct mt7915_phy *phy);
+ int mt7915_half_start(struct mt7915_phy *phy);
++int mt7915_half_lift(struct mt7915_phy *phy);
++int mt7915_half_unlift(struct mt7915_phy *phy);
+ void mt7915_half_stop(struct mt7915_phy *phy);
+ void mt7915_half_timing(struct mt7915_phy *phy);
+ void mt7915_half_tick(struct mt7915_phy *phy);
+@@ -855,6 +858,7 @@ int mt7915_mcu_set_ser(struct mt7915_dev
+ int mt7915_mcu_set_sku_en(struct mt7915_phy *phy, bool enable);
+ int mt7915_mcu_set_txpower_sku(struct mt7915_phy *phy);
+ int mt7915_mcu_get_txpower_sku(struct mt7915_phy *phy, s8 *txpower, int len);
++int mt7915_mcu_set_rate_offset(struct mt7915_phy *phy, u8 group, const s8 *offs);
+ int mt7915_mcu_set_txpower_frame_min(struct mt7915_phy *phy, s8 txpower);
+ int mt7915_mcu_set_txpower_frame(struct mt7915_phy *phy,
+ 				 struct ieee80211_vif *vif,

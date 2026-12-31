@@ -52,3 +52,5 @@
 0052-10-mhz-on-2.4-ghz-by-default.patch
 0053-lock-the-station-table-window.patch
 0054-send-beacons-again-after-a-channel-switch.patch
+0055-calibrate-the-transmitter-for-10-mhz.patch
+0056-more-power-for-slow-rates-at-10-mhz.patch

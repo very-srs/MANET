@@ -25,6 +25,9 @@ struct mt7915_dev { struct mt7915_phy *rdd2_phy; struct cfg80211_chan_def rdd2_c
 struct mt7915_phy { struct mt7915_dev *dev; struct mt76_phy *mt76; int noise; unsigned streams_epoch; };
 static void mt7915_half_stop(struct mt7915_phy *p) {}
 static void mt7915_half_start(struct mt7915_phy *p) {}
+static int mt7915_half_lift(struct mt7915_phy *p) {return 0;}
+static bool tuned;
+static void mt7915_half_tune(struct mt7915_phy *p) {tuned=true;}
 static void mt7915_align_invalidate(struct mt7915_phy *p) {}
 static int sequence, retuned, started, transferred, aborted, quiet, channel_error, detector_error;
 static bool token_valid=true, transfer_valid=true;
@@ -34,7 +37,7 @@ static void cfg80211_hold_main_stop_v3(void *w) {}
 static void cfg80211_background_cac_abort(void *w) {aborted=++sequence;}
 static int mt7915_bg_scan_stop(struct mt7915_dev *d,int reason) {return 0;}
 static int mt7915_mcu_apply_tx_dpd(struct mt7915_phy *p) {return 0;}
-static int mt7915_mcu_set_chan_info(struct mt7915_phy *p,int cmd) {retuned=++sequence; return channel_error;}
+static int mt7915_mcu_set_chan_info(struct mt7915_phy *p,int cmd) {assert(tuned); tuned=false; retuned=++sequence; return channel_error;}
 static void mt7915_mac_set_timing(struct mt7915_phy *p) {}
 static int mt7915_dfs_init_radar_detector(struct mt7915_phy *p) {started=++sequence; if(!detector_error)p->mt76->dfs_state=MT_DFS_STATE_ACTIVE; return detector_error;}
 static bool cfg80211_hold_transfer_v3(void *w,struct cfg80211_chan_def *c,struct manet_hold_token *t) {assert(t->generation==7); transferred=++sequence; return transfer_valid;}
