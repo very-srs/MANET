@@ -18,7 +18,7 @@ from manet_ap_mesh import (Transition, active_ap, borrowed_radio, locked, radar_
 from manet_config_io import atomic_write, load_kv_file, rewrite_keys, supplicant_string
 from manet_dfs import dfs_states
 from manet_wifi_events import UplinkEvents
-from manet_wifi_saved import SavedNetworks
+from manet_wifi_saved import SavedNetworks, network_key
 
 AP_VIF = 'manetap'
 DFS_FOLLOW_CAP = Path('/sys/module/cfg80211/parameters/dfs_follow_ap_v1')
@@ -722,6 +722,11 @@ class WifiUplink:
         iface = saved.get('iface') or uplink_owner(self.roles)
         if not iface:
             return
+        # The client and its password go first. The hotspot and the channel
+        # lock can hold up or fail the rest, which the watcher repeats.
+        (self.radio.wpa / f'wpa_supplicant-{iface}-uplink.conf').unlink(missing_ok=True)
+        self.invoke(['systemctl', 'stop', f'manet-wifi-client@{iface}.service'],
+                    timeout=30, optional=True)
         handling = saved.get('hotspot') or ('vif' if saved.get('shared') else 'none')
         if handling != 'none':
             self.invoke(['systemctl', 'stop', 'hostapd.service'], timeout=30)
@@ -921,20 +926,37 @@ class WifiUplink:
             return None
         return max(0.0, record.get('at', 0) + JOIN_WINDOW - self.now())
 
+    def disconnect(self, desired):
+        """Store the disabled profile, then hand the radio back.
+
+        Storing it first drops the password and keeps the client off through
+        a failure, a killed helper or a restart. The watcher starts on the
+        profile change and repeats a release that did not finish.
+        """
+        self.store(self.config, desired)
+        self.presence_path.unlink(missing_ok=True)
+        try:
+            self.release()
+        except Exception as error:
+            self.publish('releasing')
+            raise RuntimeError('Wi-Fi is disconnected, but its radio has not '
+                               'returned to normal use yet. The radio keeps '
+                               'trying') from error
+
     def apply(self, desired, old):
         """Replace the profile, restoring the prior one if activation fails.
 
         The caller holds the client and role locks.
         """
+        desired['save_id'] = secrets.token_hex(16)
+        if not desired['enabled']:
+            self.disconnect(desired)
+            return
         try:
             self.release()
-            desired['save_id'] = secrets.token_hex(16)
             self.store(self.config, desired)
-            if desired['enabled']:
-                self.activate(desired)
-                self.attempt(desired)
-            else:
-                self.presence_path.unlink(missing_ok=True)
+            self.activate(desired)
+            self.attempt(desired)
         except Exception as error:
             try:
                 self.release()
@@ -1007,6 +1029,30 @@ class WifiUplink:
             # A failed apply restores the roles but can leave the hotspot
             # stopped. Only the dispatcher starts it, after these locks.
             if attempted:
+                self.refresh_policy()
+        return self.read_status()
+
+    def forget_network(self, ssid, security):
+        """Remove a saved password and leave that network if it is in use."""
+        key = network_key({'ssid': ssid, 'security': security})
+        released = False
+        try:
+            with locked(self.lock), locked(self.radio.role_lock):
+                profile = self.profile()
+                try:
+                    in_use = profile['enabled'] and network_key(profile) == key
+                except ValueError:
+                    in_use = False   # an open network has no saved password
+                # Turn the profile off first. If this stops halfway, the
+                # network is still listed and can be forgotten again.
+                if in_use:
+                    self.store(self.config, {'enabled': False})
+                SavedNetworks().forget(ssid, security)
+                if in_use:
+                    released = True
+                    self.apply({'enabled': False}, profile)
+        finally:
+            if released:
                 self.refresh_policy()
         return self.read_status()
 
@@ -1735,7 +1781,7 @@ def wifi_uplink_main():
         result = uplink.read_status()
     elif args.action == 'forget':
         request = json.load(sys.stdin)
-        result = {'saved_networks': SavedNetworks().forget(request.get('ssid'), request.get('security'))}
+        result = uplink.forget_network(request.get('ssid'), request.get('security'))
     elif args.action == 'set':
         result = uplink.set_profile(json.load(sys.stdin))
     elif args.action == 'accept':

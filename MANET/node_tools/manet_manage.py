@@ -21,7 +21,7 @@ Routes (relative to /manage):
   DELETE /api/sessions/<id>     - Delete saved session
   GET  /api/uplink/wifi         - Local built-in Wi-Fi uplink status
   POST /api/uplink/wifi         - Set node-local Wi-Fi uplink credentials
-  POST /api/uplink/wifi/forget  - Forget a local saved password without disconnecting
+  POST /api/uplink/wifi/forget  - Forget a saved password and leave that network
   POST /api/uplink/wifi/accept  - Use the new access point heard for the saved network
   GET  /api/ots                 - Local OpenTAKServer installation and service status
   GET  /api/ots/targets         - Mesh radios and path estimates for planned migration
@@ -2422,7 +2422,7 @@ async function forgetUplinkNetwork(index) {
   uplinkBusy = true;
   updateUplinkControls();
   const feedback = document.getElementById('uplink-wifi-saved-feedback');
-  feedback.textContent = 'Forgetting saved password...';
+  feedback.textContent = 'Forgetting the network...';
   try {
     const r = await manageFetch(U('/api/uplink/wifi/forget'), {
       method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -2431,10 +2431,14 @@ async function forgetUplinkNetwork(index) {
     const d = await r.json();
     if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
     updateSavedNetworks(d.saved_networks);
-    renderUplinkCurrent();
-    feedback.textContent = 'Saved password forgotten. The current connection stays connected.';
+    await loadWifiUplink();
+    feedback.textContent = 'Network forgotten.';
     document.getElementById('uplink-wifi-saved-heading').focus();
-  } catch (e) { feedback.textContent = uplinkError(e); }
+  } catch (e) {
+    feedback.textContent = uplinkError(e);
+    // The password can be gone although returning the radio failed.
+    await loadWifiUplink();
+  }
   finally { uplinkBusy = false; updateUplinkControls(); }
 }
 
@@ -2501,6 +2505,7 @@ function uplinkError(error) {
   if (/working mesh radio/i.test(message)) return 'Another mesh radio must stay connected. Restore that connection before trying again.';
   if (/EUD mode|shared AP|EUD AP/i.test(message)) return 'This radio cannot connect while keeping the current phone hotspot. Choose another radio or use a cable.';
   if (/one of this mesh's own hotspots/i.test(message)) return message;
+  if (/^Wi-Fi is disconnected/.test(message)) return message + '.';
   return 'The radio could not finish: ' + message + '. Please try again.';
 }
 
@@ -2844,7 +2849,11 @@ async function applyWifiUplink(enabled=true) {
     document.getElementById('uplink-wifi-feedback').textContent = enabled
       ? 'Connecting. This node saves the password after joining the network.' : 'Wi-Fi disconnected.';
     await loadWifiUplink();
-  } catch (e) { document.getElementById('uplink-wifi-feedback').textContent = uplinkError(e); }
+  } catch (e) {
+    document.getElementById('uplink-wifi-feedback').textContent = uplinkError(e);
+    // A disconnect can be in force although returning the radio failed.
+    if (!enabled) await loadWifiUplink();
+  }
   finally { uplinkBusy = false; updateUplinkControls(); }
 }
 
@@ -5406,7 +5415,7 @@ def render_dashboard(nonce=None):
         <button class="btn" id="btn-uplink-wifi-disconnect" data-action="disconnect-uplink">DISCONNECT</button>
         <h3 id="uplink-wifi-saved-heading" tabindex="-1">Saved networks</h3>
         <p>Passwords stay on this node. Every radio shares this list. Forget removes
-        the saved password without disconnecting the current connection. Next time
+        the saved password and disconnects this node from that network. Next time
         you choose that network, enter its password again.</p>
         <p id="uplink-wifi-saved-empty">No saved networks yet. Connect to a secured network to save its password.</p>
         <ul id="uplink-wifi-saved-list" aria-labelledby="uplink-wifi-saved-heading"></ul>

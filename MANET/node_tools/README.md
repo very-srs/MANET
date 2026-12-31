@@ -1620,10 +1620,11 @@ The helper resolves it locally and refuses an absent entry before changing
 the client. Scan responses carry only a `saved` boolean, and the saved list
 contains only names and security. Passwords and derived PSKs never enter
 public status, logs, telemetry, or mesh coordination. **Saved networks →
-Forget** uses the authenticated local POST route. It removes only the saved
-copy, leaving the current client running. Completed attempt IDs persist so
+Forget** uses the authenticated local POST route. It removes the saved
+copy and, when the active profile is for that network, disconnects the client
+the same way as Disconnect. Completed attempt IDs persist so
 reconnects, reboot, and repeated observations cannot recreate a forgotten
-entry. Forget also cancels a pending save for that network for the active built-in client.
+entry.
 A fresh explicit connection can save it again after association.
 Saved networks are never automatically selected just because they are nearby.
 
@@ -1747,6 +1748,8 @@ ownership at boot and follows channels. `manet-wifi-client@.service` owns the
 managed supplicant. Gateway qualification, DNS, and NAT use the existing
 dispatcher on connection/address changes and the enabled safety check.
 Disconnect restores agreed/static mesh channels or the current EUD AP policy.
+It stores the disabled profile first, so an error or a restart while the band is
+handed back leaves the uplink off. The watcher repeats an unfinished release.
 A HaLow-only gateway's announcement is capped at 1 Mbit/s in each direction,
 without raising a lower upstream estimate. This is a conservative estimate,
 not a HaLow speed measurement.

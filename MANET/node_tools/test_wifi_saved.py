@@ -280,7 +280,7 @@ class BuiltinSavedTests(UplinkHarness):
             if action == 'set':
                 return self.uplink.set_profile(request)
             if action == 'forget':
-                return {'saved_networks': SavedNetworks().forget(request['ssid'], request['security'])}
+                return self.uplink.forget_network(request['ssid'], request['security'])
             raise AssertionError(action)
         _, cookie = http.login()
         responses = []

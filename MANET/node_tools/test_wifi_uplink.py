@@ -748,6 +748,106 @@ class BuiltinUplinkTests(UplinkHarness):
                                  'waiting-address')
                 self.uplink.set_profile({'enabled': False})
 
+    def test_disconnect_survives_a_failed_return_to_the_mesh(self):
+        """A failure while the band is handed back must not reconnect."""
+        self.choose()
+        with mock.patch.object(self.uplink, 'rejoin_mesh',
+                               side_effect=RuntimeError('mesh did not start')):
+            with self.assertRaisesRegex(RuntimeError, 'Wi-Fi is disconnected'):
+                self.uplink.set_profile({'enabled': False})
+        self.assertFalse(self.uplink.profile()['enabled'])
+        self.assertNotIn('password', self.uplink.config.read_text())
+        self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
+        # The watcher has work left and finishes it.
+        self.assertTrue(self.uplink.client_pending())
+        self.uplink.reconcile()
+        self.assertFalse(self.uplink.client_pending())
+        self.assertIsNone(self.read('wifi_uplink_if'))
+        self.assertIn('wlan1', self.radio.bat)
+        self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
+
+    def test_forget_leaves_the_network_in_use(self):
+        """Neither file keeps the password, and the band returns to the mesh."""
+        self.choose()
+        profile = self.uplink.profile()
+        result = self.uplink.forget_network(profile['ssid'], profile['security'])
+        self.assertEqual(result['saved_networks'], [])
+        self.assertFalse(result['enabled'])
+        self.assertNotIn('password', self.uplink.config.read_text())
+        self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
+        self.assertIn('wlan1', self.radio.bat)
+
+    def test_forget_erases_the_password_when_the_release_fails(self):
+        self.choose()
+        profile = self.uplink.profile()
+        with mock.patch.object(self.uplink, 'rejoin_mesh',
+                               side_effect=RuntimeError('mesh did not start')):
+            with self.assertRaisesRegex(RuntimeError, 'Wi-Fi is disconnected'):
+                self.uplink.forget_network(profile['ssid'], profile['security'])
+        self.assertEqual(self.uplink.read_status()['saved_networks'], [])
+        self.assertNotIn('password', self.uplink.config.read_text())
+
+    def test_forget_cut_off_halfway_leaves_the_network_listed_and_off(self):
+        self.choose()
+        profile = self.uplink.profile()
+        with mock.patch('manet_wifi_uplink.SavedNetworks.forget', side_effect=OSError('killed')):
+            with self.assertRaises(OSError):
+                self.uplink.forget_network(profile['ssid'], profile['security'])
+        self.assertFalse(self.uplink.profile()['enabled'])
+        self.assertNotIn('password', self.uplink.config.read_text())
+
+    def test_client_and_password_go_before_a_release_that_cannot_finish(self):
+        """Disconnect and the watcher's recovery both start with the client."""
+        import manet_wifi_uplink
+        busy = self.uplink.radio.channel_lock
+
+        def lock(path):
+            if path == busy:
+                raise RuntimeError('Radio transition busy; retry shortly')
+            return real(path)
+
+        real = manet_wifi_uplink.locked
+        conf = self.wpa / 'wpa_supplicant-wlan1-uplink.conf'
+
+        def disconnect():
+            self.uplink.set_profile({'enabled': False})
+
+        def recover():
+            self.uplink.store(self.uplink.config, {'enabled': False})
+            self.uplink.reconcile()
+
+        for step in (disconnect, recover):
+            with self.subTest(step=step.__name__):
+                self.choose()
+                self.assertTrue(conf.exists())
+                with mock.patch.object(manet_wifi_uplink, 'locked', lock):
+                    with self.assertRaises(RuntimeError):
+                        step()
+                self.assertNotIn('manet-wifi-client@wlan1.service', self.radio.active)
+                self.assertFalse(conf.exists())
+                self.uplink.reconcile()
+
+    def test_forget_another_network_keeps_the_connection(self):
+        self.choose()
+        profile = self.uplink.profile()
+        calls = list(self.radio.calls)
+        other = 'sae' if profile['security'] == 'wpa2' else 'wpa2'
+        for name, security in (('another', profile['security']),
+                               (profile['ssid'], other)):
+            self.assertTrue(self.uplink.forget_network(name, security)['enabled'])
+        self.assertEqual(self.uplink.profile(), profile)
+        self.assertEqual([c for c in self.radio.calls[len(calls):] if 'stop' in str(c)], [])
+
+    def test_disconnect_is_stored_before_the_radio_changes(self):
+        """A stopped helper or a restart in the middle stays disconnected."""
+        self.choose()
+        seen = []
+        release = self.uplink.release
+        with mock.patch.object(self.uplink, 'release', side_effect=lambda: (
+                seen.append(self.uplink.profile()['enabled']), release())):
+            self.uplink.set_profile({'enabled': False})
+        self.assertEqual(seen, [False])
+
     def test_disconnect_during_busy_agreement_restores_mesh(self):
         self.conf(acs='y')
         self.mode('wireless')

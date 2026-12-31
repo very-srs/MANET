@@ -175,7 +175,7 @@ class SavedNetworks:
             self.write(data)
 
     def forget(self, ssid, security):
-        """Remove the saved copy without modifying the active client profile."""
+        """Remove the saved copy. WifiUplink.forget_network ends the connection."""
         key = network_key({'ssid': ssid, 'security': security})
         with self.transaction() as data:
             data['entries'] = [row for row in data['entries'] if network_key(row) != key]

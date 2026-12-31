@@ -3546,9 +3546,9 @@ as the normal scan list, so the picker shows it without another scan.
 `accept` action) replaces the saved BSSID and frequency with the candidate's
 and connects with the profile's existing password, through the same
 apply-and-restore path as a new selection. The browser sends no credentials.
-When Forget, or eviction, removed the network after the previous attempt
+When eviction removed the network after the previous attempt
 completed, the new attempt ID is also marked complete. Reusing the profile
-password therefore cannot bring back a forgotten entry. A password whose
+password therefore cannot bring back a removed entry. A password whose
 previous attempt never completed stays saveable.
 The check only notices a changed BSSID. A copied BSSID passes it, and the WPA2
 or WPA3 password is what stops an impostor from completing a join. An open

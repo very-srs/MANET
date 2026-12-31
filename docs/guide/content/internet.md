@@ -21,7 +21,8 @@ Open **Manage → Uplink**, scan, and tap the network's name. A lock means it
 needs a password. Scroll the list to see more names.
 A key and **Saved** mean this radio remembers the password. Tap the name,
 then **Connect**. The password stays on this radio.
-**Forget** removes a remembered password. It does not stop the connection.
+**Forget** removes a remembered password. If the radio is using that network,
+it disconnects too.
 The radios hide their own phone hotspots from this list.
 If scanning needs to stop phone
 Wi-Fi, the page asks first. Reconnect to see the saved list. 
@@ -107,8 +108,8 @@ saved for WPA3, even when the network name is the same.
 
 The **Saved networks** list shows the names and security types remembered
 on this node. Every radio shares that list. **Forget** removes
-the saved copy without disconnecting a connection already in use. The next
-time you choose that network, enter its password again. This radio remembers
+the password and disconnects from that network if this radio is using it. The
+next time you choose that network, enter its password again. This radio remembers
 up to 32 networks and drops the one unused longest when it needs room.
 It does not pick a different saved network automatically when you move.
 
@@ -191,7 +192,9 @@ non-DFS house network. Repeated hotspot startup failures also leave it off.
 Reconnect the uplink to retry after correcting the problem. A separate
 hotspot on another radio is unaffected.
 **Disconnect** releases the uplink
-radio back to its normal mesh or hotspot role. Disconnect it before changing
+radio back to its normal mesh or hotspot role. The radio stays disconnected
+after a restart. If the page says that the radio has not returned to normal
+use yet, the radio keeps trying. Disconnect it before changing
 the EUD mode setting. A wrong password ends in **Found, but could not
 join**, and the radio goes back to its normal use.
 
@@ -320,9 +323,10 @@ from this authentication check.
 Scan responses expose only a `saved` boolean. Saved-network lists expose
 only names and security. A local `use_saved: true` request resolves the
 password on the radio by SSID and security, refusing absent entries before
-changing roles. The authenticated Forget POST removes the saved entry without
-changing the active profile. It also cancels a pending save for that network
-for the active built-in client. Completed attempt IDs prevent later observations
+changing roles. The authenticated Forget POST removes the saved entry. If the
+active profile is for that network, it also stores the disabled profile, which
+erases the last copy of the password, and releases the radio. A network counts
+as the same when both its name and its security type match. Completed attempt IDs prevent later observations
 or reboot from restoring a forgotten entry. A new explicit connection can
 save it again after successful authentication. No saved-network auto-join
 policy runs, and the store stays outside config push, Alfred and telemetry.
@@ -394,7 +398,11 @@ else records `not-found`. A started client has 30 seconds to reach supplicant
 the handshake cannot restart that window. After a completed join, only an
 explicit `Not connected` from `iw` counts as loss.
 
-These three results release the band through the normal disconnect path and
+Disconnect stores the disabled profile, without the password, before it touches
+the radio. A release that fails or is cut short therefore cannot bring the
+connection back, and the watcher repeats the release.
+
+These three results release the band through the normal release path and
 keep the profile enabled. They live in `/run/manet-wifi-uplink/presence.json`
 under the profile's attempt ID. A reboot or a new connection request
 therefore starts a fresh check, and the watcher exits until then. The scan

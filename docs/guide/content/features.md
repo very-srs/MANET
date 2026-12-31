@@ -145,7 +145,7 @@ setup steps and what to expect.
   hotspot. It supports WPA2 and WPA3 personal passwords. See
   [use nearby Wi-Fi](internet.md#user-use-nearby-wi-fi).
 - Each radio remembers up to 32 working Wi-Fi networks and their passwords,
-  on that radio only. **Forget** removes one.
+  on that radio only. **Forget** removes one and disconnects from it.
 - A radio with a saved Wi-Fi uplink listens for that network when it starts
   and when the connection drops. If the network is not there, the radio goes
   straight back to its mesh and hotspot use. If the name comes from a

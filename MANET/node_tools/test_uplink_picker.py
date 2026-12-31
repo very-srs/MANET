@@ -409,7 +409,18 @@ scanWifiUplink();
         self.assertFalse(request['use_saved'])
         self.assertEqual(request['password'], 'replacement')
 
-    def test_forget_refreshes_selection_without_disconnect_and_escapes_names(self):
+    def test_unfinished_disconnect_is_shown_as_disconnected(self):
+        self.prepare([network()])
+        reason = ('Wi-Fi is disconnected, but its radio has not returned to '
+                  'normal use yet. The radio keeps trying')
+        self.js.evaluate('reply=' + json.dumps({'ok': False, 'error': reason})
+                         + '; applyWifiUplink(false);')
+        self.assertEqual(self.value("element('uplink-wifi-feedback').textContent"),
+                         reason + '.')
+        self.assertFalse(json.loads(self.value('calls[0].options.body'))['enabled'])
+        self.assertGreater(self.value('calls.length'), 1)  # state read again
+
+    def test_forget_refreshes_selection_and_connection_and_escapes_names(self):
         self.prepare([network(saved=True)])
         names = [{'ssid': 'House', 'security': 'wpa2'},
                  {'ssid': '<img src=x onerror=bad>', 'security': 'sae'}]
@@ -423,7 +434,8 @@ scanWifiUplink();
         self.assertEqual(json.loads(sent['options']['body']), names[0])
         self.assertFalse(self.value('uplinkNetworks[0].saved'))
         self.assertFalse(self.value("element('uplink-wifi-password-row').hidden"))
-        self.assertIn('stays connected', self.value("element('uplink-wifi-saved-feedback').textContent"))
+        self.assertEqual(self.value("element('uplink-wifi-saved-feedback').textContent"), 'Network forgotten.')
+        self.assertEqual(self.value('calls[1].url'), '/manage/api/uplink/wifi')   # state read again
 
     def test_open_network_never_uses_a_saved_password_or_shows_badge(self):
         self.prepare([network(security='open', saved=True)])
