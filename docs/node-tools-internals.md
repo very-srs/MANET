@@ -262,7 +262,7 @@ current selector. The profile contains no fabricated bench attestation.
 The existing config dialect restrictions still apply. Unsupported constructs
 fail preflight rather than silently discarding custom boot settings.
 
-The field health check gets at most 60 seconds within the 240-second boot
+The field health check gets at most 180 seconds within the 240-second boot
 deadline. It requires active multi-user and local-filesystem targets, udev,
 networkd, node-manager, mesh-status, and SSH. Failed radio setup, BATMAN setup,
 Alfred, clone identity reset, SSH recovery, lobby setup, mesh supplicants,

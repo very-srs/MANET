@@ -18,7 +18,8 @@ HEALTH = 'usr/local/sbin/manet-kernel-health-check'
 POLICY = 'etc/manet-kernel-update.conf'
 # Install archives record the matched set they flash. Tools archives never ship it.
 INSTALLED = 'usr/local/share/manet/installed-kernel.json'
-FIELD_HEALTH_WAIT = 60
+# A TAK server holds multi-user.target for about 100 seconds after boot.
+FIELD_HEALTH_WAIT = 180
 MAX_DOWNLOAD = 256 * 1024 * 1024
 MAX_EXPANDED = 1536 * 1024 * 1024
 MANIFEST_LIMIT = 4 * 1024 * 1024

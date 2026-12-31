@@ -11,6 +11,8 @@ from unittest.mock import patch
 import manet_kernel_update as kernel
 import test_kernel_update as fixtures
 
+DEFAULT_WAIT = kernel.FIELD_HEALTH_WAIT
+
 
 class FieldTrialTests(unittest.TestCase):
     command = fixtures.KernelUpdateTests.command
@@ -318,6 +320,25 @@ class FieldTrialTests(unittest.TestCase):
                         trial.prepare(staged)
                     self.assertEqual(now[0], 60)
                     self.assert_old()
+
+    def test_health_waits_for_a_tak_server_to_start(self):
+        """The check starts early; the server holds multi-user for a while."""
+        staged = self.stage_only()
+        trial = self.updater.kernel()
+        trial.prepare(staged)
+        self.trial_boot()
+        now = [0]
+
+        def delayed(args, **kwargs):
+            if args[-1] == 'multi-user.target' and now[0] < 100:
+                raise kernel.KernelError('multi-user still starting')
+            return self.run_fake(args, **kwargs)
+
+        trial.run = delayed
+        with patch.object(kernel, 'FIELD_HEALTH_WAIT', DEFAULT_WAIT), \
+                patch.object(kernel.time, 'monotonic', side_effect=lambda: now[0]), \
+                patch.object(kernel.time, 'sleep', side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            self.assertTrue(trial.prepare(staged))
 
     def test_radio_module_identity_is_checked(self):
         self.radio('pci', '0000:01:00.0', ('0x14c3', '0x7906'), 'mt7915e', 'mt7915e', 2)

@@ -2291,7 +2291,7 @@ PCI/USB identities determine which radio drivers and PHYs must work, including
 the MT7916 timing marker. A bound Morse SPI hat is also recorded before reboot.
 No Ethernet, internet, peers, or clock synchronization is required. A root-owned
 `/etc/manet-kernel-trial.json` and its pinned health program remain an explicit
-bench override. Health gets up to 60 seconds within the 240-second boot
+bench override. Health gets up to 180 seconds within the 240-second boot
 confirmation deadline. A failed trial is retained for diagnosis and is never retried
 automatically. After returning to the original kernel, use
 `sudo node-update.sh --cancel-kernel-trial` to cancel an uncommitted trial.
