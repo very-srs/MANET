@@ -843,7 +843,7 @@ set -x
 /usr/local/bin/node-manager-select.sh
 
 # The optional OTS bundle is downloaded, or comes from a MANET_OTS USB drive.
-if [ -s /etc/manet/tak-pki/ots-host ]; then
+if [ -s /etc/manet/tak-pki/ots-bundle.sha256 ]; then
     if [ -n '__OTS_URL__' ]; then
         install -d -m 0700 /var/lib/manet-ots
         echo '__OTS_URL__ __OTS_SHA256__' > /var/lib/manet-ots/bundle-source

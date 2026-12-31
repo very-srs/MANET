@@ -15,11 +15,14 @@ The TAK server can keep a spare copy on another radio. Your team can move the se
 
 Watch the admin page while your radio starts or stops the TAK server. It shows how long you have been waiting.
 
+No TAK server on your radio yet? Give the radio internet and ask for it on the admin page. The radio fetches it by itself.
+
 When a radio has internet, the TAK server can share with another team's TAK server. It keeps sharing after a move.
 
 If your team has set up ATAK, connect to your own radio to get the setup file.
 The TAK server also has a web page. Your radio gives you a certificate file so your browser trusts that page.
 The TAK server learns to recognize your radio on its own.
+It can also hand out ATAK plugins, so your phone gets them without internet.
 
 ## User
 
@@ -38,7 +41,7 @@ Likewise, a MediaMTX server does not create a camera feed on its own.
 
 ### Set up an ATAK connection
 
-If the mesh profile prepared the radios for OpenTAKServer, connect your phone
+If your mesh runs OpenTAKServer, connect your phone
 directly to your radio by Ethernet or its EUD Wi-Fi. Open `http://manet.local/`
 in the phone's browser. Enter your callsign in **ATAK Callsign** and choose
 **Generate ATAK package**. Callsigns use up to 24 letters, digits, dots, dashes,
@@ -55,9 +58,34 @@ knows each phone by its callsign, so phones given the same callsign share one
 user. To cut a phone off, deactivate the user with its callsign in the
 OpenTAKServer web page.
 
+### Get ATAK plugins from OpenTAKServer
+
+OpenTAKServer can give plugins to every phone on the mesh, without internet.
+The server needs version 1.8.4-p5 or newer. If the admin page of its radio shows
+**Update OpenTAKServer**, [update it first](#install-or-update-opentakserver).
+
+Sign in to its [web page](#use-the-opentakserver-web-page), open **Plugin
+Updates**, and choose **Upload Plugin**. Give the APK and the ATAK version it
+was built for. To upload a file with the same name again, delete the old plugin
+from the list first.
+
+The ATAK package from your radio sets up the phone. In ATAK, open **TAK Package
+Mgmt** from **Plugins**, choose **Sync Now** in the menu, and confirm with
+**OK**. The server's plugins for your ATAK version appear in the list.
+
+If your phone got its ATAK package from an older MANET version, you can keep
+it. Open **Settings** in the menu of **TAK Package Mgmt**, turn on **Update Server**,
+choose **Quick Configure Update Server URL from a TAK Server**, and select the
+MANET TAK server. If ATAK asks for a user name and password, the
+server did not accept the phone's certificate. Cancel, and check that ATAK is
+connected to the server.
+
+Turn on **Auto Sync** in the same settings if ATAK should look for new
+plugins each time it starts.
+
 ### Choose the OpenTAKServer host
 
-If the mesh profile prepared the radios for OpenTAKServer, sign in to the
+If OpenTAKServer is on the radio already, sign in to the
 chosen radio's web admin page. In **Node Config**, select **Start on this
 radio** under **OpenTAKServer on this radio**. The panel shows the host
 announced on the mesh, including on radios without a local OTS installation.
@@ -94,6 +122,28 @@ If the move cannot finish, the panel says why. **Resume OTS here** or **Ask
 the new host again** appears when it needs your choice. Radios with a copy
 and the former host show that role in this panel and cannot be started on
 their own.
+
+### Install or update OpenTAKServer
+
+A radio that was flashed without OpenTAKServer can get it later. Connect the
+radio to the internet, open **Node Config** in its web admin page, and select
+**Install OpenTAKServer** under **OpenTAKServer on this radio**. The download is
+about 540 MB, and the radio needs 4 GB of free space. The panel shows each step.
+You can leave the page while the radio works. When it is done, select **Start on
+this radio**.
+
+If the panel says the radio has no certificates for OpenTAKServer, flash the
+radio again. Only the flashing computer can make them. Radios flashed with
+MANET 0.588 or older have none.
+
+Updating MANET keeps the OpenTAKServer version your radio has. When there is a
+newer one, the panel shows **Update OpenTAKServer**. The server keeps running
+during the download, then stops for a few minutes. Your users and data stay. To
+have a radio do this on its own with every MANET update, check **Always Update
+OpenTAKServer** on that radio. Leave it off if you want to choose the time.
+
+Copies keep working while the radios have different versions. Update both radios
+before you move the server.
 
 ### Use the OpenTAKServer web page
 
@@ -275,6 +325,26 @@ the host's last checkpoint. Tokens and federation use a signing identity that
 belongs to the service and moves with its files. [OTS deployment
 guide](../../../MANET/share/manet/ots/README.md#copies-and-moving-the-service)
 
+### OpenTAKServer installation and versions
+
+Each MANET release carries one OTS bundle with the container images. A radio
+installs the bundle of the MANET version it runs, checked against the release
+manifest. A MANET update replaces the shipped Compose files but not the images,
+so `manet_ots_package.py` keeps the files of the installed OTS version in
+`/var/lib/manet-ots/package`, and the services run from there. An update loads
+the new images first, stops OTS, replaces that directory in one rename and
+starts OTS again. If a step before the rename fails, the old version starts
+again.
+
+The flasher issues every radio a server certificate for `tak.mesh.local`,
+because only the flashing computer holds the mesh's root key. A radio cannot
+sign one for itself: its own certificate may only sign client certificates.
+Without the server certificate, the installer stops before the download.
+
+A move is refused when the two radios have different bundles. A newer OTS
+version can change the database so that an older one cannot read it.
+[Installation and update mechanism](../../node-tools-internals.md#opentakserver-installation-and-updates)
+
 ### OpenTAKServer network and web page
 
 When you open **Node Config**, the OTS panel checks the radio every five
@@ -290,7 +360,10 @@ to the internet. Docker leaves the radio's firewall and forwarding alone.
 
 The proxy on 8443 serves the OTS web UI and its API to browsers. It redirects
 plain HTTP on that port to HTTPS at the same address and path. Marti
-requests still need a verified mesh client certificate. OTS sets its
+requests and plugin downloads need a verified mesh client certificate. Plugins
+are below `/api/packages/`, and the proxy serves the same files below
+`/update/`, the path ATAK uses for a TAK Server. OTS checks the certificate for
+both as it does for Marti, so a deactivated user gets no plugins. OTS sets its
 `administrator` account to the mesh admin password each time it starts.
 The federation API requires that administrator.
 Each federation connection runs in its own process, which OTS 1.8.4 lets exit

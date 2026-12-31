@@ -1,0 +1,14 @@
+[Unit]
+Description=Install or update OpenTAKServer from this MANET release
+# Started from the admin page, and by the updater on radios that always update.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/manet_ots_package.py install
+# The admin page reads the step and the last error here.
+RuntimeDirectory=manet-ots-install
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Nice=10
+# The download can take hours over a slow link.
+TimeoutStartSec=infinity

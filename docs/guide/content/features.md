@@ -261,6 +261,9 @@ setup steps and what to expect.
   page.
 - On a mesh with OpenTAKServer, a phone gets its ATAK package from the status
   page by entering an ATAK Callsign.
+- OpenTAKServer hands out ATAK plugins to phones on the mesh, without internet.
+- A radio with internet can install OpenTAKServer from its admin page, and
+  update it when you ask or with every MANET update.
 - The status page also gives out the mesh certificate, with install steps for
   each kind of device, so browsers trust the TAK server's web page.
 - The **ATAK PHONES** panel lists this radio's phones and which one controls

@@ -101,6 +101,15 @@ class PackageTests(ProvisionedRadio):
         for key in ('caLocation0', 'certificateLocation0'):
             self.assertIn('certs/' + stream[key][1].removeprefix('cert/'), self.zip.namelist())
 
+    def test_atak_gets_its_plugins_from_the_tak_server(self):
+        prefs = self.preferences()['com.atakmap.app_preferences']
+        self.assertEqual(prefs['appMgmtEnableUpdateServer'], ('class java.lang.Boolean', 'true'))
+        self.assertEqual(prefs['atakUpdateServerUrl'],
+                         ('class java.lang.String', 'https://tak.mesh.local:8443/api/packages'))
+        # ATAK deletes a truststore once the stream has imported it, so a
+        # second reference to the file would find nothing.
+        self.assertNotIn('updateServerCaLocation', prefs)
+
     def test_the_client_certificate_names_the_phone_and_carries_the_radio_issuer(self):
         from cryptography import x509
         from cryptography.x509.oid import NameOID
@@ -259,7 +268,7 @@ class StatusPageTests(ProvisionedRadio):
         pool.write_text('dhcp-range=192.0.2.2,192.0.2.8,255.255.255.0,12h\n')
         for target, name, value in (
                 (self.web, 'ATAK_DHCP_CONF', pool),
-                (self.web.tak_package, 'available', lambda: True),
+                (self.web.tak_package, 'available', lambda **_: True),
                 (self.web.tak_package, 'build_package', lambda callsign: self.build(callsign, self.pki))):
             patcher = patch.object(target, name, value)
             patcher.start()
@@ -288,7 +297,7 @@ class StatusPageTests(ProvisionedRadio):
         self.assertIn('<label for="device-name">Radio Device Name</label>', page)
         self.assertNotIn('operator name', page.lower())
         for available, shown in ((True, True), (False, False)):
-            with self.subTest(available=available), patch.object(self.web.tak_package, 'available', lambda: available):
+            with self.subTest(available=available), patch.object(self.web.tak_package, 'available', lambda **_: available):
                 page = self.web.render_status_page()
                 self.assertEqual('<label for="atak-callsign">ATAK Callsign</label>' in page, shown)
                 self.assertEqual('Generate ATAK package</button>' in page, shown)
@@ -302,7 +311,7 @@ class StatusPageTests(ProvisionedRadio):
         handler.wfile = BytesIO()
         for method in ('send_json', 'send_403', 'send_response', 'send_header', 'end_headers'):
             setattr(handler, method, Mock())
-        with patch.object(self.web.tak_package, 'available', lambda: available):
+        with patch.object(self.web.tak_package, 'available', lambda **_: available):
             handler._do_GET()
         return handler
 
@@ -336,7 +345,7 @@ class StatusPageTests(ProvisionedRadio):
         self.assertEqual(self.status(self.get_certificate(available=False)), 404)
         for page in (self.web.render_status_page, manet_manage.render_dashboard):
             for available in (True, False):
-                with patch.object(package, 'available', lambda: available):
+                with patch.object(package, 'available', lambda **_: available):
                     text = page()
                 self.assertEqual('href="/mesh-certificate.crt"' in text, available)
                 self.assertNotIn('__MESH_CERTIFICATE__', text)
@@ -389,7 +398,7 @@ class StatusPageTests(ProvisionedRadio):
                 self.assertIn('error', handler.send_json.call_args.args[0])
 
     def test_a_mesh_without_ots_offers_no_package(self):
-        with patch.object(self.web.tak_package, 'available', lambda: False):
+        with patch.object(self.web.tak_package, 'available', lambda **_: False):
             self.assertEqual(self.status(self.post()), 409)
 
     def test_one_package_is_made_at_a_time(self):
@@ -426,9 +435,18 @@ class CallsignTests(unittest.TestCase):
 
     def test_only_a_mesh_with_ots_offers_packages(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.assertFalse(package.available(directory))
-            (Path(directory) / 'ots-host').write_text('tak.mesh.local\n')
-            self.assertTrue(package.available(directory))
+            pki, ready = Path(directory), Path(directory) / 'compose.env'
+            with patch.object(package, 'OTS_INSTALLED', ready):
+                self.assertFalse(package.available(True, pki))
+                # Every radio is flashed with the server's name and certificate.
+                (pki / 'ots-host').write_text('tak.mesh.local\n')
+                self.assertFalse(package.available(False, pki))
+                self.assertTrue(package.available(True, pki))
+                ready.touch()
+                self.assertTrue(package.available(False, pki))
+                ready.unlink()
+                (pki / 'ots-bundle.sha256').write_text('a' * 64)
+                self.assertTrue(package.available(False, pki))
 
     def test_a_bad_callsign_is_refused_before_any_key_is_read(self):
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, 'callsign'):

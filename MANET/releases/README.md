@@ -39,6 +39,11 @@ MANET/share/manet/ots/build-bundle.sh /path/to/ots-bundle
 MANET/packaging/pack-ots-bundle.sh /path/to/ots-bundle
 ```
 
+Give a new bundle a new version tag, such as `1.8.4-p5`, in `compose.yml`,
+`build-bundle.sh` and `install.sh`. Radios compare that tag to decide whether
+to offer the update, and they keep the files of the installed version until
+then.
+
 A new bundle needs its source code published before the release that carries
 it. See [source code for the OpenTAKServer bundle](#source-code-for-the-opentakserver-bundle).
 
@@ -83,11 +88,11 @@ local checks without contacting GitHub. `--packages` defaults to
 
 The bundle's container images hold programs under the GPL, LGPL and MPL. Their
 source code goes on a separate release named after the bundle version, such as
-`sources-ots-1.8.4-p4`. Cleanup never removes it.
+`sources-ots-1.8.4-p5`. Cleanup never removes it.
 
 ```bash
 MANET/packaging/collect-ots-sources.py /path/to/ots-bundle /path/to/downloads \
-  /path/to/manet-ots-1.8.4-p4-sources.tar
+  /path/to/manet-ots-1.8.4-p5-sources.tar
 ```
 
 The script reads the package lists out of the bundle, downloads the matching

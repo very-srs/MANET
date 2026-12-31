@@ -262,15 +262,18 @@ the status cache. It cannot target a peer or change other settings. The local
 DHCP-pool and same-origin JSON checks apply even without an admin password
 configured or ATAK enabled. The browser keeps unsaved edits during polling.
 
-**ATAK connection packages.** On a mesh flashed with OpenTAKServer, the status
+**ATAK connection packages.** On a mesh that runs OpenTAKServer, the status
 page adds an **ATAK Callsign** row below **Radio Device Name**, with the
-callsign rules shown under it. A phone connected to this radio enters a
+callsign rules shown under it. The row appears when OTS is installed on this
+radio, was chosen when it was flashed, or is announced by any radio. A phone connected to this radio enters a
 callsign, chooses **Generate ATAK package**, and opens the downloaded ZIP in
 ATAK. The Radio Device Name stays as it is, so several people can take
 packages from one radio, such as a vehicle's. ATAK then connects to `tak.mesh.local` over TLS and uses that
 callsign. OTS creates an ordinary user with that callsign when the phone first
 connects, so phones given the same callsign share one user. Deactivate that
-user in the OTS web UI to cut the phone off.
+user in the OTS web UI to cut the phone off. The package also sets OTS as the
+place ATAK gets plugins from. Upload them under **Plugin Updates** in the OTS
+web UI.
 
 **Mesh certificate.** Below that row, and in the OpenTAKServer section of Node
 Config, **Download mesh certificate** gives a browser the mesh root, with

@@ -85,6 +85,12 @@ sudo journalctl -t manet-update -n 60 --no-pager
 
 Run the update on each radio you intend to update. Updating one node does not install software on its peers.
 
+### OpenTAKServer has its own update
+
+A MANET update leaves the OpenTAKServer version on the radio alone. You choose
+when to update it on the radio's admin page, or let the radio do it every time.
+See [install or update OpenTAKServer](services.md#user-install-or-update-opentakserver).
+
 ### Automatic updates
 
 Enable **automatic updates** through [Node config](settings.md). An opted-in
@@ -280,6 +286,14 @@ can boot: a kernel payload will require its own boot-set installation and
 recovery design under the general update policy. The
 [failure-handling reference](../../../docs/node-tools-internals.md#tools-update-failure-handling)
 describes retained state and recovery entry points.
+
+### OpenTAKServer files
+
+The archive carries the Compose files of the release's OTS version, not its
+images. The updater saves the files of the installed version before it replaces
+them, and starts the OTS update only on a radio with **Always Update
+OpenTAKServer** checked, after the version markers are committed.
+[OpenTAKServer installation and updates](../../node-tools-internals.md#opentakserver-installation-and-updates)
 
 ### Automatic triggering and kernel ownership
 

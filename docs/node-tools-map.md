@@ -191,6 +191,7 @@ the presence of these files is not evidence of a working field capability.
 | [manet-radio-wipe.py](../MANET/node_tools/manet-radio-wipe.py) | Erase the selected local radio disk with preopened devices and memory-resident execution. |
 | [manet_ots_trust.py](../MANET/node_tools/manet_ots_trust.py) | Fetch missing phone issuer certificates on the active OTS host and maintain the CoT listener and nginx trust files. |
 | [manet_ots_copy.py](../MANET/node_tools/manet_ots_copy.py) | Create, follow, remove and promote live copies of the OTS service, and lift MT7916 duty limits during an initial copy. |
+| [manet_ots_package.py](../MANET/node_tools/manet_ots_package.py) | Select the OTS bundle of the installed release, install or update it, and keep the files of the installed OTS version. |
 | [manet_ots_relay.py](../MANET/node_tools/manet_ots_relay.py) | Relay PostgreSQL replication and OTS files between a host and its copies, admitting only pinned certificates. |
 | [manet_ots_replica.py](../MANET/node_tools/manet_ots_replica.py) | Describe the local OTS service and answer whether this radio can hold a copy of another host's service. |
 | [manet_tak_package.py](../MANET/node_tools/manet_tak_package.py) | Issue an ATAK connection package, with a client certificate from this radio, to a phone on its EUD pool. |

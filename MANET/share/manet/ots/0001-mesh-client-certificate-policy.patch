@@ -4,18 +4,14 @@ becomes an ordinary OTS user on first contact. MANET only.
 
 --- a/opentakserver/blueprints/marti_api/__init__.py
 +++ b/opentakserver/blueprints/marti_api/__init__.py
-@@ -1,4 +1,9 @@
--from flask import Blueprint
-+from urllib.parse import unquote
-+
-+from cryptography import x509
-+from flask import Blueprint, current_app, g, request
-+
-+from opentakserver.mesh_client_policy import authorize_mesh_client, mesh_clients_enabled
+@@ -1,4 +1,6 @@
+ from flask import Blueprint
  
++from opentakserver.mesh_client_policy import mesh_client_certificate, mesh_clients_enabled
++
  from opentakserver.blueprints.marti_api.certificate_enrollment_api import (
      certificate_authority_api_blueprint,
-@@ -27,3 +32,18 @@
+@@ -27,3 +29,10 @@
  marti_blueprint.register_blueprint(mission_marti_api)
  marti_blueprint.register_blueprint(contacts_api)
  marti_blueprint.register_blueprint(video_marti_api)
@@ -23,33 +19,16 @@ becomes an ordinary OTS user on first contact. MANET only.
 +
 +@marti_blueprint.before_request
 +def require_mesh_certificate():
-+    if not mesh_clients_enabled():
-+        return None
-+    encoded = request.headers.get(current_app.config["OTS_SSL_CERT_HEADER"], "")
-+    try:
-+        leaf = x509.load_pem_x509_certificate(unquote(encoded).encode())
-+    except ValueError:
++    if mesh_clients_enabled() and mesh_client_certificate() is None:
 +        return "", 403
-+    if not authorize_mesh_client(current_app, leaf):
-+        return "", 403
-+    g.mesh_client_certificate = leaf
 +    return None
 --- a/opentakserver/blueprints/marti_api/marti_api.py
 +++ b/opentakserver/blueprints/marti_api/marti_api.py
-@@ -6,7 +6,7 @@
- from cryptography.hazmat.primitives.asymmetric import padding
- from flask import Blueprint
- from flask import current_app as app
--from flask import jsonify, request, send_from_directory
-+from flask import g, jsonify, request, send_from_directory
- from flask_babel import gettext
- from cryptography import x509
- from cryptography.x509 import UnsupportedGeneralNameType
 @@ -17,6 +17,7 @@
  from opentakserver import __version__ as version
  from opentakserver.extensions import db, logger
  from opentakserver.functions import datetime_from_iso8601_string, iso8601_string_from_datetime
-+from opentakserver.mesh_client_policy import mesh_clients_enabled
++from opentakserver.mesh_client_policy import mesh_client_certificate, mesh_clients_enabled
  from opentakserver.models.EUD import EUD
  from opentakserver.models.Point import Point
  
@@ -58,7 +37,7 @@ becomes an ordinary OTS user on first contact. MANET only.
  # Returns the parsed cert if valid, otherwise returns None
  def verify_client_cert() -> x509.Certificate | None:
 +    if mesh_clients_enabled():
-+        return g.get("mesh_client_certificate")
++        return mesh_client_certificate()
 +
      cert_header = app.config.get("OTS_SSL_CERT_HEADER")
      if cert_header not in request.headers:
@@ -96,13 +75,13 @@ becomes an ordinary OTS user on first contact. MANET only.
                      self.common_name = c[0][1]
 --- a/opentakserver/mesh_client_policy.py
 +++ b/opentakserver/mesh_client_policy.py
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,115 @@
 +"""MANET mesh client authorization.
 +
 +Each MANET radio issues ATAK client certificates from its own intermediate,
 +which the mesh root signs. The TLS layer verifies that chain to the mesh root
 +before this code runs: OTS's streaming listener with its CA file, and nginx
-+for Marti. Certificates the radios issue for EUDs carry the MANET EUD
++for Marti and plugin downloads. EUD certificates carry the MANET EUD
 +organizational unit. Their common name becomes an ordinary OTS user on first
 +contact. An administrator cuts a device off by deactivating that user. A
 +certificate never signs in as a user with the administrator role.
@@ -111,10 +90,12 @@ becomes an ordinary OTS user on first contact. MANET only.
 +import os
 +from pathlib import Path
 +import re
++from urllib.parse import unquote
 +
 +from cryptography import x509
 +from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 +from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
++from flask import current_app, g, request
 +from sqlalchemy.exc import IntegrityError
 +
 +from opentakserver.extensions import db
@@ -126,6 +107,21 @@ becomes an ordinary OTS user on first contact. MANET only.
 +
 +def mesh_clients_enabled():
 +    return os.getenv("OTS_MESH_CLIENTS") == "1"
++
++
++def mesh_client_certificate():
++    """Authorize the certificate nginx forwarded once per request."""
++    if hasattr(g, "mesh_client_certificate"):
++        return g.mesh_client_certificate
++    encoded = request.headers.get(current_app.config["OTS_SSL_CERT_HEADER"], "")
++    try:
++        leaf = x509.load_pem_x509_certificate(unquote(encoded).encode())
++    except ValueError:
++        return None
++    if authorize_mesh_client(current_app, leaf) is None:
++        return None
++    g.mesh_client_certificate = leaf
++    return leaf
 +
 +
 +def mesh_client_name(leaf):

@@ -2071,7 +2071,7 @@ EOF
         # the substitutions above rather than before.
         if [ -n "${MESH_PROFILE:-}" ] &&
            ! printf '%s\n' "$MESH_CA_PASSWORD" | python3 "$SCRIPT_DIR/mesh-pki.py" issue "$MESH_PROFILE" "$TEMP_PROVISION_SCRIPT" \
-               --ots-host="$OTS_HOST" --ots-bundle-hash="$OTS_BUNDLE_HASH"; then
+               --ots-bundle-hash="$OTS_BUNDLE_HASH"; then
                 sudo umount "$ROOT_MOUNT"
                 sudo losetup -d "$LOOP_DEV"
                 rm -f "$TEMP_IMAGE"
@@ -2579,7 +2579,7 @@ flash_rpi() {
         # their own __TOKEN__-looking text rewritten by the sed above.
         if [ -n "${MESH_PROFILE:-}" ]; then
                 printf '%s\n' "$MESH_CA_PASSWORD" | python3 "$SCRIPT_DIR/mesh-pki.py" issue "$MESH_PROFILE" "$TEMP_SCRIPT_FILE" \
-                    --ots-host="$OTS_HOST" --ots-bundle-hash="$OTS_BUNDLE_HASH" || return 1
+                    --ots-bundle-hash="$OTS_BUNDLE_HASH" || return 1
         fi
         append_additional_scripts "$TEMP_SCRIPT_FILE"
 
@@ -2625,7 +2625,10 @@ ask_mesh_ots() {
         local answer
         OTS_HOST=
         read -rp 'Run OpenTAKServer on this mesh? (y/N): ' answer || return 1
-        [[ "$answer" =~ ^[Yy]$ ]] || return 0
+        if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+                echo "You can install it later from a radio's web admin page."
+                return 0
+        fi
         OTS_HOST=tak.mesh.local
         echo 'Every radio gets OpenTAKServer, switched off. Start it on one radio later, in its web admin page.'
 }

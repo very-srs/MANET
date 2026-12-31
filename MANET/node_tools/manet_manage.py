@@ -27,6 +27,8 @@ Routes (relative to /manage):
   GET  /api/ots/targets         - Mesh radios and path estimates for planned migration
   GET  /api/ots/replicas        - Checks, copies, their streams and any move in progress
   POST /api/ots                 - Enable or disable OpenTAKServer on this radio
+  POST /api/ots/install         - Install OpenTAKServer here, or update it to this MANET release's version
+  POST /api/ots/always-update   - Choose whether this radio always takes the new version
   POST /api/ots/replicas/check  - Check whether another radio can hold a copy
   POST /api/ots/replicas/copy   - Start a live copy of this service on another radio
   POST /api/ots/replicas/remove - Stop feeding a copy
@@ -65,6 +67,7 @@ from manet_measurement_storage import check_capacity, save_result
 from manet_admin import AdminTransport, new_version
 import manet_ots_copy
 from manet_ots_peer import registry_destination
+import manet_ots_package
 import manet_ots_replica
 import manet_tak_package as tak_package
 from manet_radio import (
@@ -92,7 +95,6 @@ MANET_LOGO_ASSETS = {
 }
 OTS_UNIT = 'manet-ots.service'
 OTS_READY = Path('/var/lib/manet-ots/compose.env')
-OTS_CONFIGURED = Path('/etc/manet/tak-pki/ots-host')
 OTS_PART_LABELS = {
     'relay': 'ATAK connections', 'db': 'database', 'rabbitmq': 'message queue',
     'ots': 'OpenTAKServer', 'stream': 'ATAK streaming', 'parser': 'message parser',
@@ -116,6 +118,12 @@ def ots_registry():
         node_id: node for node_id, node in parse_registry(REGISTRY_FILE).items()
         if (node_id.lower() != own if own else node.get('HOSTNAME') != local_name)
     }
+
+
+def mesh_has_ots():
+    """Return whether this mesh runs OTS, installed here or announced by any radio."""
+    return tak_package.available(hosted=any(
+        node.get('IS_TAK_SERVER') == 'true' for node in parse_registry(REGISTRY_FILE).values()))
 
 
 def ots_service_parts(starting):
@@ -150,7 +158,7 @@ def ots_status(*, include_progress=False):
     local_name, peers = ots_registry()
     hosts = [node.get('HOSTNAME') or node_id for node_id, node in sorted(peers.items())
              if node.get('IS_TAK_SERVER') == 'true' and node_state(node) == 'ACTIVE']
-    status = {'installed': OTS_READY.is_file(), 'configured': OTS_CONFIGURED.is_file(),
+    status = {'installed': OTS_READY.is_file(), 'certified': manet_ots_package.certified(),
               'peer_host': next(iter(hosts), None), 'active_hosts': hosts, 'can_plan_migration': False}
     copy = manet_ots_copy.relay.read_record(manet_ots_copy.REPLICA)
     fence = manet_ots_copy.relay.read_record(manet_ots_copy.FENCE)
@@ -162,7 +170,11 @@ def ots_status(*, include_progress=False):
         status['moved_to'] = fence.get('hostname') or fence.get('promoted_to')
     if handover:
         status['handover'] = handover
+    if include_progress:
+        status['install'] = manet_ots_package.progress()
     if status['installed']:
+        status.update(version=manet_ots_package.ots_version(), update=manet_ots_package.update_available(),
+                      always_update=manet_ots_package.ALWAYS.is_file())
         properties = ['ActiveState', 'UnitFileState']
         if include_progress:
             properties.extend(OTS_TRANSITION_TIMESTAMPS.values())
@@ -3050,6 +3062,7 @@ function handleManageClick(event) {
     case 'confirm-radio-wipe': showRadioWipe(); break;
     case 'start-ots': setOtsHost(true); break;
     case 'stop-ots': setOtsHost(false); break;
+    case 'install-ots': installOts(); break;
     case 'check-ots-target': otsAction('check'); break;
     case 'copy-ots-target': otsAction('copy'); break;
     case 'promote-ots-target': otsAction('promote'); break;
@@ -4216,6 +4229,12 @@ CONFIG_TAB_HTML = r"""
         __MESH_CERTIFICATE__
         <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-confirm" data-action="confirm-ots-move" hidden>Ask the new host again</button>
         <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-resume" data-action="resume-ots-move" hidden>Resume OTS here</button>
+        <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-install" data-action="install-ots" hidden>Install OpenTAKServer</button>
+        <p class="cfg-section-note" id="ots-install-note" hidden></p>
+        <div class="cfg-row" id="ots-always-row" hidden>
+          <label for="f-ots-always">Always Update OpenTAKServer<span class="hint">Take its new version with every MANET update of this radio</span></label>
+          <input type="checkbox" id="f-ots-always">
+        </div>
         <div class="admin-actions">
           <button type="button" class="cfg-btn cfg-btn-apply" id="btn-ots-start" data-action="start-ots" disabled>Start on this radio</button>
           <button type="button" class="cfg-btn cfg-btn-cancel" id="btn-ots-stop" data-action="stop-ots" disabled>Stop on this radio</button>
@@ -4621,6 +4640,55 @@ function renderOtsHostStatus(text, info = {}) {
   else document.getElementById('ots-host-elapsed').textContent = '';
 }
 
+// Offer the installation or update, and follow one that is running.
+function renderOtsInstall(info) {
+  const install = info.install || {};
+  const button = document.getElementById('btn-ots-install');
+  const note = document.getElementById('ots-install-note');
+  const always = document.getElementById('f-ots-always');
+  button.textContent = info.installed ? 'Update OpenTAKServer' : 'Install OpenTAKServer';
+  button.hidden = Boolean(install.running) || !(info.installed ? info.update : info.certified);
+  let text = '';
+  if (install.running) {
+    text = install.step + (install.percent === undefined ? '' : ' (' + install.percent + '%)')
+      + '. This can take a while. You can leave this page.';
+  } else if (install.error) {
+    text = 'The last attempt failed. ' + install.error;
+  } else if (info.installed) {
+    if (info.update) text = 'Version ' + info.update + ' is available. This radio has ' + info.version
+      + '. The update downloads about 540 MB. A running server stops for a few minutes.';
+  } else {
+    text = info.certified ? 'The radio downloads about 540 MB from the internet and needs 4 GB of free space.'
+      : 'This radio has no certificates for OpenTAKServer. Flash it again to add them.';
+  }
+  if (note.textContent !== text) note.textContent = text;
+  note.hidden = !text;
+  document.getElementById('ots-always-row').hidden = !info.installed;
+  always.checked = Boolean(info.always_update);
+}
+
+async function postOts(path, body, failure) {
+  if (otsBusy) return;
+  otsBusy = true;
+  otsRevision++;
+  try {
+    const r = await manageFetch(U(path), {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    if (!r.ok) throw new Error((await r.json()).error || failure);
+  } catch (error) {
+    toast(error.message, 'err');
+  } finally { otsBusy = false; }
+  refreshOtsStatus();
+}
+
+function installOts() {
+  document.getElementById('btn-ots-install').hidden = true;
+  return postOts('/api/ots/install', {}, 'Could not start the installation.');
+}
+
+document.getElementById('f-ots-always').addEventListener('change', event =>
+  postOts('/api/ots/always-update', {enabled: event.target.checked}, 'Could not save this choice.'));
+
 async function refreshOtsStatus() {
   if (otsBusy || otsReading || document.hidden) return;
   const start = document.getElementById('btn-ots-start');
@@ -4646,9 +4714,10 @@ async function refreshOtsStatus() {
     document.getElementById('btn-ots-resume').hidden = info.handover?.phase !== 'interrupted';
     const hostLabel = (hosts.length > 1 ? 'Multiple OTS hosts announced: ' + hosts.join(', ')
       : hosts.length ? 'OTS host: ' + hosts[0] : 'No active OTS host announced') + role;
+    renderOtsInstall(info);
     if (!info.installed) {
       showOtsMigration(false);
-      renderOtsHostStatus(hostLabel + (info.configured ? '. OpenTAKServer is not installed here yet. Connect this radio to the internet and run: sudo /usr/local/share/manet/ots/install.sh' : '.'));
+      renderOtsHostStatus(hostLabel + '. OpenTAKServer is not installed on this radio.');
       start.disabled = stop.disabled = true;
       return;
     }
@@ -5139,7 +5208,7 @@ def render_dashboard(nonce=None):
     ip       = html.escape(get_my_ip())
     logo_v   = logo_asset_token()
     config_tab = CONFIG_TAB_HTML.replace(
-        '__MESH_CERTIFICATE__', tak_package.CERTIFICATE_HELP if tak_package.available() else '')
+        '__MESH_CERTIFICATE__', tak_package.CERTIFICATE_HELP if mesh_has_ots() else '')
     return f"""<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="UTF-8">
@@ -5634,6 +5703,32 @@ class ManageRoutes:
                 self.send_json({'ok': True}, 202)
             except (OSError, subprocess.SubprocessError):
                 self.send_json({'error': 'Could not change the OpenTAKServer host state.'}, 503)
+
+        elif path == '/api/ots/install':
+            if not self.allow_local_json_write():
+                return
+            try:
+                manet_ots_package.check_allowed()
+                manet_ots_package.start_installer()
+                self.send_json({'ok': True}, 202)
+            except ValueError as error:
+                self.send_json({'error': str(error)}, 409)
+            except (OSError, subprocess.SubprocessError):
+                self.send_json({'error': 'Could not start the installation.'}, 503)
+
+        elif path == '/api/ots/always-update':
+            if not self.allow_local_json_write():
+                return
+            try:
+                req = json.loads(body)
+                if not isinstance(req, dict) or type(req.get('enabled')) is not bool:
+                    raise ValueError('Send an enabled boolean.')
+                manet_ots_package.set_always(req['enabled'])
+                self.send_json({'ok': True})
+            except (ValueError, UnicodeError):
+                self.send_json({'error': 'Send an enabled boolean.'}, 400)
+            except OSError:
+                self.send_json({'error': 'Could not save this choice.'}, 503)
 
         elif path in ('/api/ots/replicas/copy', '/api/ots/replicas/remove', '/api/ots/replicas/promote',
                       '/api/ots/handover/confirm', '/api/ots/handover/resume'):

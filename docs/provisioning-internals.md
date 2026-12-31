@@ -55,12 +55,14 @@ mesh PKI marker. The default payload contains the two IDs, the public root,
 the intermediate certificate and the intermediate key. Each radio uses that
 intermediate to sign its phones' ATAK client certificates.
 
-With OpenTAKServer enabled, each radio also receives its own root-signed
-server certificate and key for `tak.mesh.local` and the SHA-256 digest of
-the OTS bundle it will install. The server certificate is valid for 825 days,
+Each radio also receives its own root-signed server certificate and key for
+`tak.mesh.local`, whether or not the mesh profile chose OpenTAKServer. Only the
+flashing computer can issue them, and with them any radio can install OTS
+later. A profile with OpenTAKServer adds the SHA-256 digest of the OTS bundle
+to install at first boot. The server certificate is valid for 825 days,
 the longest that Apple devices accept, and a radio's own certificate for three
 years. Nothing renews them: flash the radio again before then. The first-boot
-script stages those files with root-only access at `/etc/manet/tak-pki` and
+script stages all these files with root-only access at `/etc/manet/tak-pki` and
 installs them before first-boot network work. If interrupted after installation but
 before clearing the script, a retry accepts only identical credentials.
 The installer syncs the installed files, removes the embedded block from
@@ -327,7 +329,8 @@ every board. The manifest lists it like any other asset, and its `ots_bundle`
 record repeats the digest of the `SHA256SUMS` inside and names its version. A mesh profile only
 records `INSTALL_OTS="y"`. The flasher takes the digest from the release it
 is flashing, puts it in the radio's certificates as `ots-bundle.sha256`, and
-fills in `__OTS_URL__` and `__OTS_SHA256__` in the first-boot template. A
+fills in `__OTS_URL__` and `__OTS_SHA256__` in the first-boot template. First
+boot installs OTS only when that digest file is there. A
 release without a bundle stops the flash before anything is written.
 
 First boot saves the URL and digest in `/var/lib/manet-ots/bundle-source` and
@@ -337,8 +340,15 @@ when the connection drops, for up to five attempts. It checks the archive
 before unpacking it, then checks every file inside against the digest from the
 certificates. As for the other first-boot downloads, certificate dates do not
 count then, because the clock can still be wrong. The checksum decides. If the
-download fails, setup finishes without OTS. Node Config then shows the command
-to run once the radio has internet, and that run repeats the download.
+download fails, setup finishes without OTS. Node Config then offers
+**Install OpenTAKServer** once the radio has internet.
+
+After first boot the installer no longer uses the saved URL. It asks
+`manet_ots_package.py` for the manifest of the installed MANET release, over
+HTTPS with certificate checks, and takes the URL, sizes and digests from there.
+A radio updated since it was flashed therefore gets the bundle that matches
+its Compose files.
+[Install it later](../MANET/share/manet/ots/README.md#install-it-later)
 
 ### OpenTAKServer on the card
 

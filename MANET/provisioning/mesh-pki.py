@@ -17,6 +17,8 @@ ISSUER_DAYS = 1095
 # The longest that Apple devices accept, and nothing renews it.
 SERVER_DAYS = 825
 ANCHOR = "# >>> MANET MESH PKI <<<"
+# The name every mesh uses for its TAK server.
+OTS_HOST = "tak.mesh.local"
 ROOT_EXTENSIONS = (
     "basicConstraints=critical,CA:TRUE,pathlen:1",
     "keyUsage=critical,keyCertSign,cRLSign",
@@ -135,35 +137,43 @@ def sign(root, key, subject, extension_lines, days):
     return radio_cert, radio_key
 
 
-def issue(profile, password, ots_host="", ots_bundle_hash=""):
-    if ots_host or ots_bundle_hash:
-        labels = ots_host.split(".")
-        if (len(ots_host) > 253 or not re.search(r"[A-Za-z]", labels[-1]) or
-                not all(re.fullmatch(r"[A-Za-z0-9](?:[-A-Za-z0-9]{0,61}[A-Za-z0-9])?", label)
-                        for label in labels) or not re.fullmatch(r"[A-Fa-f0-9]{64}", ots_bundle_hash)):
-            raise ValueError("OTS requires a mesh DNS name and a 64-digit bundle digest.")
+def issue(profile, password, ots_host=OTS_HOST, ots_bundle_hash=""):
+    """Issue one radio's certificates, always including the TAK server's.
+
+    Only this computer can sign them, so a radio flashed without OTS needs
+    them too, to install it later. The bundle digest tells first boot to
+    install OTS.
+    """
+    labels = ots_host.split(".")
+    if (len(ots_host) > 253 or not re.search(r"[A-Za-z]", labels[-1]) or
+            not all(re.fullmatch(r"[A-Za-z0-9](?:[-A-Za-z0-9]{0,61}[A-Za-z0-9])?", label)
+                    for label in labels)):
+        raise ValueError("OTS requires a mesh DNS name.")
+    if ots_bundle_hash and not re.fullmatch(r"[A-Fa-f0-9]{64}", ots_bundle_hash):
+        raise ValueError("OTS requires a 64-digit bundle digest.")
     mesh_id, root, key = load_root(profile, password)
     radio_id = uuid4().hex
     radio_cert, radio_key = sign(root, key, f"MANET Radio {radio_id}", ISSUER_EXTENSIONS, ISSUER_DAYS)
+    leaf, leaf_key = sign(root, key, "MANET OTS", (
+        "basicConstraints=critical,CA:FALSE",
+        "keyUsage=critical,digitalSignature",
+        "extendedKeyUsage=serverAuth",
+        "subjectKeyIdentifier=hash",
+        "authorityKeyIdentifier=keyid",
+        "subjectAltName=DNS:" + ots_host,
+    ), SERVER_DAYS)
     files = {
         "mesh-id": (mesh_id + "\n").encode(),
         "radio-id": (radio_id + "\n").encode(),
         "root.pem": root.read_bytes(),
         "issuer.pem": radio_cert,
         "issuer.key": radio_key,
+        "ots-host": (ots_host + "\n").encode(),
+        "ots-server.pem": leaf,
+        "ots-server.key": leaf_key,
     }
-    if ots_host:
-        leaf, leaf_key = sign(root, key, "MANET OTS", (
-            "basicConstraints=critical,CA:FALSE",
-            "keyUsage=critical,digitalSignature",
-            "extendedKeyUsage=serverAuth",
-            "subjectKeyIdentifier=hash",
-            "authorityKeyIdentifier=keyid",
-            "subjectAltName=DNS:" + ots_host,
-        ), SERVER_DAYS)
-        files.update({"ots-host": (ots_host + "\n").encode(),
-                      "ots-bundle.sha256": (ots_bundle_hash.lower() + "\n").encode(),
-                      "ots-server.pem": leaf, "ots-server.key": leaf_key})
+    if ots_bundle_hash:
+        files["ots-bundle.sha256"] = (ots_bundle_hash.lower() + "\n").encode()
     return files
 
 
@@ -189,7 +199,7 @@ def main():
     parser.add_argument("action", choices=("create", "check", "issue"))
     parser.add_argument("profile", type=Path)
     parser.add_argument("script", type=Path, nargs="?")
-    parser.add_argument("--ots-host", default="")
+    parser.add_argument("--ots-host", default=OTS_HOST)
     parser.add_argument("--ots-bundle-hash", default="")
     args = parser.parse_args()
     if (args.action == "issue") != (args.script is not None):

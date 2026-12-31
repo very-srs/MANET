@@ -14,8 +14,10 @@ PASSWORD = b"a disposable test passphrase\n"
 PWSH = os.environ.get("MANET_PWSH") or shutil.which("pwsh")
 PKI = Path("etc/manet/tak-pki")
 PROFILE_FILES = {"mesh-id", "root.pem", "root.p12"}
-RADIO_FILES = {"mesh-id", "radio-id", "root.pem", "issuer.pem", "issuer.key"}
-OTS_FILES = RADIO_FILES | {"ots-host", "ots-bundle.sha256", "ots-server.pem", "ots-server.key"}
+# Every radio can run the TAK server later. The digest installs it at first boot.
+RADIO_FILES = {"mesh-id", "radio-id", "root.pem", "issuer.pem", "issuer.key",
+               "ots-host", "ots-server.pem", "ots-server.key"}
+OTS_FILES = RADIO_FILES | {"ots-bundle.sha256"}
 OTS_OPTIONS = ("--ots-host=tak.mesh.example", "--ots-bundle-hash=" + "A" * 64)
 
 

@@ -1332,7 +1332,7 @@ function Build-ConfigPage {
     $Script:ChkOts = New-Check 'Run OpenTAKServer on this mesh?' 12 22 760 $false
     $ots.Controls.Add($Script:ChkOts)
     $ots.Controls.Add((New-Text 'Every radio gets it, switched off. Start it on one radio later, in its web admin page.' 12 48 760 18 $Script:UI.FontSmall $Script:UI.Muted))
-    $ots.Controls.Add((New-Text 'TAK clients connect to tak.mesh.local.' 12 76 740 20))
+    $ots.Controls.Add((New-Text 'TAK clients connect to tak.mesh.local. You can also install it later, from a radio''s web admin page.' 12 76 740 20))
     $Script:AdvancedPanel.Controls.Add($ots)
 
     # --- SSH account -----------------------------------------------------

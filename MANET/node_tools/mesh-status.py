@@ -53,7 +53,7 @@ from manet_node_info import get_my_hostname, get_local_uptime, fmt_uptime
 # mesh-radio-state.py applies them on each node.
 from manet_manage import (
     ManageRoutes, asset_content_type, logo_asset_file, logo_asset_token,
-    new_csp_nonce, content_security_policy,
+    new_csp_nonce, content_security_policy, mesh_has_ots,
 )
 from manet_peer_radios import peer_status_panel
 from manet_recovery_status import recovery_status, RECOVERY_JS
@@ -3252,7 +3252,7 @@ def render_status_page(nonce=None):
     html = html.replace('__CSS__',     CSS)
     html = html.replace('__REFRESH__', str(REFRESH_MS))
     html = html.replace('__LOGO_V__',  logo_asset_token())
-    html = html.replace('__ATAK_PACKAGE_FORM__', ATAK_PACKAGE_FORM if tak_package.available() else '')
+    html = html.replace('__ATAK_PACKAGE_FORM__', ATAK_PACKAGE_FORM if mesh_has_ots() else '')
     return html
 
 
@@ -4035,7 +4035,7 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
     def send_mesh_certificate(self):
         """Give a device the public certificate that this mesh's servers use."""
         try:
-            if not tak_package.available():
+            if not mesh_has_ots():
                 raise FileNotFoundError('This mesh has no TAK server')
             body = tak_package.mesh_certificate()
         except (OSError, ValueError) as error:
@@ -4054,7 +4054,7 @@ class MeshHandler(RequestLimits, ManageRoutes, http.server.BaseHTTPRequestHandle
         """Issue an ATAK connection package to a phone on this radio's EUD pool."""
         if not self.allow_local_json_write():
             return
-        if not tak_package.available():
+        if not mesh_has_ots():
             self.send_json({'error': 'This mesh has no TAK server'}, status=409)
             return
         if not TAK_PACKAGE_BUILD.acquire(blocking=False):

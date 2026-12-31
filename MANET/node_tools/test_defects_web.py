@@ -27,6 +27,7 @@ class OtsHostControlTests(unittest.TestCase):
                 patch.object(manage, 'ots_registry', return_value=('local', {})), \
                 patch.object(manage.manet_ots_copy.relay, 'read_record', return_value=None), \
                 patch.object(manage.manet_ots_copy, 'handover_view', return_value=None), \
+                patch.object(manage.manet_ots_package, 'progress', return_value={'running': False}), \
                 patch.object(manage.time, 'monotonic', return_value=200.5), \
                 patch.object(manage.subprocess, 'run', side_effect=[systemd, docker_result]) as run:
             prepared.is_file.return_value = True
@@ -221,6 +222,42 @@ class OtsHostControlTests(unittest.TestCase):
                 self.assertEqual(handler.send_json.call_args.args[1], 409)
                 self.assertIn(message, handler.send_json.call_args.args[0]['error'])
                 systemctl.assert_not_called()
+
+    def test_install_and_always_update_need_a_local_admin_and_report_refusals(self):
+        handler = manage.ManageRoutes()
+        handler.allow_local_json_write = Mock(return_value=False)
+        handler.send_json = Mock()
+        tool = manage.manet_ots_package
+        with patch.object(tool, 'check_allowed') as check, patch.object(tool, 'start_installer') as start, \
+                patch.object(tool, 'set_always') as always:
+            def post(path, body):
+                handler.path, handler.read_body = path, Mock(return_value=body)
+                handler.manage_do_POST()
+            post('/api/ots/install', b'{}')
+            post('/api/ots/always-update', b'{"enabled":true}')
+            start.assert_not_called()
+            always.assert_not_called()
+            handler.allow_local_json_write.return_value = True
+            post('/api/ots/install', b'{}')
+            start.assert_called_once_with()
+            self.assertEqual(handler.send_json.call_args.args[1], 202)
+            check.side_effect = tool.PackageError('Flash it again to add them.')
+            post('/api/ots/install', b'{}')
+            start.assert_called_once_with()
+            self.assertEqual(handler.send_json.call_args.args, ({'error': 'Flash it again to add them.'}, 409))
+            for body in (b'{"enabled":"true"}', b'[]', b'{'):
+                post('/api/ots/always-update', body)
+                self.assertEqual(handler.send_json.call_args.args[1], 400)
+            always.assert_not_called()
+            post('/api/ots/always-update', b'{"enabled":true}')
+            always.assert_called_once_with(True)
+
+    def test_a_host_announced_by_any_radio_shows_that_the_mesh_runs_ots(self):
+        for announced in ('true', 'false'):
+            with self.subTest(announced=announced), \
+                    patch.object(manage, 'parse_registry', return_value={'02': {'IS_TAK_SERVER': announced}}), \
+                    patch.object(manage.tak_package, 'available', side_effect=lambda hosted: hosted):
+                self.assertEqual(manage.mesh_has_ots(), announced == 'true')
 
     def test_host_control_accepts_only_local_authorized_boolean_changes(self):
         handler = manage.ManageRoutes()

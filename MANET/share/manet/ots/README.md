@@ -1,13 +1,14 @@
 # OpenTAKServer on one MANET radio
 
-This deployment uses the upstream OpenTAKServer 1.8.4 wheel and seven local
+Bundle `1.8.4-p5` uses the upstream OpenTAKServer 1.8.4 wheel and seven local
 patches. The build verifies the wheel hash and applies each patch with zero
 fuzz.
 
 1. ATAK clients connect with a certificate their radio issued. OTS accepts it
-   for TLS CoT and Marti when it chains to the mesh root, and creates an
-   ordinary OTS user from its name on first contact. A certificate never
-   signs in as an administrator.
+   for TLS CoT, Marti and plugin downloads when it chains to the mesh root
+   through a trusted radio issuer. On first contact, OTS creates an ordinary
+   user from the certificate's name. A certificate never signs in as an
+   administrator.
 2. Icon sets from a file in the image instead of a download on first start,
    and an administrator password read from a file at every start.
 3. Settings for the key and certificate that sign OTS tokens and authenticate
@@ -32,7 +33,8 @@ includes it.
 
 Every MANET release carries this deployment as `manet-ots-arm64.tar`. Radios
 flashed for a mesh with OpenTAKServer download it at first boot, and an offline
-flash puts it on the card. The rest of this section is for building the bundle
+flash puts it on the card. Any other radio that was flashed with a mesh profile
+can [install it later](#install-it-later). The rest of this section is for building the bundle
 yourself.
 
 On a connected Linux Docker host with ARM64 support, run from the checkout:
@@ -53,7 +55,7 @@ content checksums.
 To flash radios with your own bundle, set `MANET_OTS_BUNDLE` to the output
 directory and start the flasher with `--offline`. The flasher adds a FAT32
 partition labelled `MANET_OTS` at the end of each card. A radio accepts only
-the bundle it was flashed for.
+the bundle it was flashed for and the one of its installed MANET release.
 First boot grows the root filesystem up to that partition, installs OTS from
 it, deletes it, and grows the root filesystem to the end of the card. Cards
 need 16 GB or more. See
@@ -63,8 +65,9 @@ need 16 GB or more. See
 
 Answer **Run OpenTAKServer on this mesh?** when creating the mesh profile.
 Every radio
-flashed with that profile installs OTS. The flasher issues each radio its own
-server-authentication certificate and private key for `tak.mesh.local`.
+flashed with that profile installs OTS. Whatever the answer, the flasher issues
+each radio its own server-authentication certificate and private key for
+`tak.mesh.local`, so it can run OTS later.
 Radios from an earlier test provisioned with a different TAK hostname need
 new server credentials for `tak.mesh.local`.
 
@@ -98,13 +101,6 @@ started this way has its own database. Copies follow the host's database.
 Stop OpenTAKServer before changing the mesh IPv4 range, then start it again
 after the radios have taken their new addresses.
 
-If the download failed at first boot, connect the radio to the internet and
-retry on that radio:
-
-```sh
-sudo /usr/local/share/manet/ots/install.sh
-```
-
 To inspect the service and its logs:
 
 ```sh
@@ -112,18 +108,66 @@ sudo systemctl status manet-ots.service
 sudo journalctl -u manet-ots.service -b
 ```
 
-The installer also accepts an absolute path to an unpacked, verified bundle.
-It preserves the existing database and OTS credentials on retries.
 An existing `/etc/docker/daemon.json` stays as it is when it turns off
 Docker's `iptables`, `ip6tables`, `ip-forward` and `ip-masq`. Otherwise the
 installer names the settings to add and stops.
+
+## Install it later
+
+A radio flashed without OTS, or one whose download failed at first boot, gets
+it from its own admin page. Connect the radio to the internet, open
+**Node Config → OpenTAKServer on this radio** and select **Install
+OpenTAKServer**. The panel shows the current step, and the reason if the
+installation fails. The service stays stopped until you select
+**Start on this radio**. The same over SSH:
+
+```sh
+sudo /usr/local/share/manet/ots/install.sh
+```
+
+The installer reads the installed MANET version, looks up that release on
+GitHub and takes its bundle. It checks the download against the release
+manifest. A `MANET_OTS` partition or drive comes first when one is connected,
+and an absolute path to an unpacked bundle works too. Either must hold the
+bundle of the installed MANET release or the one the radio was flashed for.
+A repeated run keeps the database and OTS credentials.
+
+The radio needs the certificates that come with flashing. Only the flashing
+computer holds the mesh's root key, so they cannot be added over the network.
+A radio without them says so in the panel, before any download. Flash it again
+to add them. This concerns radios flashed with MANET 0.588 or older, and
+radios flashed with 0.589 or 0.590 for a mesh without OpenTAKServer.
+
+## Update
+
+A MANET update does not touch the OTS version a radio runs. When the new
+release carries a newer one, the panel names it and shows **Update
+OpenTAKServer**. The radio downloads and checks the new version while the
+server keeps running. It then stops OTS, switches to the new version and
+starts it again, which takes a few minutes. The database and files stay in
+place. If the switch fails, the old version starts again. There is no way back
+to an older version once the new one has started.
+
+With **Always Update OpenTAKServer** checked, the radio does this on its own
+after every MANET update that brings a newer OTS version. The setting belongs
+to that radio.
+
+A radio that holds a copy updates the same way, and the copy goes on from
+where it stopped. Copies keep streaming between two OTS versions. A move needs
+the same version on both radios, so update both first. New copies need it too.
+
+The files of the installed version are in `/var/lib/manet-ots/package`, a link
+the installer switches in one step. The services run from there. The files a
+MANET release ships are in `/usr/local/share/manet/ots`.
+`manet_ots_package.py` manages both. Fixes to the shipped files that keep the
+same OTS version take effect when the service next starts.
 
 ## Service and trust boundaries
 
 The containers share one network namespace on a Docker bridge, and every OTS
 listener inside it binds to loopback. The host exposes TCP 8089 for CoT and
-8443 for Marti and the web UI over sockets bound to `br0` and relays through
-private Unix sockets. PostgreSQL, RabbitMQ and the OTS application listener
+8443 for Marti, plugin downloads and the web UI. It binds both sockets to
+`br0` and relays through private Unix sockets. PostgreSQL, RabbitMQ and the OTS application listener
 stay inside the namespace. Docker leaves the radio's firewall and forwarding
 alone. MANET's firewall forwards and masquerades container bridges toward
 `br0` and a gateway's uplink, which gives OTS outbound access for federation. PostgreSQL also has a private Unix socket
@@ -139,9 +183,10 @@ the radio was flashed. Flash the radio again before it ends.
 Each radio issues ATAK client certificates with its own radio certificate.
 An OTS host adds its own issuer on startup. It uses Alfred identity
 fingerprints to find missing issuers and fetches their public certificates
-from active mesh radios over a signed hello on TCP 8190. This lets CoT and
-Marti verify phones that present only their client certificate. A phone may
-need to retry connecting while the host learns its radio's certificate.
+from active mesh radios over a signed hello on TCP 8190. This lets CoT, Marti
+and the plugin repository verify phones that present only their client
+certificate. A phone may need to retry connecting while the host learns its
+radio's certificate.
 The learned certificates live in the service's
 `app/phone-trust` tree and move with it. The CoT listener looks up new
 issuers in its OpenSSL hash directory without a restart. Removing an issuer
@@ -156,8 +201,8 @@ the CoT stream to clear cached certificate issuers. The revocation list
 `app/phone-trust/revoked.json` moves with service copies. On promotion, the
 receiving radio merges its local revocations before starting OTS. Clients
 must have a leaf signed by an issuer in the current bundle, including clients
-that present the full certificate chain. That check requires the
-`manet-ots:1.8.4-p4` image. Phones previously set up by the revoked radio
+that present the full certificate chain. The `manet-ots:1.8.4-p4` image and
+later versions enforce this check. Phones previously set up by the revoked radio
 need a new ATAK package from a different radio.
 
 OTS accepts certificates the radios issued for EUDs, which carry the `MANET EUD`
@@ -170,13 +215,18 @@ failover remain separate work.
 ## Web UI and federation
 
 The proxy serves the OTS web UI at `https://tak.mesh.local:8443/` from the
-active host. A browser needs no client certificate for the UI or `/api`. It
-trusts the page once the device has the mesh root, which every radio offers as
-**Download mesh certificate** on its status page.
-Marti requests still need a verified mesh client certificate. Sign in as
-`administrator` with the mesh admin password: `manet-ots.service` writes it
-to `/run/manet-ots/admin-password` before each start, and OTS sets the
-account to it.
+active host. A browser needs no client certificate for the UI or its admin
+API. It trusts the page once the device has the mesh root, which every radio
+offers as **Download mesh certificate** on its status page.
+Sign in as `administrator` with the mesh admin password. Before each start,
+`manet-ots.service` writes it to `/run/manet-ots/admin-password` and OTS sets
+the account to it.
+
+Starting with bundle `1.8.4-p5`, ATAK can download plugins from
+`https://tak.mesh.local:8443/update`. The proxy serves the same files under
+`/api/packages/`. Both paths require the same mesh client certificate as
+Marti. The web UI uses the administrator's session to list and manage plugins
+at `/api/packages` without the trailing slash.
 
 To federate with another TAK server, use **Federation** in the web UI:
 

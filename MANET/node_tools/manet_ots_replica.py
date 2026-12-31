@@ -20,6 +20,7 @@ import sys
 
 from manet_admin import AdminTransport, clock_ready
 from manet_config_io import atomic_write
+import manet_ots_package as package
 import manet_ots_peer as peer
 import manet_ots_trust as trust
 
@@ -30,14 +31,13 @@ PKI = peer.PKI
 VIP = Path('/run/manet-ots/vip')
 VERSION_FILE = Path('/etc/manet_version.txt')
 UNIT = 'manet-ots.service'
-IMAGES = ('manet-ots:1.8.4-p4', 'manet-ots-postgis:18-3.6',
-          'manet-ots-rabbitmq:4', 'manet-ots-proxy:1.8.4-p3')
 VOLUME = 'manet-ots_postgres'
 # PGDATA of the packaged PostgreSQL 18 image, relative to its volume.
 PGDATA = Path('18/docker')
 # A copy needs its own size plus room to keep receiving updates.
 HEADROOM_BYTES = 1 << 30
 SHA256 = re.compile(r'[0-9a-f]{64}')
+IMAGE_NAME = re.compile(r'manet-ots[a-z-]*:[A-Za-z0-9._-]{1,64}')
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 SYSTEM_ID = re.compile(r'[0-9]{1,20}')
 # PostgreSQL 18 pg_control layout (version 1800): state at byte 16, last
@@ -81,11 +81,11 @@ def service_state():
 
 
 def image_ids():
-    """Return the local packaged image IDs, or None when Docker is unavailable."""
+    """Return the installed package's image IDs, or None when Docker is unavailable."""
     if query(['docker', 'info', '--format', '{{.ServerVersion}}']) is None:
         return None
     images = {}
-    for image in IMAGES:
+    for image in package.images():
         output = (query(['docker', 'image', 'inspect', '--format', '{{.Id}}', image]) or '').strip()
         images[image] = output if IMAGE_ID.fullmatch(output) else ''
     return images
@@ -264,7 +264,7 @@ def service_description():
     """Describe the active host's service for a destination to compare."""
     mountpoint = volume_mountpoint()
     images = image_ids()
-    if images is None or not all(images.values()):
+    if not images or not all(images.values()):
         raise peer.PeerError('Docker or a packaged OTS image is unavailable on this radio')
     described = database(mountpoint)
     if described['state'] != 'initialized':
@@ -275,8 +275,8 @@ def service_description():
         raise peer.PeerError('This radio cannot read its database timeline history') from error
     return {
         'host': read_value(PKI / 'ots-host'),
-        'bundle': read_value(PKI / 'ots-bundle.sha256'),
-        'compose': file_sha256(ASSETS / 'compose.yml'),
+        'bundle': read_value(package.PACKAGE / package.BUNDLE),
+        'compose': file_sha256(package.PACKAGE / 'compose.yml'),
         'images': images,
         'manet_version': read_value(VERSION_FILE).split('\n')[0],
         'system_identifier': described['system_identifier'],
@@ -314,7 +314,7 @@ def valid_description(source):
     return (isinstance(source.get('host'), str) and 0 < len(source['host']) <= 253
             and all(isinstance(source.get(name), str) and SHA256.fullmatch(source[name])
                     for name in ('bundle', 'compose'))
-            and isinstance(images, dict) and set(images) == set(IMAGES)
+            and isinstance(images, dict) and 0 < len(images) <= 8 and all(map(IMAGE_NAME.fullmatch, images))
             and all(isinstance(value, str) and IMAGE_ID.fullmatch(value) for value in images.values())
             and isinstance(source.get('manet_version'), str) and len(source['manet_version']) <= 32
             and isinstance(source.get('system_identifier'), str)
@@ -390,10 +390,10 @@ def evaluate(source, source_radio):
     if images is None:
         check('package', False, 'Docker is not running on this radio.')
     else:
-        same = (images == source['images'] and file_sha256(ASSETS / 'compose.yml') == source['compose']
-                and read_value(PKI / 'ots-bundle.sha256') == source['bundle'])
+        same = (images == source['images'] and file_sha256(package.PACKAGE / 'compose.yml') == source['compose']
+                and read_value(package.PACKAGE / package.BUNDLE) == source['bundle'])
         check('package', same, 'The OTS package matches.' if same
-              else 'This radio has a different OTS package. Install the same OTS bundle on both radios.')
+              else 'This radio has a different OTS package. Update MANET and OpenTAKServer on both radios.')
     host = read_value(PKI / 'ots-host')
     problem = (f'This radio is set up for {host or "no OTS name"}, not {source["host"]}.'
                if host != source['host'] else certificate_problem(host))

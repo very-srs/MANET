@@ -242,7 +242,7 @@ class CopyRequestTests(StateDirectory):
         self.assertEqual(copy.handle_promote(request, SOURCE_PEER), {'accepted': True})
 
 
-STREAMING = {'state': 'streaming', 'error': None}
+STREAMING = {'state': 'streaming', 'error': None, 'bundle': ''}
 
 
 class PromotionOrderTests(StateDirectory):
@@ -296,6 +296,15 @@ class PromotionOrderTests(StateDirectory):
         self.assertEqual(json.loads(copy.FENCE.read_text())['final_lsn'], 0x6000028)
         self.assertEqual(json.loads(copy.HANDOVER.read_text())['phase'], 'moved')
         self.assertEqual(json.loads(copy.REPLICAS.read_text()), {})
+
+    def test_a_copy_with_another_ots_version_is_refused_before_the_host_stops(self):
+        # Radios up to 0.590 do not report their bundle.
+        for status in ({**STREAMING, 'bundle': 'e' * 64}, {'state': 'streaming', 'error': None}):
+            with self.subTest(status=status), self.peer_answers({'status': status}), \
+                    self.assertRaisesRegex(peer.PeerError, 'different OpenTAKServer versions'):
+                copy.promote_copy(COPY)
+        self.assertEqual(self.events, ['status', 'status'])
+        self.assertFalse(copy.HANDOVER.exists())
 
     def test_an_authenticated_refusal_resumes_service_here(self):
         files = {'files_digest': 'd' * 64, 'files_state': 'done'}
@@ -405,7 +414,8 @@ class PromotionJobTests(StateDirectory):
             ' '.join(command)) or '')
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name, value in {'copy_sql': self.sql, 'finish_promotion': lambda: self.commands.append('finish')}.items():
+        for name, value in {'copy_sql': self.sql, 'postgis': lambda: 'manet-ots-postgis:18-3.6',
+                            'finish_promotion': lambda: self.commands.append('finish')}.items():
             patcher = patch.object(copy, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -557,7 +567,7 @@ class CopyRecordTests(StateDirectory):
             self.assertEqual(replica.lineage(described, SOURCE), 'separate')
             with patch.multiple(replica, service_state=lambda: {'active': 'inactive', 'enabled': False},
                                 image_ids=lambda: SOURCE['images'], file_sha256=lambda path: SOURCE['compose'],
-                                read_value=lambda path: {'ots-host': SOURCE['host'], 'ots-bundle.sha256':
+                                read_value=lambda path: {'ots-host': SOURCE['host'], 'bundle.sha256':
                                                          SOURCE['bundle']}.get(Path(path).name, '0.589'),
                                 certificate_problem=lambda host: '', free_bytes=lambda state: 1 << 40,
                                 separate_files=lambda state: 0):

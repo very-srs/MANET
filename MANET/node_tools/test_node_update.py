@@ -156,6 +156,34 @@ if sys.argv[1] == 'is-active' and sys.argv[-1] == 'mesh-config-apply.service':
         self.assertFalse(self.updater.pending.exists())
         self.assertFalse(list(self.updater.state.glob('download-*')))
 
+    def test_an_installed_tak_server_keeps_its_files_until_it_is_updated_itself(self):
+        assets, state = 'usr/local/share/manet/ots/', self.root / 'var/lib/manet-ots'
+        names = ('compose.yml', 'nginx.conf', 'rabbitmq.conf', 'rabbitmq-offline-entrypoint.sh', 'relay.py')
+        state.mkdir(parents=True)
+        (state / 'compose.env').write_text('OTS_STATE=x\n')
+        (self.root / assets).mkdir(parents=True)
+        for name in names:
+            (self.root / assets / name).write_text('  image: manet-ots:1.8.4-p4\n')
+            self.members[assets + name] = (b'  image: manet-ots:1.8.5-p1\n', 0o644)
+        tool = 'usr/local/bin/manet_ots_package.py'
+        body = Path(__file__).with_name('manet_ots_package.py').read_bytes()
+        # Below a test root, starting the update only leaves a trace.
+        self.members[tool] = (body.replace(b"        elif args.action == 'auto':\n            auto()", (
+            b"        elif args.action == 'auto':\n"
+            b"            with open(os.environ['TEST_EVENTS'], 'a') as events:\n"
+            b"                events.write('ots-auto ' + (Path(os.environ['TEST_ROOT']) /\n"
+            b"                             'etc/manet_version.txt').read_text())")), 0o755)
+        self.assertNotEqual(self.members[tool][0], body)
+        self.make_archive()
+        self.updater.update()
+        for name in names:
+            self.assertIn('1.8.4-p4', (state / 'package' / name).read_text())
+            self.assertIn('1.8.5-p1', (self.root / assets / name).read_text())
+        # It downloads for the installed MANET version, so that comes first.
+        self.assertEqual(self.history().count('ots-auto 0.550'), 1)
+        self.updater.update()
+        self.assertEqual(self.history().count('ots-auto 0.550'), 2)
+
     def test_success_installs_and_commits_version_after_services(self):
         link = tarfile.TarInfo('etc/systemd/system/multi-user.target.wants/manet-admin-setup.service')
         link.type = tarfile.SYMTYPE

@@ -34,7 +34,7 @@ docker run --rm -v "$output/debs:/out" "$debian" sh -eu -c '
     chown "$2:$3" Packages ./*.deb
     rm -rf partial lock
 ' sh "$arch" "$(id -u)" "$(id -g)"
-docker build --platform "$platform" --target ots --tag manet-ots:1.8.4-p4 .
+docker build --platform "$platform" --target ots --tag manet-ots:1.8.4-p5 .
 docker build --platform "$platform" --target proxy --build-arg "PROXY_BASE=nginx:alpine@sha256:$nginx" \
     --tag manet-ots-proxy:1.8.4-p3 .
 pull() {
@@ -44,14 +44,14 @@ pull() {
 }
 pull "ghcr.io/cargosense/postgis:18-3.6-alpine@sha256:$pg" manet-ots-postgis:18-3.6
 pull "rabbitmq:4-alpine@sha256:$rabbit" manet-ots-rabbitmq:4
-for image in manet-ots:1.8.4-p4 manet-ots-proxy:1.8.4-p3; do
+for image in manet-ots:1.8.4-p5 manet-ots-proxy:1.8.4-p3; do
     test "$(docker image inspect --format '{{.Architecture}}' "$image")" = "$arch"
 done
-docker save manet-ots:1.8.4-p4 manet-ots-postgis:18-3.6 manet-ots-rabbitmq:4 manet-ots-proxy:1.8.4-p3 |
+docker save manet-ots:1.8.4-p5 manet-ots-postgis:18-3.6 manet-ots-rabbitmq:4 manet-ots-proxy:1.8.4-p3 |
     gzip -1 > "$output/images.tar.gz"
 (
     cd "$output"
-    printf '%s\n' "1.8.4-p4:$arch" > VERSION
+    printf '%s\n' "1.8.4-p5:$arch" > VERSION
     sha256sum VERSION images.tar.gz debs/Packages debs/*.deb > SHA256SUMS.partial
     mv -T SHA256SUMS.partial SHA256SUMS
     printf 'Provisioning digest (SHA-256 of SHA256SUMS)\n'

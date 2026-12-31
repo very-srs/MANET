@@ -128,7 +128,7 @@ class OfflineBundleReleaseTests(unittest.TestCase):
 class OtsBundleTests(unittest.TestCase):
     """The release's OpenTAKServer bundle, against the committed installer."""
 
-    def bundle(self, version=b'1.8.4-p4:arm64\n', listed=None, extra=()):
+    def bundle(self, version=b'1.8.4-p5:arm64\n', listed=None, extra=()):
         files = {'VERSION': version, 'images.tar.gz': b'images', 'debs/Packages': b'index'}
         sums = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
                        for name, data in (listed or files).items()).encode()
@@ -152,10 +152,10 @@ class OtsBundleTests(unittest.TestCase):
 
     def test_a_matching_bundle_gives_the_manifest_record(self):
         path, sums = self.bundle()
-        self.assertEqual(PUBLISH.check_ots_bundle(path), {'sums_sha256': sums, 'version': '1.8.4-p4'})
+        self.assertEqual(PUBLISH.check_ots_bundle(path), {'sums_sha256': sums, 'version': '1.8.4-p5'})
 
     def test_other_versions_and_unlisted_or_changed_files_are_refused(self):
-        listed = {'VERSION': b'1.8.4-p4:arm64\n', 'images.tar.gz': b'other', 'debs/Packages': b'index'}
+        listed = {'VERSION': b'1.8.4-p5:arm64\n', 'images.tar.gz': b'other', 'debs/Packages': b'index'}
         for options, message in ((dict(version=b'1.8.4-p3:arm64\n'), 'not the version'),
                                  (dict(listed=listed), 'do not match'),
                                  (dict(extra=[('more', b'x')]), 'do not match'),

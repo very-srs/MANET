@@ -141,7 +141,8 @@ REQUIRED = MARKERS | {
     "usr/local/bin/mesh-hosts-update.sh", "usr/local/bin/manet_hosts.py",
     "usr/local/bin/manet_tak_vip.py", "usr/local/bin/manet_service_handover.py",
     "usr/local/bin/manet_ots_peer.py", "usr/local/bin/manet_ots_replica.py",
-    "usr/local/bin/manet_tak_package.py",
+    "usr/local/bin/manet_tak_package.py", "usr/local/bin/manet_ots_package.py",
+    "etc/systemd/system/manet-ots-install.service",
     "usr/local/bin/manet_ots_copy.py", "usr/local/bin/manet_ots_relay.py",
     "usr/local/bin/manet_ots_trust.py",
     "etc/systemd/system/manet-ots-peer.socket", "etc/systemd/system/manet-ots-peer@.service",
@@ -726,8 +727,29 @@ class Updater:
             self.clean_scratch()
             self.log(f'Node tools recovered to version {expected}')
 
+    def keep_ots(self, directory):
+        """Keep the files that belong to the installed OTS images."""
+        tool = 'usr/local/bin/manet_ots_package.py'
+        # A downgrade can install a release from before this tool.
+        for path in (directory / tool, self.root / tool):
+            if path.is_file():
+                run_command([sys.executable, str(path), 'keep', '--root', str(self.root)])
+                return
+
+    def update_ots(self):
+        """Start the OTS update on a radio that always takes the new version."""
+        tool = self.root / 'usr/local/bin/manet_ots_package.py'
+        if not tool.is_file():
+            return
+        try:
+            for line in run_command([sys.executable, str(tool), 'auto']).decode(errors='replace').splitlines():
+                self.log(line)
+        except (UpdateError, OSError, subprocess.SubprocessError) as error:
+            self.log(f'Could not start the OpenTAKServer update: {error}', error=True)
+
     def install_payload(self, directory, members):
         """Replace payload and generated links while withholding versions."""
+        self.keep_ots(directory)
         motd = self.destination("etc/update-motd.d/50-manet-provision").parent
         self.destination("usr/local/bin/node-manager.sh")
         # Space is checked again on every retry, including early boot recovery.
@@ -757,6 +779,7 @@ class Updater:
         for label, script in (("50-manet-provision", "manet-provision-status.sh"),
                               ("55-manet-power", "manet-power-status.sh")):
             self.install_link(motd / label, f"/usr/local/bin/{script}")
+        self.keep_ots(directory)
 
     def recover_halow(self):
         """Restart a HaLow supplicant whose interface an older DFS fence downed.
@@ -988,6 +1011,7 @@ class Updater:
         # not require a service the operator has since stopped.
         snapshot.unlink(missing_ok=True)
         sync_directory(self.state)
+        self.update_ots()
 
     def kernel(self):
         """Use the same durable-file and command primitives as tools recovery."""
@@ -1184,6 +1208,8 @@ class Updater:
                 if local == expected and not pending and local_archive is None:
                     self.marker.touch()
                     self.log(f"Node is already running release {expected}")
+                    # An earlier attempt may have failed.
+                    self.update_ots()
                     return
                 filename = f"{board}-tools.tar.gz"
                 package, checksum = work / filename, work / (filename + ".sha256")

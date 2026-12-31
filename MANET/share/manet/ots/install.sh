@@ -1,7 +1,7 @@
 #!/bin/bash
-# Install the exact optional OTS bundle selected when this radio was flashed:
+# Install OpenTAKServer, or update it to the version of this MANET release:
 #   install.sh           from the MANET_OTS partition or drive if there is one,
-#                        otherwise from the release download the flasher named
+#                        otherwise from the GitHub release of this MANET version
 #   install.sh --usb     from the MANET_OTS partition or drive only
 #   install.sh FOLDER    from an unpacked bundle
 set -euo pipefail
@@ -10,8 +10,15 @@ assets=$(dirname "$(readlink -f "$0")")
 pki=/etc/manet/tak-pki
 state=/var/lib/manet-ots
 bundle=${1:-}
-# Written at first boot: the release bundle's URL and SHA-256.
+# Written at first boot, when the clock can still be wrong: the release
+# bundle's URL and SHA-256. Later runs ask GitHub for the installed version's.
 source_file=$state/bundle-source
+package() { python3 /usr/local/bin/manet_ots_package.py "$@"; }
+# Show the current step here and, with the size of a download, in the admin page.
+say() {
+    echo "$1..."
+    if [ -n "${MANET_OTS_STATUS:-}" ]; then printf '%s\n%s\n' "$1" "${2:-}" > "$MANET_OTS_STATUS"; fi
+}
 download=
 mount_path=
 scratch=
@@ -58,10 +65,10 @@ find_media() {
 # Download the release's bundle and unpack it. The archive is checked before it
 # is unpacked, and the files inside again below like any other bundle.
 download_bundle() {
-    local url=$1 digest=$2 folder=$3 attempt
+    local url=$1 digest=$2 folder=$3 size=${4:-} attempt
     if [[ $url != https://github.com/very-srs/MANET/releases/download/v*/manet-ots-arm64.tar ||
           ! $digest =~ ^[a-f0-9]{64}$ ]]; then
-        echo "The bundle download in $source_file is not valid." >&2
+        echo 'The OpenTAKServer download address is not valid.' >&2
         return 1
     fi
     # The archive and its unpacked copy, and the 3 GiB asked for below.
@@ -69,7 +76,7 @@ download_bundle() {
         echo 'OpenTAKServer needs about 3.7 GiB free for its download and installation.' >&2
         return 1
     fi
-    echo 'Downloading OpenTAKServer (about 500 MB)...'
+    say 'Downloading OpenTAKServer, about 540 MB' "$size"
     # Each attempt goes on where the last one stopped. The clock can be wrong
     # at first boot, so certificate dates do not count there. The checksum does.
     for attempt in 1 2 3 4 5; do
@@ -84,6 +91,7 @@ download_bundle() {
         fi
         sleep 10
     done
+    say 'Checking the OpenTAKServer download'
     if ! printf '%s  %s\n' "$digest" "$folder/bundle.tar" | sha256sum -c --status -; then
         echo 'The OpenTAKServer download does not match the release checksum.' >&2
         return 1
@@ -97,19 +105,32 @@ download_bundle() {
 install -d -m 0700 "$state"
 exec 9>"$state/install.lock"
 flock -w 10 9
-expected=$(cat "$pki/ots-bundle.sha256")
+package check
 host=$(cat "$pki/ots-host")
-[[ $expected =~ ^[a-f0-9]{64}$ && $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+[[ $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+# The bundle chosen when this radio was flashed, if OTS was chosen.
+expected=
+if [ -s "$pki/ots-bundle.sha256" ]; then expected=$(cat "$pki/ots-bundle.sha256"); fi
 if [ -z "$bundle" ]; then
     udevadm settle --timeout=10 || true
-    if [ -z "$(blkid -c /dev/null -t LABEL=MANET_OTS -o device)" ] && [ -s "$source_file" ]; then
-        rm -rf -- "$state"/download.*
-        read -r url digest < "$source_file"
-        download=$(mktemp -d "$state/download.XXXXXXXX")
-        download_bundle "$url" "$digest" "$download"
-        bundle=$download/bundle
-    else
+    if [ -n "$(blkid -c /dev/null -t LABEL=MANET_OTS -o device)" ]; then
         bundle=--usb
+    else
+        size=
+        if [ -n "${MANET_FIRST_BOOT:-}" ]; then
+            if [ ! -s "$source_file" ]; then
+                echo 'This radio was flashed without a download address for OpenTAKServer.' >&2
+                exit 1
+            fi
+            read -r url digest < "$source_file"
+        else
+            release=$(package release)
+            read -r url digest expected size <<< "$release"
+        fi
+        rm -rf -- "$state"/download.*
+        download=$(mktemp -d "$state/download.XXXXXXXX")
+        download_bundle "$url" "$digest" "$download" "$size"
+        bundle=$download/bundle
     fi
 fi
 if [ "$bundle" = --usb ]; then
@@ -124,15 +145,26 @@ if [[ $bundle =~ [[:space:]] ]]; then
     echo 'Use an OTS bundle directory without whitespace in its path.' >&2
     exit 1
 fi
-if ! printf '%s  %s\n' "$expected" "$bundle/SHA256SUMS" | sha256sum -c --status -; then
-    echo 'The OTS bundle does not match the one this radio was flashed for.' >&2
+say 'Checking OpenTAKServer'
+sums=$(sha256sum < "$bundle/SHA256SUMS")
+sums=${sums%% *}
+if [ "$sums" != "$expected" ] && [ -z "${MANET_FIRST_BOOT:-}" ]; then
+    # MANET may have been updated since this radio was flashed.
+    release=$(package release)
+    read -r _ _ expected _ <<< "$release"
+fi
+if [ "$sums" != "$expected" ]; then
+    echo 'This OTS bundle is not the one for this radio and its MANET version.' >&2
     exit 1
 fi
 (
     cd "$bundle"
     sha256sum -c --strict --quiet SHA256SUMS
 )
-test "$(cat "$bundle/VERSION")" = "1.8.4-p4:$(dpkg --print-architecture)"
+test "$(cat "$bundle/VERSION")" = "1.8.4-p5:$(dpkg --print-architecture)" || {
+    echo "This MANET version needs another OpenTAKServer bundle. This one is $(cat "$bundle/VERSION")." >&2
+    exit 1
+}
 openssl verify -no_check_time -purpose sslserver -verify_hostname "$host" \
     -CAfile "$pki/root.pem" "$pki/ots-server.pem"
 test "$(openssl x509 -in "$pki/ots-server.pem" -noout -pubkey)" = \
@@ -163,6 +195,7 @@ else
     install -m 0644 "$assets/daemon.json" /etc/docker/daemon.json
 fi
 
+say 'Installing OpenTAKServer'
 # Use only the verified local repository, including during an offline flash.
 scratch=$(mktemp -d /run/manet-ots-apt.XXXXXXXX)
 chmod 0755 "$scratch"
@@ -174,7 +207,7 @@ apt-get "${apt_options[@]}" update
 DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" install -y --no-install-recommends docker.io docker-cli docker-compose
 systemctl enable --now docker.service
 docker load --input "$bundle/images.tar.gz"
-for image in manet-ots:1.8.4-p4 manet-ots-postgis:18-3.6 manet-ots-rabbitmq:4 manet-ots-proxy:1.8.4-p3; do
+for image in $(sed -n "s/^ *image: //p" "$assets/compose.yml" | sort -u); do
     test "$(docker image inspect --format '{{.Architecture}}' "$image")" = "$(dpkg --print-architecture)"
 done
 
@@ -198,21 +231,22 @@ if [ ! -e "$state/app/config.yml" ]; then
     sync -f "$state/installer-config.sha256"
     mv -T "$config" "$state/app/config.yml"
 fi
-if [ ! -e "$state/compose.env" ]; then
+envfile=$state/compose.env
+if [ ! -e "$envfile" ]; then
+    rm -f -- "$state"/.compose.*
     envfile=$(mktemp "$state/.compose.XXXXXXXX")
     {
         printf 'OTS_STATE=%s\nOTS_RUNTIME=/run/manet-ots\n' "$state"
         printf 'OTS_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)"
     } > "$envfile"
-    if ! docker compose --env-file "$envfile" -f "$assets/compose.yml" config --quiet; then
-        rm -f -- "$envfile"
-        exit 1
-    fi
-    mv -T "$envfile" "$state/compose.env"
-else
-    docker compose --env-file "$state/compose.env" -f "$assets/compose.yml" config --quiet
 fi
+docker compose --env-file "$envfile" -f "$assets/compose.yml" config --quiet
 systemctl daemon-reload
+# Switch to these images. A radio that runs OTS stops and starts it here.
+say 'Switching to this version'
+package adopt "$sums"
+# The installation counts as complete from here on.
+if [ "$envfile" != "$state/compose.env" ]; then mv -T "$envfile" "$state/compose.env"; fi
 # Other radios check, copy and send their phone issuer through this peer socket.
 # It binds to br0, which may not exist yet during first boot.
 systemctl enable manet-ots-peer.socket

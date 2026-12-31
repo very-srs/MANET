@@ -169,7 +169,7 @@ class OtsInstallStepTests(CardTestCase):
         step = between(TEMPLATE, start, '\nfi\n')
         self.pki = self.work / 'pki'
         self.pki.mkdir()
-        (self.pki / 'ots-host').write_text('tak.mesh.local\n')
+        (self.pki / 'ots-bundle.sha256').write_text('a' * 64 + '\n')
         self.state = self.work / 'state'
         self.state.mkdir()
         self.installer = self.work / 'install.sh'
@@ -201,6 +201,13 @@ class OtsInstallStepTests(CardTestCase):
         self.assertEqual((self.state / 'bundle-source').read_text(), '__OTS_URL__ __OTS_SHA256__\n')
         rock = (PROVISIONING / 'rock3a-provision.sh.template').read_text()
         self.assertIn("echo '__OTS_URL__ __OTS_SHA256__' > /var/lib/manet-ots/bundle-source", rock)
+
+    def test_a_mesh_without_ots_installs_nothing(self):
+        (self.pki / 'ots-bundle.sha256').unlink()
+        (self.pki / 'ots-host').write_text('tak.mesh.local\n')
+        self.assertEqual(self.run_step('', installs=True), ([], ''))
+        rock = (PROVISIONING / 'rock3a-provision.sh.template').read_text()
+        self.assertIn('if [ -s /etc/manet/tak-pki/ots-bundle.sha256 ]; then', rock)
 
     def test_a_rerun_after_the_partition_went_keeps_the_install(self):
         events, output = self.run_step('', installs=False, installed=True)
@@ -319,7 +326,7 @@ class OtsDownloadTests(CardTestCase):
     def setUp(self):
         super().setUp()
         source = (PROVISIONING.parent / 'share/manet/ots/install.sh').read_text()
-        self.source = ('set -euo pipefail\nsource_file=recorded\nsleep() { :; }\n' +
+        self.source = ('set -euo pipefail\nsleep() { :; }\nsay() { echo "$1"; }\n' +
                        between(source, '# BEGIN bundle download', '# END bundle download'))
         self.bundle = self.work / 'bundle'
         self.make_bundle(self.bundle)

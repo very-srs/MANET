@@ -8,10 +8,10 @@ ConditionPathExists=/var/lib/manet-ots/replica.json
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/usr/local/share/manet/ots
-ExecStart=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /usr/local/share/manet/ots/compose.yml up --detach --wait --wait-timeout 300 db
+WorkingDirectory=/var/lib/manet-ots/package
+ExecStart=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /var/lib/manet-ots/package/compose.yml up --detach --wait --wait-timeout 300 db
 ExecStartPost=/usr/bin/python3 /usr/local/bin/manet_ots_replica.py copy-started
-ExecStop=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /usr/local/share/manet/ots/compose.yml stop db
+ExecStop=/usr/bin/docker compose --env-file /var/lib/manet-ots/compose.env -f /var/lib/manet-ots/package/compose.yml stop db
 TimeoutStartSec=330
 TimeoutStopSec=90
 

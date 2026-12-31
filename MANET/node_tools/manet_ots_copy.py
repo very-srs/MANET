@@ -27,6 +27,7 @@ import time
 
 from manet_admin import private_json_write
 from manet_radio_wipe import revoked_fingerprints
+import manet_ots_package as package
 import manet_ots_peer as peer
 import manet_ots_relay as relay
 import manet_ots_replica as replica
@@ -37,9 +38,8 @@ REPLICAS = relay.REPLICAS
 REPLICA = relay.REPLICA
 CLIENT = relay.CLIENT
 COMPOSE = ['docker', 'compose', '--env-file', str(STATE / 'compose.env'),
-           '-f', str(replica.ASSETS / 'compose.yml')]
+           '-f', str(package.PACKAGE / 'compose.yml')]
 DB_CONTAINER = 'manet-ots-db-1'
-POSTGIS = 'manet-ots-postgis:18-3.6'
 COPY_UNIT = 'manet-ots-copy.service'
 LINK_UNIT = 'manet-ots-upstream.service'
 SEED_UNIT = 'manet-ots-seed.service'
@@ -76,6 +76,14 @@ def slot_name(radio_id):
 def seed_seconds(copy_bytes):
     """Bound the airtime lift to the expected seed time."""
     return min(1800, 300 + copy_bytes // SEED_RATE)
+
+
+def postgis():
+    """Return the installed package's PostgreSQL image."""
+    for image in package.images():
+        if image.startswith('manet-ots-postgis:'):
+            return image
+    raise peer.PeerError('OpenTAKServer is not completely installed on this radio')
 
 
 def step(command, timeout=60, check=True):
@@ -650,6 +658,7 @@ def handle_status(arguments, source):
         return {'state': 'none'}
     view = {key: current.get(key) for key in ('state', 'error', 'files_state', 'files_digest')}
     view['safe_to_resume'] = current.get('state') == 'streaming'
+    view['bundle'] = replica.read_value(package.PACKAGE / package.BUNDLE)
     return view
 
 
@@ -817,7 +826,7 @@ def seed():
         connection = f'host=/run/upstream user=ots application_name={radio_id}'
         step(['docker', 'run', '--rm', '--network', 'none', '--user', 'postgres',
              '-v', f'{replica.VOLUME}:/var/lib/postgresql', '-v', f'{relay.UPSTREAM}:/run/upstream',
-             '--entrypoint', 'sh', POSTGIS, '-ec',
+             '--entrypoint', 'sh', postgis(), '-ec',
              'mkdir -p /var/lib/postgresql/18/docker && chmod 0700 /var/lib/postgresql/18/docker && '
              'exec pg_basebackup -d "$1" -D /var/lib/postgresql/18/docker -X stream -R -S "$2" -c fast',
              'seed', connection, copy['slot']], timeout=None)
@@ -928,7 +937,7 @@ def settle_promotion():
         time.sleep(2)
     step([*COMPOSE, 'stop', 'db'], timeout=180)
     step(['docker', 'run', '--rm', '--network', 'none', '--user', 'postgres', '-v',
-          f'{replica.VOLUME}:/var/lib/postgresql', '--entrypoint', 'rm', POSTGIS, '-f',
+          f'{replica.VOLUME}:/var/lib/postgresql', '--entrypoint', 'rm', postgis(), '-f',
           PGDATA_IN_CONTAINER + '/promote.signal'], timeout=120)
     step([*COMPOSE, 'up', '--detach', '--wait', '--wait-timeout', '300', 'db'], timeout=330)
     return not in_recovery()
@@ -1124,6 +1133,10 @@ def move_service(radio_id):
     if status.get('state') != 'streaming' or status.get('error'):
         raise peer.PeerError('The copy reports ' + str(status.get('error') or status.get('state'))
                              + '. Copy the service there again before moving it.')
+    # An older OTS version cannot read a database that a newer one changed.
+    if status.get('bundle') != replica.read_value(package.PACKAGE / package.BUNDLE):
+        raise peer.PeerError('The two radios have different OpenTAKServer versions. '
+                             'Update MANET and OpenTAKServer on both before moving the service.')
     save_handover(target=radio_id, hostname=entry['hostname'], address=address, phase='quiescing',
                   started=int(time.time()), error=None, client_sha256=entry.get('client_sha256'))
     try:

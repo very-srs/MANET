@@ -76,7 +76,9 @@ Answer yes to **Run OpenTAKServer on this mesh?** and every radio flashed from
 that mesh profile gets it. The radio downloads it at first boot, about 500 MB,
 so the first start takes longer. It stays switched off until you start it on
 one radio, in that radio's web admin page under **Node Config**. Phones reach
-it at `tak.mesh.local`, whichever radio runs it.
+it at `tak.mesh.local`, whichever radio runs it. If you answer no, you can
+still [install it later](services.md#user-install-or-update-opentakserver) from
+a radio's web admin page.
 [More about running the server](../../../MANET/share/manet/ots/README.md)
 
 ### Set up radios without internet
@@ -198,7 +200,8 @@ Check Linux and Windows rendering, saved configuration compatibility, unexpanded
 The mesh profile saves only the choice. The bundle and its digest come from the
 selected release, and an offline flash writes the bundle to its own partition
 on the card. PKI rendering stages a distinct server-authentication leaf and
-key on each radio, along with the digest. The installer takes the bundle from
+key on every radio, and the digest only when the profile chose OpenTAKServer.
+First boot installs OTS when the digest is there. The installer takes the bundle from
 that partition or downloads it, checks it against the digest, and installs it
 through a local APT repository and `docker load`. The authenticated admin UI controls
 the local Compose service after first boot. The first-boot template records

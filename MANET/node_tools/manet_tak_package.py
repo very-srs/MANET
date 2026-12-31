@@ -2,7 +2,8 @@
 
 The radio issues each phone a client certificate from its own intermediate.
 The package carries the chain, the mesh root as the phone's truststore, a TLS
-stream to the mesh's TAK name, and the phone's ATAK callsign.
+stream to the mesh's TAK name, the TAK server as the source of plugins, and
+the phone's ATAK callsign.
 """
 from io import BytesIO
 from pathlib import Path
@@ -15,7 +16,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import manet_ots_peer as peer
 
 PKI = Path('/etc/manet/tak-pki')
+OTS_INSTALLED = Path('/var/lib/manet-ots/compose.env')
 STREAM_PORT = 8089
+WEB_PORT = 8443
 # OTS accepts only certificates with this unit, not a radio's own service
 # and replication certificates. Patch 0001 of the OTS build checks it.
 EUD_UNIT = 'MANET EUD'
@@ -70,9 +73,16 @@ CERTIFICATE_HELP = f"""<div class="mesh-certificate">
 """
 
 
-def available(pki=PKI):
-    """Return whether this mesh runs OTS, so a package has a server to name."""
-    return (Path(pki) / 'ots-host').is_file()
+def available(hosted=False, pki=PKI):
+    """Return whether this mesh runs OTS, so a package has a server to name.
+
+    Every radio gets the name and certificates when it is flashed. Only a
+    chosen or finished installation here, or a host that announced itself
+    (hosted), shows that the mesh uses them.
+    """
+    pki = Path(pki)
+    return (pki / 'ots-host').is_file() and (
+        hosted or OTS_INSTALLED.is_file() or (pki / 'ots-bundle.sha256').is_file())
 
 
 def mesh_certificate(pki=PKI):
@@ -188,6 +198,10 @@ def build_package(callsign, pki=PKI):
             'com.atakmap.app_preferences': {
                 'locationCallsign': callsign,
                 'displayServerConnectionWidget': True,
+                # ATAK gets plugins with the certificates of the stream above.
+                # It needs no truststore of its own for this server.
+                'appMgmtEnableUpdateServer': True,
+                'atakUpdateServerUrl': f'https://{host}:{WEB_PORT}/api/packages',
             },
         }),
         'certs/' + TRUSTSTORE: keystore(password, 'MANET mesh root',

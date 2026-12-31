@@ -12,7 +12,8 @@ import manet_ots_peer as peer
 import manet_ots_replica as replica
 
 
-IMAGES = {name: 'sha256:' + format(index, '064x') for index, name in enumerate(replica.IMAGES, 1)}
+IMAGES = {name: 'sha256:' + format(index, '064x') for index, name in enumerate(
+    replica.package.images(Path(__file__).resolve().parents[1] / 'share/manet/ots'), 1)}
 SOURCE = {
     'host': 'tak.mesh.local', 'bundle': 'b' * 64, 'compose': 'c' * 64, 'images': IMAGES,
     'manet_version': '0.589', 'system_identifier': '7400000000000000001', 'copy_bytes': 2 << 30,
@@ -40,7 +41,8 @@ class PreflightTests(unittest.TestCase):
             'OTS_ENABLE_PLUGINS': False, 'OTS_NODE_ID': 'n', 'SECRET_KEY': 's', 'SECURITY_PASSWORD_SALT': 't'}))
         (self.state / 'app' / 'logs' / 'ots.log').write_text('noise\n')
         self.vip = Path(work.name) / 'vip'
-        self.text = {replica.PKI / 'ots-host': 'tak.mesh.local', replica.PKI / 'ots-bundle.sha256': 'b' * 64,
+        self.text = {replica.PKI / 'ots-host': 'tak.mesh.local',
+                     replica.package.PACKAGE / 'bundle.sha256': 'b' * 64,
                      replica.VERSION_FILE: '0.589\n11/2026'}
         self.local = {'service': {'active': 'inactive', 'enabled': False}, 'images': dict(IMAGES),
                       'database': {'state': 'absent', 'system_identifier': ''}, 'free': 8 << 30,
@@ -77,7 +79,7 @@ class PreflightTests(unittest.TestCase):
             'installed': lambda: (self.state / 'compose.env').unlink(),
             'idle': lambda: self.local.update(service={'active': 'active', 'enabled': True}),
             'idle-at-boot': lambda: self.local.update(service={'active': 'inactive', 'enabled': True}),
-            'package': lambda: self.local['images'].update({replica.IMAGES[0]: 'sha256:' + 'f' * 64}),
+            'package': lambda: self.local['images'].update({next(iter(IMAGES)): 'sha256:' + 'f' * 64}),
             'identity': lambda: self.local.update(certificate='No valid certificate.'),
             'storage': lambda: self.local.update(free=(2 << 30) + (1 << 29)),
             'data': lambda: self.local.update(database=cluster(system_identifier='42')),

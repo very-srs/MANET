@@ -150,14 +150,16 @@ function Test-MeshOtsOptions {
     $labels = $OtsHost.Split('.')
     if ($OtsHost.Length -gt 253 -or $labels[-1] -cnotmatch '[A-Za-z]' -or
         @($labels | Where-Object { $_ -cnotmatch '\A[A-Za-z0-9](?:[-A-Za-z0-9]{0,61}[A-Za-z0-9])?\z' }).Count -gt 0 -or
-        $BundleHash -cnotmatch '\A[A-Fa-f0-9]{64}\z') {
+        ($BundleHash -and $BundleHash -cnotmatch '\A[A-Fa-f0-9]{64}\z')) {
         throw 'OTS requires a mesh DNS name and a 64-digit bundle digest.'
     }
 }
 
 function New-MeshRadioFiles {
-    param([string]$Directory, [Security.SecureString]$Password, [string]$OtsHost, [string]$BundleHash)
-    if ($OtsHost -or $BundleHash) { Test-MeshOtsOptions $OtsHost $BundleHash }
+    # Every radio gets the TAK server's certificate, so it can install OTS
+    # later. The bundle digest tells first boot to install it.
+    param([string]$Directory, [Security.SecureString]$Password, [string]$OtsHost = 'tak.mesh.local', [string]$BundleHash)
+    Test-MeshOtsOptions $OtsHost $BundleHash
     $profile = Open-MeshRoot -Directory $Directory -Password $Password
     $root = $profile.Root
     $key = $null
@@ -182,25 +184,23 @@ function New-MeshRadioFiles {
             'issuer.pem' = Format-MeshPem 'CERTIFICATE' $cert.RawData
             'issuer.key' = Export-MeshRadioKey $key
         }
-        if ($OtsHost) {
-            $serverKey = New-MeshRsa 2048
-            $server = [CertificateRequest]::new('CN=MANET OTS', $serverKey, [HashAlgorithmName]::SHA256, [RSASignaturePadding]::Pkcs1)
-            $server.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($false, $false, 0, $true))
-            $server.CertificateExtensions.Add([X509KeyUsageExtension]::new([X509KeyUsageFlags]::DigitalSignature, $true))
-            $server.CertificateExtensions.Add([X509SubjectKeyIdentifierExtension]::new($server.PublicKey, $false))
-            $server.CertificateExtensions.Add([X509Extension]::new('2.5.29.35', $aki, $false))
-            $usage = [OidCollection]::new()
-            [void]$usage.Add([Oid]::new('1.3.6.1.5.5.7.3.1'))
-            $server.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($usage, $false))
-            $san = [SubjectAlternativeNameBuilder]::new()
-            $san.AddDnsName($OtsHost)
-            $server.CertificateExtensions.Add($san.Build())
-            $serverCert = $server.Create($root, $now, $now.AddDays(825), (New-MeshSerial))
-            $files['ots-host'] = "$OtsHost`n"
-            $files['ots-bundle.sha256'] = "$($BundleHash.ToLowerInvariant())`n"
-            $files['ots-server.pem'] = Format-MeshPem 'CERTIFICATE' $serverCert.RawData
-            $files['ots-server.key'] = Export-MeshRadioKey $serverKey
-        }
+        $serverKey = New-MeshRsa 2048
+        $server = [CertificateRequest]::new('CN=MANET OTS', $serverKey, [HashAlgorithmName]::SHA256, [RSASignaturePadding]::Pkcs1)
+        $server.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($false, $false, 0, $true))
+        $server.CertificateExtensions.Add([X509KeyUsageExtension]::new([X509KeyUsageFlags]::DigitalSignature, $true))
+        $server.CertificateExtensions.Add([X509SubjectKeyIdentifierExtension]::new($server.PublicKey, $false))
+        $server.CertificateExtensions.Add([X509Extension]::new('2.5.29.35', $aki, $false))
+        $usage = [OidCollection]::new()
+        [void]$usage.Add([Oid]::new('1.3.6.1.5.5.7.3.1'))
+        $server.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($usage, $false))
+        $san = [SubjectAlternativeNameBuilder]::new()
+        $san.AddDnsName($OtsHost)
+        $server.CertificateExtensions.Add($san.Build())
+        $serverCert = $server.Create($root, $now, $now.AddDays(825), (New-MeshSerial))
+        $files['ots-host'] = "$OtsHost`n"
+        $files['ots-server.pem'] = Format-MeshPem 'CERTIFICATE' $serverCert.RawData
+        $files['ots-server.key'] = Export-MeshRadioKey $serverKey
+        if ($BundleHash) { $files['ots-bundle.sha256'] = "$($BundleHash.ToLowerInvariant())`n" }
         return $files
     } finally {
         if ($serverCert) { $serverCert.Dispose() }
@@ -213,7 +213,7 @@ function New-MeshRadioFiles {
 
 function Add-MeshPkiBlock {
     param([string]$Content, [string]$Directory, [Security.SecureString]$Password, [string]$Fragment,
-          [string]$OtsHost, [string]$BundleHash)
+          [string]$OtsHost = 'tak.mesh.local', [string]$BundleHash)
     $anchor = '# >>> MANET MESH PKI <<<' + "`n"
     if ([regex]::Matches($Content, '(?m)^# >>> MANET MESH PKI <<<$').Count -ne 1 -or -not $Content.Contains($anchor)) {
         throw 'The first-boot template has no unique mesh PKI marker.'

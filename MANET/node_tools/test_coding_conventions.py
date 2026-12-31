@@ -264,6 +264,7 @@ DUPLICATE_NAME_ALLOWLIST = {
             'manet_hosts.py',
             'manet_ip_runtime.py',
             'manet_ots_relay.py',
+            'manet_ots_package.py',
             'manet_ots_replica.py',
             'manet_rendezvous.py',
             'manet_static_channels.py',

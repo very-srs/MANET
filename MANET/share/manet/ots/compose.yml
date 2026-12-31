@@ -1,6 +1,6 @@
 name: manet-ots
 x-ots: &ots
-  image: manet-ots:1.8.4-p4
+  image: manet-ots:1.8.4-p5
   network_mode: service:net
   pull_policy: never
   environment:
@@ -37,11 +37,11 @@ services:
   # loopback. The bridge network gives outbound access, for example to an
   # external federation peer through a mesh gateway.
   net:
-    image: manet-ots:1.8.4-p4
+    image: manet-ots:1.8.4-p5
     pull_policy: never
     command: ["sleep", "infinity"]
   relay:
-    image: manet-ots:1.8.4-p4
+    image: manet-ots:1.8.4-p5
     network_mode: service:net
     pull_policy: never
     command: ["python", "/usr/local/share/relay.py"]

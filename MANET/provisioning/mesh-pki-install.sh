@@ -18,14 +18,9 @@ if ! (
     done <<'MANET_PKI_FILES'
 __MANET_PKI_FILES__
 MANET_PKI_FILES
-    pki_files=(mesh-id radio-id root.pem issuer.pem issuer.key)
-    pki_ots_files=(ots-host ots-bundle.sha256 ots-server.pem ots-server.key)
-    for pki_name in "${pki_ots_files[@]}"; do
-        if [ -e "$pki_stage/$pki_name" ]; then
-            pki_files+=("${pki_ots_files[@]}")
-            break
-        fi
-    done
+    pki_files=(mesh-id radio-id root.pem issuer.pem issuer.key ots-host ots-server.pem ots-server.key)
+    # Only a mesh profile with OpenTAKServer names the bundle to install.
+    if [ -e "$pki_stage/ots-bundle.sha256" ]; then pki_files+=(ots-bundle.sha256); fi
     for pki_name in "${pki_files[@]}"; do
         test -s "$pki_stage/$pki_name" || exit 1
     done

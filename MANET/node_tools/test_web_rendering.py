@@ -220,7 +220,7 @@ var fetch = async (url, options) => { sent.push([url, options.method, options.bo
 
     def ots_page(self):
         self.functions(manage.CONFIG_TAB_JS, 'startConfigPolling', 'stopConfigPolling', 'refreshOtsStatus',
-                       'renderOtsHostStatus', 'updateOtsElapsed')
+                       'renderOtsInstall', 'renderOtsHostStatus', 'updateOtsElapsed')
         self.js.evaluate(re.search(r'^const POLL_MS = \d+;', manage.CONFIG_TAB_JS, re.M)[0])
         self.js.evaluate('''
 let now = 1000, timers = {}, statusRequests = 0, marker = false, info;
@@ -254,6 +254,32 @@ function hostText() {
         self.assertEqual(page('marker'), 'true')
         self.assertEqual(page('elements["btn-ots-stop"].disabled'), 'true')
         self.assertEqual(page('stopConfigPolling(); Object.keys(timers).length'), '0')
+
+    def test_ots_install_and_update_are_offered_only_when_they_can_work(self):
+        page = self.ots_page()
+
+        def show(**info):
+            page('info = ' + json.dumps(info) + '; refreshOtsStatus()')
+            button = 'elements["btn-ots-install"]'
+            return (page(button + '.hidden') == 'false' and page(button + '.textContent'),
+                    page('elements["ots-install-note"].textContent'),
+                    page('elements["ots-always-row"].hidden') == 'false')
+        button, note, always = show(installed=False, certified=True)
+        self.assertEqual((button, always), ('Install OpenTAKServer', False))
+        self.assertIn('540 MB', note)
+        button, note, _ = show(installed=False, certified=False)
+        self.assertFalse(button)
+        self.assertIn('Flash it again', note)
+        button, note, _ = show(installed=False, certified=True,
+                               install={'running': True, 'step': 'Downloading', 'percent': 42})
+        self.assertFalse(button)
+        self.assertTrue(note.startswith('Downloading (42%).'))
+        button, note, _ = show(installed=False, certified=True, install={'running': False, 'error': 'No space left'})
+        self.assertEqual((button, note), ('Install OpenTAKServer', 'The last attempt failed. No space left'))
+        self.assertEqual(show(installed=True, state='active', version='1.8.4-p4', update=''), (False, '', True))
+        button, note, always = show(installed=True, state='active', version='1.8.4-p4', update='1.8.5-p1')
+        self.assertEqual((button, always), ('Update OpenTAKServer', True))
+        self.assertIn('Version 1.8.5-p1 is available. This radio has 1.8.4-p4.', note)
 
     def test_ots_failure_and_docker_unavailability_clear_old_progress_details(self):
         page = self.ots_page()

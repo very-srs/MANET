@@ -2407,14 +2407,17 @@ function Build-ProvisioningScript {
     if ($Script:MESH_PROFILE) {
         $content = Add-MeshPkiBlock -Content $content -Directory $Script:MESH_PROFILE `
             -Password $Script:MESH_CA_PASSWORD -Fragment (Join-Path $ScriptDir 'mesh-pki-install.sh') `
-            -OtsHost $Script:OTS_HOST -BundleHash $Script:OTS_BUNDLE_HASH
+            -BundleHash $Script:OTS_BUNDLE_HASH
     }
     return (Add-AdditionalScriptsBlock -Content $content)
 }
 
 function Read-MeshOtsOptions {
     $Script:OTS_HOST = ''
-    if ((Read-Host 'Run OpenTAKServer on this mesh? (y/N)') -notmatch '^y$') { return }
+    if ((Read-Host 'Run OpenTAKServer on this mesh? (y/N)') -notmatch '^y$') {
+        Write-Host "You can install it later from a radio's web admin page."
+        return
+    }
     $Script:OTS_HOST = 'tak.mesh.local'
     Write-Host 'Every radio gets OpenTAKServer, switched off. Start it on one radio later, in its web admin page.'
 }

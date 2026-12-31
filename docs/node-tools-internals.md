@@ -4900,12 +4900,20 @@ never removed by an inverse allowlist. Profile 2 was applied on CM4 after the
 
 ### ATAK connection packages
 
-On a radio flashed with OpenTAKServer enabled, enter a phone's callsign on
+On a mesh that runs OpenTAKServer, enter a phone's callsign on
 the local status page and choose **Generate ATAK package**. The radio signs
 the phone's client certificate with its own intermediate and copies the
 intermediate's validity dates. The client keystore includes the radio
 certificate. The phone's truststore uses the mesh root to verify the TAK
 server.
+
+The package also names OTS as ATAK's update server, at `/api/packages` on port
+8443. ATAK trusts that address through the truststore of the stream to the same
+host and presents the same client certificate. The package leaves out
+`updateServerCaLocation`: ATAK deletes a truststore file after importing it for
+the stream, so a second reference to it finds nothing. It also leaves
+`repoStartupSync` alone. ATAK would otherwise contact the server at each start
+and show an error when it is out of reach or never had a plugin.
 
 ATAK may present only its own certificate. Both node managers fingerprint
 their radio certificate at startup using the first 16 bytes of SHA-256 over
@@ -4937,6 +4945,44 @@ fetcher cannot add new radio IDs when the directory is full. The host
 updates nginx's separate root-plus-issuers bundle
 atomically and sends a graceful reload for Marti on port 8443. The
 federation download remains the mesh root.
+
+### OpenTAKServer installation and updates
+
+`manet_ots_package.py` keeps two sets of files apart. `/usr/local/share/manet/ots`
+holds the Compose and configuration files of the installed MANET release, and
+every tools update replaces them. `/var/lib/manet-ots/package` holds the files
+that belong to the loaded container images, with the digest of their bundle.
+Both service units run from the second one, because a new `compose.yml` names
+images the radio does not have yet. The tag of the `manet-ots` image is the OTS
+version.
+
+`node-update.py` runs `keep` from the unpacked archive before it replaces the
+files, and again afterward. The first run saves the old files on a radio whose
+release had no package directory. The second takes over fixes to the files when
+the OTS version is still the same.
+
+`POST /manage/api/ots/install` starts `manet-ots-install.service`, which runs
+`install.sh`. The installer refuses early when the certificates are missing or
+a move is running. It writes its step to `/run/manet-ots-install/status`, and
+`GET /manage/api/ots` adds the download percentage from the size of the partial
+file. The last line of a failed run stays in `/run/manet-ots-install/error`
+until the next try. A web admin session on that radio is required, as for
+starting the service.
+
+After the images are loaded, `adopt` takes the handover lock, stops the
+services, removes the old containers and replaces the package link in one
+rename. It restarts what was enabled before and then removes the old images. A
+failure before the rename starts the old version again. The installer names the
+radio ready only after this step, so an interrupted run can simply be repeated.
+
+`/var/lib/manet-ots/always-update` exists while **Always Update OpenTAKServer**
+is checked. The updater runs `auto` after each finished update, and also when
+it finds the radio already current, so a failed download gets another try. An
+OTS failure never fails the MANET update.
+
+The peer status names the installed bundle. The host refuses to move the
+service to a copy with another bundle or one that names none, because an older
+OTS version cannot read a database that a newer one has changed.
 
 ### OpenTAKServer start and stop progress
 

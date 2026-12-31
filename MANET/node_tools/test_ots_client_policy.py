@@ -7,6 +7,7 @@ import tempfile
 import types
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import quote_from_bytes
 
 PATCH = Path(__file__).resolve().parents[1] / 'share/manet/ots/0001-mesh-client-certificate-policy.patch'
 
@@ -31,6 +32,7 @@ def load_policy():
     exc.IntegrityError = IntegrityError
     module = types.ModuleType('mesh_client_policy')
     stubs = {'opentakserver': types.ModuleType('opentakserver'), 'opentakserver.extensions': extensions,
+             'flask': types.SimpleNamespace(current_app=None, g=None, request=None),
              'sqlalchemy': types.ModuleType('sqlalchemy'), 'sqlalchemy.exc': exc}
     # Swap in only the stubs. Restoring all of sys.modules would also drop
     # cryptography if this import loaded it first, and a later import would
@@ -100,10 +102,45 @@ class PolicyTests(unittest.TestCase):
         self.store = Store()
         self.app = Mock()
         self.app.security.datastore = self.store
+        self.app.config = {'OTS_SSL_CERT_HEADER': 'X-Ssl-Cert'}
+        self.policy.current_app = self.app
 
     def authorize(self, certificate):
         with patch.object(self.policy, 'current_radio_issuer', return_value=True):
             return self.policy.authorize_mesh_client(self.app, certificate)
+
+    def forwarded(self, certificate):
+        from cryptography.hazmat.primitives.serialization import Encoding
+        encoded = quote_from_bytes(certificate.public_bytes(Encoding.PEM), safe='')
+        self.policy.request = types.SimpleNamespace(headers={'X-Ssl-Cert': encoded})
+        self.policy.g = types.SimpleNamespace()
+        return self.policy.mesh_client_certificate()
+
+    def test_download_without_a_marti_hook_and_reuse_within_one_request(self):
+        client = leaf()
+        with patch.object(self.policy, 'current_radio_issuer', return_value=True) as check:
+            parsed = self.forwarded(client)
+            self.assertEqual(parsed, client)
+            self.assertEqual(self.store.created, ('Red-1', None, ('user',)))
+            self.assertIs(self.policy.mesh_client_certificate(), parsed)
+            check.assert_called_once_with(client)
+            self.store.users['Red-1'].active = False
+            self.assertIsNone(self.forwarded(client))
+
+    def test_forwarded_certificate_must_identify_an_ordinary_eud(self):
+        self.store.users['Lead'] = User('Lead', roles=('administrator',))
+        with patch.object(self.policy, 'current_radio_issuer', return_value=True):
+            self.assertIsNone(self.forwarded(leaf('Lead')))
+            self.assertIsNone(self.forwarded(leaf(units=('MANET Radio',))))
+        self.assertEqual(list(self.store.users), ['Lead'])
+
+    def test_absent_or_malformed_header_is_refused(self):
+        for headers in ({}, {'X-Ssl-Cert': 'bad%0Acertificate'}):
+            with self.subTest(headers=headers):
+                self.policy.request = types.SimpleNamespace(headers=headers)
+                self.policy.g = types.SimpleNamespace()
+                self.assertIsNone(self.policy.mesh_client_certificate())
+                self.assertEqual(self.store.users, {})
 
     def test_a_client_with_a_valid_signature_must_still_have_a_current_issuer(self):
         from cryptography import x509
@@ -124,11 +161,11 @@ class PolicyTests(unittest.TestCase):
             bundle = Path(directory) / 'clients.pem'
             bundle.write_bytes(issuer.public_bytes(Encoding.PEM))
             with patch.dict('os.environ', OTS_MESH_CLIENT_CAPATH=str(Path(directory) / 'issuers')):
-                self.assertIsNotNone(self.policy.authorize_mesh_client(self.app, client))
+                self.assertEqual(self.forwarded(client), client)
                 replacement = bundle.with_suffix('.new')
                 replacement.write_bytes(leaf().public_bytes(Encoding.PEM))
                 replacement.replace(bundle)
-                self.assertIsNone(self.policy.authorize_mesh_client(self.app, client))
+                self.assertIsNone(self.forwarded(client))
 
     def test_a_phone_certificate_becomes_an_ordinary_user_once(self):
         user = self.authorize(leaf('Red-1'))

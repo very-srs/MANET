@@ -185,6 +185,10 @@ with those settings. Each radio downloads it at first boot, about 500 MB. With
 needs a card or eMMC of 16 GB or more. Radios use the shared name
 `tak.mesh.local`. After provisioning, open **Node Config** in the chosen
 radio's web admin page and start OpenTAKServer there.
+
+Without it, the flasher still gives every radio the certificates that
+OpenTAKServer needs. You can install the server later from a radio's web admin
+page.
 [Start the host and move the service](../share/manet/ots/README.md)
 
 ### Stable and development installs
