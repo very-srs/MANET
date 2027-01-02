@@ -121,10 +121,18 @@ def stop_dfs(root=Path('/')):
             safety_write(resume_path, json.dumps(resume))
 
 
-def resume_dfs(root=Path('/')):
-    """Resume only same-boot saved non-DFS configs behind a ready guardian."""
+def resume_dfs(root=Path('/'), guardian=False):
+    """Resume only same-boot saved non-DFS configs behind a ready guardian.
+
+    The guardian itself calls this right after it reported ready, when
+    systemd may not have taken note of that yet. During an update it leaves
+    the mesh to the updater, which resumes it once everything is installed.
+    """
     root = Path(root)
-    safety_command(['systemctl', 'is-active', '--quiet', 'manet-dfs-watch.service'])
+    if guardian and (root / 'var/lib/manet-update/in-progress').exists():
+        return
+    if not guardian:
+        safety_command(['systemctl', 'is-active', '--quiet', 'manet-dfs-watch.service'])
     path = root / 'run/manet-dfs-resume.json'
     resume = safety_read(path)
     boot = (root / 'proc/sys/kernel/random/boot_id').read_text().strip().replace('-', '')

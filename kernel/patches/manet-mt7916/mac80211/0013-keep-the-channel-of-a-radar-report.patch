@@ -1,0 +1,154 @@
+Keep the channel of a radar report across a channel switch
+
+A single detector can be running on the new channel while the driver
+still owns the old context. Let the driver identify its detector channel.
+Save reports on the radio until the worker can cancel a matching radar
+check and report the detection, even if neither context remains.
+
+Keep one pending channel. Before arming on a different channel, report
+any outstanding detection on the channel being left.
+
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -6867,6 +6867,17 @@ void ieee80211_cqm_rssi_notify(struct ieee80211_vif *vif,
+  */
+ void ieee80211_cqm_beacon_loss_notify(struct ieee80211_vif *vif, gfp_t gfp);
+ 
++/**
++ * ieee80211_set_radar_channel - track a single main radar detector
++ * @hw: hardware using emulated channel contexts
++ * @chandef: tuned channel before starting detection, or %NULL on stop
++ *
++ * After the first call, reports with a null context refer only to this
++ * detector. Stopping it does not discard an already received report.
++ */
++void ieee80211_set_radar_channel(struct ieee80211_hw *hw,
++				 const struct cfg80211_chan_def *chandef);
++
+ /**
+  * ieee80211_radar_detected - inform that a radar was detected
+  *
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1514,6 +1514,10 @@ struct ieee80211_local {
+ 	bool wowlan;
+ 
+ 	struct wiphy_work radar_detected_work;
++	spinlock_t radar_lock;
++	bool radar_managed;
++	struct cfg80211_chan_def radar_channel;
++	struct cfg80211_chan_def radar_pending;
+ 
+ 	/* number of RX chains the hardware has */
+ 	u8 rx_chains;
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -1029,6 +1029,7 @@ struct ieee80211_hw *ieee80211_alloc_hw_nm(size_t priv_data_len,
+ 
+ 	INIT_WORK(&local->restart_work, ieee80211_restart_work);
+ 
++	spin_lock_init(&local->radar_lock);
+ 	wiphy_work_init(&local->radar_detected_work,
+ 			ieee80211_dfs_radar_detected_work);
+ 
+diff --git a/net/mac80211/util.c b/net/mac80211/util.c
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -3605,20 +3605,60 @@ void ieee80211_dfs_cac_cancel(struct ieee80211_local *local,
+ 	}
+ }
+ 
++void ieee80211_set_radar_channel(struct ieee80211_hw *hw,
++				 const struct cfg80211_chan_def *chandef)
++{
++	struct ieee80211_local *local = hw_to_local(hw);
++	struct cfg80211_chan_def old = {};
++
++	/* A second retune can beat the worker. Deliver the previous
++	 * channel's report before another detector can use the slot.
++	 */
++	scoped_guard(spinlock_irqsave, &local->radar_lock) {
++		local->radar_managed = true;
++		if (!chandef) {
++			local->radar_channel.chan = NULL;
++			return;
++		}
++
++		if (local->radar_pending.chan &&
++		    !cfg80211_chandef_identical(&local->radar_pending, chandef)) {
++			old = local->radar_pending;
++			local->radar_pending.chan = NULL;
++		}
++		local->radar_channel = *chandef;
++	}
++
++	if (old.chan)
++		cfg80211_radar_event(hw->wiphy, &old, GFP_KERNEL);
++}
++EXPORT_SYMBOL_GPL(ieee80211_set_radar_channel);
++
+ void ieee80211_dfs_radar_detected_work(struct wiphy *wiphy,
+ 				       struct wiphy_work *work)
+ {
+ 	struct ieee80211_local *local =
+ 		container_of(work, struct ieee80211_local, radar_detected_work);
+-	struct cfg80211_chan_def chandef;
++	struct cfg80211_chan_def chandef, pending;
+ 	struct ieee80211_chanctx *ctx, *tmp;
+ 
+ 	lockdep_assert_wiphy(local->hw.wiphy);
+ 
++	scoped_guard(spinlock_irqsave, &local->radar_lock) {
++		pending = local->radar_pending;
++		local->radar_pending.chan = NULL;
++	}
++
+ 	list_for_each_entry_safe(ctx, tmp, &local->chanctx_list, list) {
+ 		if (ctx->replace_state == IEEE80211_CHANCTX_REPLACES_OTHER)
+ 			continue;
+ 
++		if (pending.chan &&
++		    cfg80211_chandef_identical(&pending, &ctx->conf.def)) {
++			ctx->radar_detected = true;
++			pending.chan = NULL;
++		}
++
+ 		if (!ctx->radar_detected)
+ 			continue;
+ 
+@@ -3629,6 +3669,10 @@ void ieee80211_dfs_radar_detected_work(struct wiphy *wiphy,
+ 		ieee80211_dfs_cac_cancel(local, ctx);
+ 		cfg80211_radar_event(local->hw.wiphy, &chandef, GFP_KERNEL);
+ 	}
++
++	/* The context may already be gone, even on a failed switch. */
++	if (pending.chan)
++		cfg80211_radar_event(wiphy, &pending, GFP_KERNEL);
+ }
+ 
+ static void
+@@ -3656,9 +3700,20 @@ void ieee80211_radar_detected(struct ieee80211_hw *hw,
+ 
+ 	trace_api_radar_detected(local);
+ 
++	if (!chanctx_conf) {
++		guard(spinlock_irqsave)(&local->radar_lock);
++
++		if (local->radar_managed) {
++			if (!local->radar_channel.chan)
++				return;
++			local->radar_pending = local->radar_channel;
++			goto queue;
++		}
++	}
++
+ 	ieee80211_iter_chan_contexts_atomic(hw, ieee80211_radar_mark_chan_ctx_iterator,
+ 					    chanctx_conf);
+-
++queue:
+ 	wiphy_work_queue(hw->wiphy, &local->radar_detected_work);
+ }
+ EXPORT_SYMBOL(ieee80211_radar_detected);

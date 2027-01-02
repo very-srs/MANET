@@ -111,7 +111,8 @@ head += block(header, 'static inline bool mt7915_tx_paths_all(') + '\n'
 head += block(header, 'static inline bool mt7915_tx_paths_one_stream(') + '\n'
 head += block(header, 'struct mt7915_peer_power {') + ';\n'
 head += r'''
-struct mt7915_sta {struct {bool sta,sta_disabled;u16 idx;} wcid;struct mt7915_vif*vif;u8 tx_paths;struct {bool on;} streams;struct ewma_avg_signal path_signal;unsigned long path_signal_jiffies;u16 path_signal_fc,path_signal_index;bool path_signal_by_index;struct mt7915_peer_power power;};
+struct mt7915_streams {bool on; s8 gaps[4]; u8 next_gap, n_gaps;};
+struct mt7915_sta {struct {bool sta,sta_disabled;u16 idx;} wcid;struct mt7915_vif*vif;u8 tx_paths;struct mt7915_streams streams;struct ewma_avg_signal path_signal;unsigned long path_signal_jiffies;u16 path_signal_fc,path_signal_index;bool path_signal_by_index;struct mt7915_peer_power power;};
 struct ieee80211_sta {u8 addr[6];struct {u8 rx_nss,bandwidth;struct {bool has_he;} he_cap;struct {int type,power;} txpwr;} deflink;struct mt7915_sta drv_priv[1];};
 struct mt76_phy {u8 antenna_mask;u16 chainmask;int txpower_cur;void*hw;struct {u16 center_freq1;} chandef;};
 struct mt7915_dev {bool peer_spe;struct {int sta_poll_lock,mutex;void*dev;} mt76;};

@@ -54,3 +54,12 @@
 0054-send-beacons-again-after-a-channel-switch.patch
 0055-calibrate-the-transmitter-for-10-mhz.patch
 0056-more-power-for-slow-rates-at-10-mhz.patch
+0057-steer-two-streams.patch
+0058-ask-again-for-a-steering-profile.patch
+0059-score-the-transmit-modes.patch
+0060-bound-the-search-for-a-method.patch
+0061-test-on-upkeep-frames.patch
+0062-use-a-legacy-rate-for-injected-frames.patch
+0063-revoke-the-main-detector-again-before-reset.patch
+0064-identify-the-channel-of-the-main-radar-detector.patch
+0065-lower-the-power-less-and-later-when-hot.patch

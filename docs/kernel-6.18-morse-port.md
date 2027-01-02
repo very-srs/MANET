@@ -23,9 +23,9 @@ Companion documents:
 
 | Target | SoC | Kernel tree | Kernel version | Morse bus | Module |
 |--------|-----|-------------|----------------|-----------|--------|
-| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r10 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
+| CM4 | BCM2711 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet-r12 | SPI (spi0) | mm6108, FGH100M-AA-MD (Molex) |
 | RPi5 | BCM2712 | `linux-rpi-6.18` (RPi fork) | 6.18.57-manet | SPI | mm6108 |
-| Rock 3A | RK3568 | `linux-6.18` (stable) | 6.18.57-manet-r3 | USB (M.2 E-key) | MM8108B2, Gateworks GW16167 |
+| Rock 3A | RK3568 | `linux-6.18` (stable) | 6.18.57-manet-r4 | USB (M.2 E-key) | MM8108B2, Gateworks GW16167 |
 
 Driver: **morse_driver 1.16.4**, built from the **Gateworks fork**
 (`https://github.com/Gateworks/morse_driver.git`, branch `1.16.4-gateworks`),
@@ -445,8 +445,8 @@ rollback. A fixed 150 Mbit/s UDP load and TCP on the same path ran the
 same capped and uncapped. No throughput gain appeared at these distances.
 ### 4.9 MT7916 long range mesh modes
 
-Patches 0019 to 0056 in `kernel/patches/manet-mt7916/mt76/series`, with
-mac80211 patches 0002 to 0012, give weak mesh links more reach. They need the
+Patches 0019 to 0065 in `kernel/patches/manet-mt7916/mt76/series`, with
+mac80211 patches 0002 to 0013, give weak mesh links more reach. They need the
 MANET WM, and every radio of a mesh needs the same band width.
 
 - **10 MHz on 2.4 GHz** (0030, 0046, 0048, 0052, 0055). The firmware tunes to 10 MHz
@@ -468,20 +468,38 @@ MANET WM, and every radio of a mesh needs the same band width.
   through the firmware's own table of offsets per rate. Beacons and
   acknowledgments gain too. A rate never exceeds the power that is set, and
   20 MHz keeps the factory values. debugfs `mt76/txpower_sku` shows the result.
-- **Transmit mode per peer** (0025 to 0027, 0032, 0033, 0038, 0042, 0050). Each
-  mesh peer gets two streams, one stream with both antennas in step, or one
-  steered stream, whichever reaches the higher rate. `mt76/tx_align` and
-  `mt76/peer_tx_paths` show the choice.
+- **Transmit power by temperature** (0065). Once a second the firmware picks one
+  of 15 power steps, half a dB apart, by the temperature of the card. It takes
+  the temperature of each step from the EEPROM. The AW7916-AED has only the
+  calibration temperature there, so all steps started at the same temperature:
+  2.4 GHz fell by 7 dB at once, at 65 to 103 C depending on the card, and
+  5 GHz always sent 3.5 dB below its calibrated power. 0065 fills in the
+  temperatures in the firmware's copy of the EEPROM each time the firmware has
+  loaded it: constant power up to 80 C, then half a dB less per 2 C, at most
+  3 dB. A card with its own values keeps them. On a CM4 with one band at full
+  load the level at the receiver stayed constant. With both bands at full load
+  it fell by 2 to 3 dB, and the 90 C duty limit held the card at 86 to 88 C.
+- **Transmit mode per peer** (0025 to 0027, 0032, 0033, 0038, 0042, 0050, 0057
+  to 0061). Each mesh peer gets two streams, plain or steered, one stream with
+  both antennas in step, or one steered stream, whichever carries more. The
+  driver keeps a score for each mode and peer. On a quiet link three of four
+  unicast ELP probes of batman-adv carry a test of one mode, about three a
+  second for each peer, and traffic itself is not touched. Under load short
+  trials compare the modes. After 30 s of silence, or when the signal or the
+  difference between the antennas changes, it looks again. `mt76/tx_align` and
+  `mt76/peer_tx_paths` show the choice and the scores.
 - **Extended range** (0045). At 10 MHz a peer that no longer hears ordinary
   frames gets the HE extended range format with every bit sent twice.
 - **Group frames** (0041, mac80211 0008). With few peers, broadcast and
   multicast frames go to each peer in its own mode, acknowledged.
 - **Resets** (0020 to 0023, 0036, 0039, 0040, 0043, 0044, 0049). Peers, rates,
   packet numbers, and queues survive a full reset of the card.
-- **Radar** (0029, 0034, 0035, 0037, mac80211 0002 to 0007 and 0009). The main detector
-  starts for a foreground check, a failed start fails the check, a restart
-  begins it again, no scan leaves a radar channel, and neighbors are told
-  when radar is the reason for a move.
+- **Radar** (0029, 0034, 0035, 0037, 0063, 0064, mac80211 0002 to 0007, 0009, and
+  0013). The main detector starts for a foreground check, a failed start fails
+  the check, a restart begins it again, no scan leaves a radar channel, and
+  neighbors are told when radar is the reason for a move. A report belongs to
+  the channel its detector was tuned to, so one that arrives during a channel
+  switch is kept, and a reset during a switch takes back the clearance.
 - **Hotspot beside the mesh** (0051). A `manetap` access point and the mesh
   share the 5 GHz band on one channel. 0053 locks the station table window.
   mac80211 0010 keeps both quiet until the last one that announced a move

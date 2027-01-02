@@ -194,6 +194,7 @@ class RadarEventTests(unittest.TestCase):
                     patch.object(runtime, 'Runtime', return_value=runner), \
                     patch.object(runtime, 'wake_daemon'), \
                     patch.object(runtime.dfs_safety, 'stop_dfs'), \
+                    patch.object(runtime.dfs_safety, 'resume_dfs'), \
                     patch.object(runtime, 'deliver_background_radar', side_effect=lambda *a: calls.append('deliver')), \
                     patch.object(runtime.time, 'sleep', side_effect=AssertionError('polling')):
                 with self.assertRaises(End):
@@ -349,10 +350,13 @@ class SupersededRadarLatchTests(unittest.TestCase):
                 patch.object(dfs, 'hold_snapshot', return_value=raw), \
                 patch.object(runtime, 'Runtime', return_value=runner), \
                 patch.object(runtime, 'boot_time', return_value=10), \
-                patch.object(runtime.dfs_safety, 'notify_ready'), \
+                patch.object(runtime.dfs_safety, 'notify_ready') as ready, \
+                patch.object(runtime.dfs_safety, 'resume_dfs',
+                             side_effect=lambda **k: ready.assert_called_once_with()) as resume, \
                 patch.object(runtime.dfs_safety, 'stop_dfs') as stop:
             with self.assertRaises(End):
                 runtime.watch_background_radar(Path(tmp) / 'phy2/background_hold')
+        resume.assert_called_once_with(guardian=True)
         runner.fence_unowned_radar.assert_not_called()
         stop.assert_not_called()
 

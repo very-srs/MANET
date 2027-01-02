@@ -265,6 +265,22 @@ class GuardianHandoffTests(unittest.TestCase):
         self.assertLess(self.calls.index(check), self.calls.index(
             ['systemctl', 'start', 'wpa_supplicant@mesh5.service']))
 
+    def test_restarted_guardian_resumes_the_mesh_itself(self):
+        # Its own readiness is not visible in systemd at this moment.
+        self.contract()
+        self.safety.stop_dfs(self.root)
+        self.calls.clear()
+        # The updater resumes it after the installation.
+        update = self.root / 'var/lib/manet-update/in-progress'
+        update.parent.mkdir(parents=True)
+        update.touch()
+        self.safety.resume_dfs(self.root, guardian=True)
+        self.assertEqual(self.calls, [])
+        update.unlink()
+        self.safety.resume_dfs(self.root, guardian=True)
+        self.assertEqual(self.calls, [['systemctl', 'start', 'wpa_supplicant@mesh5.service']])
+        self.assertFalse((self.root / 'run/manet-dfs-resume.json').exists())
+
     def test_static_bss_keeps_native_protection_during_guardian_handoff(self):
         self.contract()
         def static(args):

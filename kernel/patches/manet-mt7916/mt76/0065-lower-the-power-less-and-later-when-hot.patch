@@ -1,0 +1,259 @@
+Lower the transmit power less and later when hot
+
+The firmware lowers the transmit power by temperature with a table of 15 rows,
+half a dB apart. It takes the temperature of each row from the EEPROM. Some
+cards have only the calibration temperature there. Then all rows start at the
+same temperature, and 2.4 GHz falls by 7 dB at once, at 65 to 103 C depending
+on the card. A card near this point jumps up and down each second. 5 GHz has
+no calibration temperature on these cards and sends 3.5 dB below the
+calibrated power at all times.
+
+Give the rows temperatures of their own: the same power up to 80 C, then half
+a dB less for each 2 C, at most 3 dB. The limit of the transmit time at 90 C
+stays. On 5 GHz this gives the calibrated power. A card whose maker filled in
+the table keeps it, and so does one whose EEPROM cannot be read. The three
+blocks go to the firmware's copy of the EEPROM after it has loaded it, also
+after a full reset. The eFuse itself is not written.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/Makefile
+@@ -4,7 +4,7 @@
+ 
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+ 	     debugfs.o bgscan.o tmr.o mmio.o tmr_trace.o power.o align.o \
+-	     streams.o half.o reach.o
++	     streams.o half.o reach.o heat.o
+ 
+ CFLAGS_tmr_trace.o := -I$(src)
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -886,6 +886,7 @@
+ void mt7915_align_tick(struct mt7915_phy *phy);
+ void mt7915_half_init(struct mt7915_phy *phy);
+ void mt7915_half_tune(struct mt7915_phy *phy);
++void mt7915_heat_init(struct mt7915_dev *dev);
+ int mt7915_half_start(struct mt7915_phy *phy);
+ int mt7915_half_lift(struct mt7915_phy *phy);
+ int mt7915_half_unlift(struct mt7915_phy *phy);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -3513,11 +3513,18 @@
+ 		.format = EE_FORMAT_WHOLE,
+ 	};
+ 
++	int ret;
++
+ 	if (dev->flash_mode)
+-		return mt7915_mcu_set_eeprom_flash(dev);
++		ret = mt7915_mcu_set_eeprom_flash(dev);
++	else
++		ret = mt76_mcu_send_msg(&dev->mt76,
++					MCU_EXT_CMD(EFUSE_BUFFER_MODE),
++					&req, sizeof(req), true);
++	if (!ret)
++		mt7915_heat_init(dev);
+ 
+-	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(EFUSE_BUFFER_MODE),
+-				 &req, sizeof(req), true);
++	return ret;
+ }
+ 
+ int mt7915_mcu_get_eeprom(struct mt7915_dev *dev, u32 offset, u8 *read_buf)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/heat.c b/drivers/net/wireless/mediatek/mt76/mt7915/heat.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/heat.c
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: ISC
++/* Transmit power against card temperature.
++ *
++ * Once a second the firmware picks one of 15 rows by the temperature sensor,
++ * from +3.5 dB in the first to -3.5 dB in the last, in steps of half a dB. It
++ * builds the rows at each channel switch from the EEPROM: one distance from
++ * the calibration temperature per row. If the maker left all of them at 0,
++ * every row starts at the same temperature and the power falls by 7 dB at
++ * once, on some cards at 65 C. Without a calibration temperature, as on
++ * 5 GHz, the last row applies at all times.
++ *
++ * Fill the rows in the firmware's copy of the EEPROM: constant power up to
++ * HEAT_START, then half a dB less per sensor unit, at most 3 dB. The first row
++ * stays the highest one on 2.4 GHz. 5 GHz gets the calibrated power.
++ */
++#include "mt7915.h"
++#include "mcu.h"
++
++#define HEAT_START		80	/* C */
++#define HEAT_STEPS		6
++#define HEAT_NEVER		125	/* sensor value */
++
++#define HEAT_ROWS		0x540	/* three blocks */
++#define HEAT_ROWS_2G		(0x541 - HEAT_ROWS)
++#define HEAT_ROWS_5G		(0x552 - HEAT_ROWS)
++#define HEAT_ROWS_LEN		17
++#define HEAT_ROWS_REF		9	/* calibration temperature, row 7 */
++#define HEAT_ROWS_HOT		10	/* rows 8 to 14 */
++
++/* A band with a power detector in use reads the rows the other way round */
++#define HEAT_MODE		0x197
++#define HEAT_MODE_2G		BIT(3)
++#define HEAT_MODE_5G		BIT(5)
++
++/* Sensor: C = (value - offset) * slope / 100 + base. The slope is 182, 189 or
++ * 210, depending on the RF chip. The highest one is safe for all: the others
++ * start a few degrees earlier.
++ */
++#define HEAT_SLOPE_TRIM		0x9a7
++#define HEAT_OFFSET		0x9a8
++#define HEAT_BASE_TRIM		0x9a9
++#define HEAT_SLOPE_DEFAULT	210
++#define HEAT_OFFSET_DEFAULT	54
++#define HEAT_BASE_DEFAULT	28
++
++/* The firmware puts the block into its copy of the EEPROM. The eFuse is not
++ * written: the command stays a query.
++ */
++#define HEAT_COPY_ONLY		7
++
++static int mt7915_heat_block(struct mt7915_dev *dev, u32 addr, u8 *data,
++			     bool store)
++{
++	struct mt7915_mcu_eeprom_info req = {
++		.addr = cpu_to_le32(addr),
++		.valid = cpu_to_le32(store ? HEAT_COPY_ONLY : 0),
++	};
++	struct mt7915_mcu_eeprom_info *res;
++	struct sk_buff *skb;
++	int ret;
++
++	if (store)
++		memcpy(req.data, data, sizeof(req.data));
++
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_QUERY(EFUSE_ACCESS),
++					&req, sizeof(req), true, &skb);
++	if (ret)
++		return ret;
++
++	res = (struct mt7915_mcu_eeprom_info *)skb->data;
++	if (skb->len < sizeof(*res) || le32_to_cpu(res->addr) != addr ||
++	    !res->valid)
++		ret = -EIO;
++	else if (!store)
++		memcpy(data, res->data, sizeof(res->data));
++	dev_kfree_skb(skb);
++
++	return ret;
++}
++
++/* What the firmware works with: the image the driver sent, or the eFuse */
++static int mt7915_heat_read(struct mt7915_dev *dev, u32 addr, u8 *data)
++{
++	if (!dev->flash_mode)
++		return mt7915_heat_block(dev, addr, data, false);
++
++	memcpy(data, dev->mt76.eeprom.data + addr, 16);
++
++	return 0;
++}
++
++/* Sign and value of a trim, 0 if the maker set none */
++static int mt7915_heat_trim(u8 val, u8 sign)
++{
++	int diff = val & (sign - 1);
++
++	if (!(val & BIT(7)))
++		return 0;
++
++	return val & sign ? -diff : diff;
++}
++
++/* Sensor value at HEAT_START, or 0 */
++static int mt7915_heat_start(const u8 *trim)
++{
++	int slope = HEAT_SLOPE_DEFAULT +
++		    mt7915_heat_trim(trim[HEAT_SLOPE_TRIM % 16], BIT(4));
++	int base = HEAT_BASE_DEFAULT +
++		   mt7915_heat_trim(trim[HEAT_BASE_TRIM % 16], BIT(6));
++	int offset = HEAT_OFFSET_DEFAULT, start;
++
++	if (trim[HEAT_OFFSET % 16] & BIT(7))
++		offset = trim[HEAT_OFFSET % 16] & GENMASK(6, 0);
++	if (base < 0)
++		return 0;
++
++	start = offset + (HEAT_START - base) * 100 / slope;
++
++	return start > 0 && start + HEAT_STEPS < HEAT_NEVER ? start : 0;
++}
++
++/* Row 7 is the calibration temperature itself, no distance */
++static bool mt7915_heat_empty(const u8 *rows)
++{
++	return !memchr_inv(rows, 0, HEAT_ROWS_REF) &&
++	       !memchr_inv(rows + HEAT_ROWS_HOT, 0,
++			   HEAT_ROWS_LEN - HEAT_ROWS_HOT);
++}
++
++static bool mt7915_heat_rows(u8 *ee, u8 mode, int start)
++{
++	u8 *rows = ee + HEAT_ROWS_2G;
++	bool changed = false;
++	int i;
++
++	/* Rows 0 to 5 end at these values, row 6 stays */
++	if (!(mode & HEAT_MODE_2G) && mt7915_heat_empty(rows)) {
++		for (i = 0; i < HEAT_STEPS; i++)
++			rows[i] = start + i - HEAT_NEVER;
++		rows[HEAT_ROWS_REF] = HEAT_NEVER;
++		changed = true;
++	}
++
++	/* Row 7 at any temperature, rows 8 to 13 begin after these values */
++	rows = ee + HEAT_ROWS_5G;
++	if (!(mode & HEAT_MODE_5G) && mt7915_heat_empty(rows)) {
++		rows[HEAT_ROWS_REF] = 0;
++		for (i = 0; i < HEAT_STEPS; i++)
++			rows[HEAT_ROWS_HOT + i] = start + i + 1;
++		rows[HEAT_ROWS_HOT + HEAT_STEPS] = HEAT_NEVER;
++		changed = true;
++	}
++
++	return changed;
++}
++
++/* After each load of the EEPROM. This goes through the firmware,
++ * because a write into its memory would miss the lines still in its cache. If a
++ * block cannot be read, the factory's rows stay.
++ */
++void mt7915_heat_init(struct mt7915_dev *dev)
++{
++	u8 rows[48], trim[16], mode[16];
++	int i, ret, start;
++
++	BUILD_BUG_ON(HEAT_ROWS_5G + HEAT_ROWS_LEN > sizeof(rows));
++
++	if (!dev->half_wm_compatible)
++		return;
++
++	ret = mt7915_heat_read(dev, round_down(HEAT_MODE, 16), mode);
++	if (!ret)
++		ret = mt7915_heat_read(dev, round_down(HEAT_OFFSET, 16), trim);
++	for (i = 0; !ret && i < sizeof(rows); i += 16)
++		ret = mt7915_heat_read(dev, HEAT_ROWS + i, rows + i);
++	if (ret)
++		goto out;
++
++	start = mt7915_heat_start(trim);
++	if (!start || !mt7915_heat_rows(rows, mode[HEAT_MODE % 16], start))
++		return;
++
++	for (i = 0; !ret && i < sizeof(rows); i += 16)
++		ret = mt7915_heat_block(dev, HEAT_ROWS + i, rows + i, true);
++out:
++	if (ret)
++		dev_warn(dev->mt76.dev, "power by temperature not set: %d\n",
++			 ret);
++}

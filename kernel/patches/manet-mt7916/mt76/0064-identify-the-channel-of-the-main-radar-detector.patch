@@ -1,0 +1,80 @@
+Identify the channel of the main radar detector
+
+The channel in the driver changes before the radio tunes. The channel
+context changes after the radar detector starts. Use neither transition
+to date a report. Keep the previous detector's channel through its stop
+reply and give the next detector its channel before it can report.
+
+Clear the association on a failed start or firmware reset. If the old
+detector did not stop, require a successful stop before starting another.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -1901,9 +1901,12 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 	/* The new firmware runs neither radar detector. Without this, the
+ 	 * replay on the same channel finds the old state and starts none.
+ 	 */
++	ieee80211_set_radar_channel(mt76_hw(dev), NULL);
+ 	dev->mphy.dfs_state = MT_DFS_STATE_UNKNOWN;
+-	if (ext_phy)
++	if (ext_phy) {
++		ieee80211_set_radar_channel(ext_phy->hw, NULL);
+ 		ext_phy->dfs_state = MT_DFS_STATE_UNKNOWN;
++	}
+ 	WRITE_ONCE(dev->rdd2_phy, NULL);
+ 
+ 	mt7915_dma_reset(dev, true);
+@@ -2893,8 +2896,10 @@ static void mt7915_dfs_stop_radar_detector(struct mt7915_phy *phy)
+ 	if (rdd_idx < 0)
+ 		return;
+ 
+-	if (!mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_STOP, rdd_idx, 0, 0))
++	if (!mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_STOP, rdd_idx, 0, 0)) {
++		ieee80211_set_radar_channel(phy->mt76->hw, NULL);
+ 		dev->half_rdd_mask &= ~BIT(rdd_idx);
++	}
+ }
+ 
+ static int mt7915_dfs_start_rdd(struct mt7915_dev *dev, int rdd_idx)
+@@ -2937,6 +2942,12 @@ static int mt7915_dfs_start_radar_detector(struct mt7915_phy *phy)
+ 	if (rdd_idx < 0)
+ 		return -EINVAL;
+ 
++	/* Never give a detector that failed to stop a new identity. */
++	if (dev->half_rdd_mask & BIT(rdd_idx)) {
++		phy->mt76->dfs_state = MT_DFS_STATE_UNKNOWN;
++		return -EIO;
++	}
++
+ 	/* Radar detection has priority over half clock on its own band,
+ 	 * including starts from the regulatory notifier. Keep the exclusion
+ 	 * on error.
+@@ -2944,16 +2955,19 @@ static int mt7915_dfs_start_radar_detector(struct mt7915_phy *phy)
+ 	mt7915_half_stop(phy);
+ 	dev->half_rdd_mask |= BIT(rdd_idx);
+ 
+-	/* start CAC */
++	/* The tune has completed. Reports can precede the start replies
++	 * and the replacement of the old channel context.
++	 */
++	ieee80211_set_radar_channel(phy->mt76->hw, &phy->mt76->chandef);
+ 	err = mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_CAC_START, rdd_idx, 0, 0);
+-	if (err < 0)
+-		return err;
+-
+-	err = mt7915_dfs_start_rdd(dev, rdd_idx);
+-	if (err < 0)
+-		return err;
++	if (!err)
++		err = mt7915_dfs_start_rdd(dev, rdd_idx);
++	if (err < 0) {
++		ieee80211_set_radar_channel(phy->mt76->hw, NULL);
++		phy->mt76->dfs_state = MT_DFS_STATE_UNKNOWN;
++	}
+ 
+-	return 0;
++	return err;
+ }
+ 
+ static int

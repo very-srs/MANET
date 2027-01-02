@@ -2404,10 +2404,19 @@ fenced. After resuming, the updater restarts a HaLow supplicant whose
 interface is down, which repairs radios updated from a release that fenced
 HaLow. It then stops the guardian before replacing any modules.
 The new guardian must start and report ready before fallback supplicants resume
-and before update completion. A failed installer retains stopped DFS radios
+and before update completion. The guardian also resumes them itself right after
+it reports ready, so a crash or a manual restart on a radar channel does not
+leave 5 GHz off. While an update is in progress it leaves that to the updater.
+A failed installer retains stopped DFS radios
 and old version markers. The helper does not need admin, ACS, or config imports,
 so a partially replaced Python runtime cannot disable the handoff. Hardware
 acceptance must still verify RF stop latency and secured peer restoration.
+
+A radio can arrive on a radar channel without a working main detector, when
+radar or a card reset hits in the middle of the move. The kernel then keeps it
+silent. `abandon_dfs()` reports this like radar, so the whole mesh takes the
+agreed fallback instead of leaving one radio mute. A card that does not answer
+during its reset leaves the exit pending for the next pass.
 
 The independent watcher issues `iw ... switch ... beacons 3 block-tx` before
 persistence or Alfred I/O. It never waits for the agreement lock. A pending

@@ -1,0 +1,422 @@
+Bound the search for a method
+
+Give one stream and two streams each a rest after a costly trial.
+Keep the old score through a short drop to the lowest rates. After a
+move or a long silence, look again, starting with a method that won
+at much the same signal and difference between antennas.
+
+Use one retry timer for failed changes and back off to half a minute.
+Count a lost steering profile as a refusal too. Forget the refusals
+after ten minutes.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -326,6 +326,21 @@
+ 		    time_after(now, last + MT7915_TX_PATHS_SAMPLE_AGE))
+ 			ewma_avg_signal_init(&msta->path_signal);
+ 		ewma_avg_signal_add(&msta->path_signal, -signal);
++		if (msta->streams.on && (status->chains & 3) == 3) {
++			struct mt7915_streams *s = &msta->streams;
++			int a = status->chain_signal[0], b = status->chain_signal[1];
++
++			if (!last || time_after(now, last + HZ))
++				s->next_gap = s->n_gaps = 0;
++			if (a >= 0 || a <= -128 || b >= 0 || b <= -128) {
++				s->next_gap = s->n_gaps = 0;
++			} else {
++				s->gaps[s->next_gap++] = a - b;
++				s->next_gap %= ARRAY_SIZE(s->gaps);
++				if (s->n_gaps < ARRAY_SIZE(s->gaps))
++					s->n_gaps++;
++			}
++		}
+ 		WRITE_ONCE(msta->path_signal_jiffies, now);
+ 		msta->path_signal_fc = fc;
+ 		msta->path_signal_index = index;
+@@ -2591,8 +2606,12 @@
+ 	want = mt7915_tx_paths_one_stream(mode) && !joint ?
+ 		MT7915_TX_PATHS_FULL : mode;
+ 
+-	/* an incomplete transaction, or a one-stream peer, needs no new sample */
+-	if (READ_ONCE(msta->tx_paths_failed) || want != mode)
++	/* One retry clock, even with automatic stream selection off. */
++	if (msta->tx_paths_failed) {
++		scan->phy->streams_active = true;
++		return;
++	}
++	if (want != mode)
+ 		goto queue;
+ 
+ 	if (!scan->choose || joint || mode == MT7915_TX_PATHS_STEER2)
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1682,8 +1682,8 @@
+ 	mt7915_align_invalidate(msta->vif->phy);
+ 	mt7915_power_invalidate(dev, sta);
+ 	if (msta->can_steer && msta->tx_paths == MT7915_TX_PATHS_STEER2)
+-		ret = dev->peer_spe ? mt7915_mcu_steer_two(dev, msta) :
+-				      -EOPNOTSUPP;
++		ret = dev->peer_spe && sta->deflink.rx_nss > 1 ?
++		      mt7915_mcu_steer_two(dev, msta) : -EOPNOTSUPP;
+ 	/* first, so that no failure below leaves the wrong peer steered */
+ 	if (msta->can_steer)
+ 		mt7915_mcu_set_steer(dev, msta, !ret);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -233,6 +233,9 @@
+ 	u32 retry;
+ 	u16 rate;
+ 	u16 wait;
++	u16 won; /* last win and the return path then */
++	u8 signal;
++	s8 gap;
+ };
+ 
+ /* Under dev->mt76.sta_poll_lock. */
+@@ -257,6 +260,14 @@
+ 	u16 sum, previous, rate, mean;
+ 	u16 other, hold;
+ 	u16 rising;
++	u16 one_wait;
++	u8 low;
++	u8 signal;
++	s8 gap;
++	bool revisit;
++	s8 gaps[4]; /* recent difference between receive chains */
++	u8 next_gap, n_gaps;
++	unsigned long moved;
+ 	struct mt7915_stream_score score[4];
+ };
+ 
+@@ -293,6 +304,7 @@
+ 	bool steer_missing; /* asked for a profile and got none */
+ 	u8 steer_tries;
+ 	u8 steer_refused; /* steered modes that could not be set */
++	unsigned long steer_refused_at;
+ 	u8 tx_paths_applied; /* mode the rate records were built for */
+ 	unsigned long steer_retry_at;
+ 
+@@ -319,6 +331,7 @@
+ 	struct mt7915_streams streams;
+ 	struct mt7915_reach reach;
+ 	bool streams_reset; /* external rate change, under device mutex */
++	u8 streams_backoff;
+ 	bool streams_retry; /* automatic path transaction still owed */
+ 	unsigned long streams_retry_at;
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/streams.c b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+@@ -14,6 +14,7 @@
+ #define STREAMS_FRESH		(HZ / 2)
+ #define STREAMS_STEER_TRIES	6
+ #define STREAMS_REFUSED		3
++#define STREAMS_FORGET		(600 * HZ)
+ 
+ /* Bits per tone and stream of MCS 0 to 11, times 12 */
+ static const u8 mt7915_streams_bits[] = {
+@@ -37,6 +38,7 @@
+ 	s->rate = 0;
+ 	s->previous = 0;
+ 	s->mean = 0;
++	s->low = 0;
+ 	s->restart = s->clock;
+ }
+ 
+@@ -49,6 +51,7 @@
+ 	memset_startat(s, 0, two);
+ 	s->last = jiffies - HZ;
+ 	msta->streams_reset = false;
++	msta->streams_backoff = 0;
+ 	msta->streams_retry = false;
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+@@ -67,14 +70,24 @@
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+ 
+-static void mt7915_streams_sample(struct mt7915_streams *s, u32 bits)
++static void mt7915_streams_wake(struct mt7915_streams *s);
++static struct mt7915_stream_score *
++mt7915_streams_score(struct mt7915_streams *s, u8 mode);
++
++static void mt7915_streams_sample(struct mt7915_streams *s, u32 bits, u8 mcs)
+ {
+ 	unsigned long now = jiffies;
++	u32 ref;
+ 
+ 	if (time_before(now, s->last + HZ / STREAMS_HZ))
+ 		return;
+ 
+-	/* Never skip more than five in a row, even on isolated frames. */
++	if (!s->trial && time_after_eq(now, s->last + 30 * HZ)) {
++		mt7915_streams_clear(s);
++		mt7915_streams_wake(s);
++		s->revisit = true;
++	}
++	/* Skip at most five rising samples after a pause. */
+ 	if (time_after(now, s->last + STREAMS_FRESH) && !s->skip) {
+ 		s->skip = 6;
+ 		s->rising = 0;
+@@ -83,6 +96,8 @@
+ 	s->clock++;
+ 	if (s->rest)
+ 		s->rest--;
++	if (s->one_wait)
++		s->one_wait--;
+ 	if (s->two_wait)
+ 		s->two_wait--;
+ 	if (s->skip)
+@@ -92,7 +107,19 @@
+ 		return;
+ 	}
+ 
++	/* Keep the reference through a two-second drop to MCS 0 or 1. At
++	 * the edge of the range these are ordinary rates. Count the first
++	 * flat MCS 1 on a climb after a pause.
++	 */
++	ref = s->mean ?: mt7915_streams_score(s, s->mode)->rate;
++	if (!s->trial && mcs <= 1 && (!ref || bits * 4 <= ref) &&
++	    (!s->skip || !mcs || s->low))
++		s->low = min_t(int, s->low + 1, 2 * STREAMS_HZ + 1);
++	else
++		s->low = 0;
+ 	s->skip = 0;
++	if (s->low && s->low <= 2 * STREAMS_HZ)
++		return;
+ 	s->sum += bits;
+ 	s->samples++;
+ 	if (s->samples % STREAMS_BLOCK)
+@@ -152,7 +179,7 @@
+ 	if (s->on && cookie == msta->power.generation &&
+ 	    !(READ_ONCE(msta->tx_paths) == MT7915_TX_PATHS_JOINT &&
+ 	      READ_ONCE(msta->vif->phy->align.apart)))
+-		mt7915_streams_sample(s, bits);
++		mt7915_streams_sample(s, bits, mcs);
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+ 
+@@ -171,6 +198,7 @@
+ 	for (i = 0; i < ARRAY_SIZE(s->score); i++)
+ 		s->score[i].wait = 0;
+ 	s->two_wait = 0;
++	s->one_wait = 0;
+ 	s->rest = 0;
+ 	s->hold = 0;
+ }
+@@ -194,6 +222,8 @@
+ 		if (m == mode || (mt7915_tx_paths_steered(m) && !steer))
+ 			continue;
+ 		if (mt7915_tx_paths_all(m)) {
++			if (!mt7915_tx_paths_all(mode) && s->one_wait)
++				continue;
+ 			/* One tops out at 100. */
+ 			if (s->mean >= (cheap ? STREAMS_HIGH : 100 * 16))
+ 				continue;
+@@ -211,6 +241,12 @@
+ 		value = p->rate + min_t(u32, age, 4096) * 4;
+ 		if (!p->rate && !p->wait)
+ 			value = BIT(15) + cheap;
++		/* On returning to the same spot, try its best score first. */
++		if (s->revisit && p->won && p->signal && s->signal &&
++		    abs(p->signal - s->signal) <= 3 && abs(p->gap - s->gap) <= 4)
++			value = BIT(17) + p->won;
++		else if (s->revisit && cheap)
++			value += BIT(16);
+ 		if (value > best) {
+ 			best = value;
+ 			want = m;
+@@ -259,6 +295,9 @@
+ 		p->at = s->clock;
+ 	}
+ 	if (valid && mt7915_streams_better(mode, s->rate, s->from, s->other)) {
++		p->won = s->rate;
++		p->signal = s->signal;
++		p->gap = s->gap;
+ 		p->wait = 0;
+ 		s->changes++;
+ 		s->mean = s->rate;
+@@ -283,6 +322,14 @@
+ 		else if (s->other >= STREAMS_HIGH && p->wait == 2 * STREAMS_HZ)
+ 			s->rest = 4 * STREAMS_HZ;
+ 	}
++	if (mt7915_tx_paths_all(mode) && !mt7915_tx_paths_all(s->from))
++		s->one_wait = STREAMS_REST;
++	if (valid) {
++		p = mt7915_streams_score(s, s->from);
++		p->won = s->other;
++		p->signal = s->signal;
++		p->gap = s->gap;
++	}
+ 	s->other = valid ? s->rate : 0;
+ 	return s->from;
+ }
+@@ -305,7 +352,8 @@
+ 		return mt7915_streams_finish(s, mode, valid);
+ 	}
+ 
+-	if (!fresh || busy || !mt7915_streams_settled(s, p->rate))
++	if (!fresh || busy || (s->low && s->low <= 2 * STREAMS_HZ) ||
++	    !mt7915_streams_settled(s, p->rate))
+ 		return mode;
+ 	/* Follow a sustained fall without waiting for the mean. */
+ 	if (!s->mean || s->rate == s->previous ||
+@@ -316,6 +364,10 @@
+ 	    s->mean * 3 <= p->rate * 2) {
+ 		mt7915_streams_wake(s);
+ 		s->mean = s->rate;
++		/* Above two-stream MCS 2, spread the first rebuilds out. */
++		if (!p->rate && !mt7915_tx_paths_all(mode) &&
++		    s->mean > 36 * 16 && abs(s->gap) < 12)
++			s->one_wait = STREAMS_REST;
+ 		p->rate = s->mean;
+ 		p->at = s->clock;
+ 	}
+@@ -332,6 +384,9 @@
+ 		return mode;
+ 	}
+ 
++	if (s->revisit && !mt7915_tx_paths_all(want) && s->mean > 36 * 16)
++		s->one_wait = STREAMS_REST;
++	s->revisit = false;
+ 	p->rate = s->mean;
+ 	p->at = s->clock;
+ 	s->other = s->mean;
+@@ -345,6 +400,41 @@
+ 	return want;
+ }
+ 
++/* The return path can prompt a look, but cannot decide it. */
++static void mt7915_streams_moved(struct mt7915_sta *msta)
++{
++	struct mt7915_streams *s = &msta->streams;
++	unsigned long last = msta->path_signal_jiffies;
++	int i, gap = 0, signal;
++
++	if (!last || time_after(jiffies, last + 2 * HZ)) {
++		s->signal = 0;
++		s->gap = 0;
++		return;
++	}
++	signal = ewma_avg_signal_read(&msta->path_signal);
++	for (i = 0; i < s->n_gaps; i++)
++		gap += s->gaps[i];
++	if (s->n_gaps)
++		gap /= s->n_gaps;
++	if (s->signal) {
++		if (time_before(jiffies, s->moved + 2 * HZ)) {
++			s->signal = signal;
++			s->gap = gap;
++			return;
++		}
++		if (time_before(jiffies, s->moved + 4 * HZ) ||
++		    (abs(signal - s->signal) < 6 && abs(gap - s->gap) < 8))
++			return;
++		mt7915_streams_clear(s);
++		mt7915_streams_wake(s);
++		s->revisit = true;
++	}
++	s->signal = signal;
++	s->gap = gap;
++	s->moved = jiffies;
++}
++
+ struct mt7915_streams_scan {
+ 	struct mt7915_phy *phy;
+ 	bool on, pending, looking;
+@@ -356,6 +446,13 @@
+ 	} change[8];
+ };
+ 
++static void mt7915_streams_refused(struct mt7915_sta *msta)
++{
++	if (msta->steer_refused < STREAMS_REFUSED)
++		msta->steer_refused++;
++	msta->steer_refused_at = jiffies;
++}
++
+ static void mt7915_streams_scan_sta(void *data, struct ieee80211_sta *sta)
+ {
+ 	struct mt7915_streams_scan *scan = data;
+@@ -372,9 +469,19 @@
+ 
+ 	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
+ 	if (msta->tx_paths_manual || !msta->wcid.sta ||
++	    !mt76_wcid_known(&dev->mt76, &msta->wcid) ||
+ 	    msta->wcid.sta_disabled || vif->type != NL80211_IFTYPE_MESH_POINT)
+ 		return;
+ 
++	/* Losing a profile on an active mode also costs a rebuild. A peer
++	 * can stay for weeks, so do not hold this against it for ever.
++	 */
++	if (msta->steer_refused &&
++	    time_after(jiffies, msta->steer_refused_at + STREAMS_FORGET))
++		msta->steer_refused = 0;
++	if (mt7915_tx_paths_steered(mode) && !msta->can_steer)
++		mt7915_streams_refused(msta);
++
+ 	/* A peer that joins while the channel changes may get no profile. */
+ 	if (!s->trial && !mt7915_tx_paths_steered(mode) &&
+ 	    msta->steer_missing && msta->steer_tries < STREAMS_STEER_TRIES &&
+@@ -388,7 +495,7 @@
+ 
+ 	on = scan->on && sta->deflink.rx_nss > 1;
+ 	if (!on && !s->on && !one && !mt7915_tx_paths_steered(mode) &&
+-	    !msta->streams_retry)
++	    !msta->streams_retry && !msta->tx_paths_failed)
+ 		return;
+ 
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+@@ -414,6 +521,8 @@
+ 		s->cheap = false;
+ 		mt7915_streams_clear(s);
+ 		s->other = 0;
++		s->revisit = false;
++		s->signal = 0;
+ 		memset(s->score, 0, sizeof(s->score));
+ 		mt7915_streams_wake(s);
+ 		msta->streams_reset = false;
+@@ -438,10 +547,13 @@
+ 			mt7915_streams_clear(s);
+ 			s->phase = true;
+ 		}
++		if (!s->trial)
++			mt7915_streams_moved(msta);
+ 		want = mt7915_streams_mode(s, mode, steer, busy,
+ 					   msta->power.limit >= 0, &clear);
+ 	}
+-	if (mt7915_tx_paths_steered(want) && !msta->can_steer) {
++	if (mt7915_tx_paths_steered(want) &&
++	    (!msta->can_steer || msta->steer_refused >= STREAMS_REFUSED)) {
+ 		s->trial = false;
+ 		want = s->two;
+ 	}
+@@ -452,6 +564,7 @@
+ 		mt7915_power_invalidate(dev, sta);
+ 	if (want == mode) {
+ 		if (!msta->tx_paths_failed) {
++			msta->streams_backoff = 0;
+ 			msta->streams_retry = false;
+ 			return;
+ 		}
+@@ -504,10 +617,13 @@
+ 		ret = mt7915_set_sta_tx_paths(phy->dev, vif, sta,
+ 					      scan.change[i].mode, false);
+ 		/* A failure empties the table, so do not try this for ever. */
+-		if (ret && mt7915_tx_paths_steered(scan.change[i].mode) &&
+-		    msta->steer_refused < STREAMS_REFUSED)
+-			msta->steer_refused++;
++		if (ret && mt7915_tx_paths_steered(scan.change[i].mode))
++			mt7915_streams_refused(msta);
+ 		msta->streams_retry = !!ret;
+-		msta->streams_retry_at = jiffies + HZ;
++		msta->streams_retry_at = jiffies + (HZ << msta->streams_backoff);
++		if (!ret)
++			msta->streams_backoff = 0;
++		else if (msta->streams_backoff < 5)
++			msta->streams_backoff++;
+ 	}
+ }

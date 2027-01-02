@@ -1,0 +1,172 @@
+Ask again for a steering profile
+
+A peer that joined during a channel change could go without steering
+until it left and joined again. Ask for the record again after a second,
+then at longer intervals. Stop after six tries.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -1077,7 +1077,7 @@
+ 			       "errors=%u baseline_q8=%u per=%u stable=%u retry_ms=%lu backoff_s=%u "
+ 			       "signal=%d age_ms=%ld src=%s raw=%u fc=%04x "
+ 			       "streams=%s stream_rate=%u other=%u trials=%u changes=%u hold_ms=%u "
+-			       "reach=%s reach_changes=%u reach_probes=%u reach_hold_ms=%u reach_lost=%u\n",
++			       "reach=%s reach_changes=%u reach_probes=%u reach_hold_ms=%u reach_lost=%u steer=%s\n",
+ 			       sta->addr,
+ 			       mt7915_tx_paths_names[READ_ONCE(msta->tx_paths)],
+ 			       READ_ONCE(msta->tx_paths_manual) ? " manual" : "",
+@@ -1091,7 +1091,9 @@
+ 			       !s.on ? "off" : s.trial ? "trial" : "on", s.rate >> 4,
+ 			       s.other >> 4, s.trials, s.changes,
+ 			       jiffies_to_msecs(s.hold), r.on ? "on" : "off",
+-			       r.changes, r.probes, jiffies_to_msecs(r.hold), r.lost);
++			       r.changes, r.probes, jiffies_to_msecs(r.hold), r.lost,
++			       msta->can_steer ? "ready" :
++			       msta->steer_missing ? "missing" : "none");
+ 
+ }
+ 
+@@ -1107,8 +1109,10 @@
+ 	if (!list.buf)
+ 		return -ENOMEM;
+ 
++	mutex_lock(&phy->dev->mt76.mutex);
+ 	ieee80211_iterate_stations_atomic(phy->mt76->hw,
+ 					  mt7915_peer_tx_paths_list, &list);
++	mutex_unlock(&phy->dev->mt76.mutex);
+ 	ret = simple_read_from_buffer(user_buf, count, ppos, list.buf, list.len);
+ 	kfree(list.buf);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -1110,6 +1110,8 @@
+ 		mt7915_power_init(dev, sta);
+ 		mt7915_streams_init(dev, msta);
+ 		mt7915_reach_init(dev, msta);
++		msta->steer_tries = 0;
++		msta->steer_missing = false;
+ 		msta->tx_paths_applied = MT7915_TX_PATHS_AUTO;
+ 		/* A reset may have brought back the firmware without paths. */
+ 		if (!dev->peer_spe && msta->tx_paths != MT7915_TX_PATHS_FULL) {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -2112,6 +2112,8 @@
+ 			      mt76_get_field(dev, addr, MT_WTBL_W3_PROFILE);
+ 	spin_unlock_bh(&dev->wtbl_lock);
+ 	msta->can_steer = msta->steer_profile != MT_WTBL_NO_PROFILE;
++	if (msta->can_steer)
++		msta->steer_tries = 0;
+ }
+ 
+ /* Renew only the steering record, after a change of the transmit chains */
+@@ -2126,6 +2128,12 @@
+ 
+ 	lockdep_assert_held(&dev->mt76.mutex);
+ 
++	/* Losing a working profile starts a fresh retry series. */
++	if (msta->can_steer) {
++		msta->steer_missing = true;
++		msta->steer_tries = 0;
++		msta->steer_retry_at = jiffies + HZ;
++	}
+ 	if (mt7915_tx_paths_steered(msta->tx_paths))
+ 		msta->tx_paths_failed = true;
+ 
+@@ -2147,6 +2155,7 @@
+ 	steer = mt7915_mcu_sta_bfer_tlv(dev, skb, vif, sta);
+ 	if (!steer && (vif->type != NL80211_IFTYPE_AP || skb->len == len)) {
+ 		dev_kfree_skb(skb);
++		msta->steer_missing = false;
+ 		return mt7915_tx_paths_steered(msta->tx_paths) ? -ENOENT : 0;
+ 	}
+ 
+@@ -2157,6 +2166,7 @@
+ 		return ret;
+ 
+ 	mt7915_mcu_get_steer(dev, msta, !ret);
++	msta->steer_missing = !msta->can_steer;
+ 	if (msta->can_steer && mt7915_tx_paths_steered(msta->tx_paths))
+ 		return mt7915_mcu_set_tx_paths(dev, vif, sta, true);
+ 	mt7915_mcu_set_steer(dev, msta, false);
+@@ -2239,10 +2249,14 @@
+ 
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_EXT_CMD(STA_REC_UPDATE), true);
+-	if (!steer && !msta->can_steer)
++	if (!steer && !msta->can_steer) {
++		msta->steer_missing = false;
+ 		return ret;
++	}
+ 
+ 	mt7915_mcu_get_steer(dev, msta, !ret && steer);
++	msta->steer_missing = steer && !msta->can_steer;
++	msta->steer_retry_at = jiffies + HZ;
+ 	/* The caller applies the mode again if this went well. */
+ 	if (mt7915_tx_paths_steered(msta->tx_paths))
+ 		msta->tx_paths_failed = true;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -280,7 +280,10 @@
+ 
+ 	bool can_steer; /* mesh peer with a steering profile */
+ 	u8 steer_profile; /* its number, read after each new record */
++	bool steer_missing; /* asked for a profile and got none */
++	u8 steer_tries;
+ 	u8 tx_paths_applied; /* mode the rate records were built for */
++	unsigned long steer_retry_at;
+ 
+ 	struct mt7915_vif *vif;
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/streams.c b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+@@ -14,6 +14,8 @@
+  */
+ #include "mt7915.h"
+ #include "mac.h"
++
++#define STREAMS_STEER_TRIES	6
+ 
+ #define STREAMS_SETTLE		(HZ / 2)
+ #define STREAMS_SAMPLES		8	/* enough if the rates are far apart */
+@@ -283,6 +285,7 @@
+ 	struct {
+ 		struct ieee80211_sta *sta;
+ 		u8 mode;
++		bool renew; /* ask for a steering profile again instead */
+ 	} change[8];
+ };
+ 
+@@ -304,6 +307,17 @@
+ 	if (msta->tx_paths_manual || !msta->wcid.sta ||
+ 	    msta->wcid.sta_disabled || vif->type != NL80211_IFTYPE_MESH_POINT)
+ 		return;
++
++	/* A peer that joins while the channel changes may get no profile. */
++	if (!s->trial && !mt7915_tx_paths_steered(mode) &&
++	    msta->steer_missing && msta->steer_tries < STREAMS_STEER_TRIES &&
++	    time_after(jiffies, msta->steer_retry_at)) {
++		msta->steer_tries++;
++		msta->steer_retry_at = jiffies + (HZ << msta->steer_tries);
++		scan->change[scan->n].sta = sta;
++		scan->change[scan->n++].renew = true;
++		return;
++	}
+ 
+ 	on = scan->on && sta->deflink.rx_nss > 1;
+ 	if (!on && !s->on && !one && !msta->streams_retry)
+@@ -428,6 +442,10 @@
+ 
+ 		vif = container_of((void *)msta->vif, struct ieee80211_vif,
+ 				   drv_priv);
++		if (scan.change[i].renew) {
++			mt7915_mcu_update_steer(phy->dev, vif, sta);
++			continue;
++		}
+ 		ret = mt7915_set_sta_tx_paths(phy->dev, vif, sta,
+ 					      scan.change[i].mode, false);
+ 		msta->streams_retry = !!ret;

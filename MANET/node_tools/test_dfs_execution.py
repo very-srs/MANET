@@ -259,10 +259,46 @@ class DfsCsaTests(unittest.TestCase):
                     patch.object(runtime,'background_hold_path',return_value=hold), \
                     patch.object(runtime.dfs,'guardian_ready',return_value=True), \
                     patch.object(runtime.dfs,'external_owner'), \
-                    patch.object(runtime.dfs,'switch_dfs'):
+                    patch.object(runtime.dfs,'switch_dfs'), \
+                    patch.object(runtime.dfs,'supplicant_control',return_value='MANET_DFS_V3 owner=1'), \
+                    patch.object(runner,'publish_dfs_abort') as publish, \
+                    patch.object(runtime,'wake_daemon') as wake:
+                # The node leaves like after radar, and the mesh with it.
                 with self.assertRaisesRegex(ValueError,'main detector token'):
                     runner.apply({'5':5260})
-            self.assertEqual(calls[-1],['ip','link','set','dev','mesh5','down'])
+                self.assertEqual(calls[-1],['iw','dev','mesh5','switch','freq','5200',
+                                            'HT20','beacons',str(runtime.RADAR_BEACONS),'block-tx'])
+                event=json.loads((root/'manet-dfs-radar.json').read_text())
+                self.assertTrue(protocol.valid_dfs_abort(event['abort'],plan,runner.own))
+                self.assertTrue(event['vacated'])
+                publish.assert_called_once_with(event['abort'])
+                wake.assert_called_once_with(root)
+                # A card in a reset answers no command. The exit stays pending.
+                (root/'manet-dfs-radar.json').unlink()
+                (root/'manet-dfs-csa.json').unlink()
+                with patch.object(runner,'vacate_dfs',
+                                  side_effect=runtime.subprocess.TimeoutExpired("ip",2)):
+                    with self.assertRaisesRegex(ValueError,'main detector token'):
+                        runner.apply({'5':5260})
+                event=json.loads((root/'manet-dfs-radar.json').read_text())
+                self.assertTrue(event['vacated'])
+                # Nor does it answer where it is. That is no landing either.
+                (root/'manet-dfs-radar.json').unlink()
+                def late(args,**kw):
+                    raise runtime.subprocess.TimeoutExpired(args,2)
+                with patch.object(runtime,'command',side_effect=late):
+                    with self.assertRaisesRegex(ValueError,'failed to land'):
+                        runner.apply({'5':5260})
+                self.assertTrue((root/'manet-dfs-radar.json').exists())
+                # A band that left the mesh does not hold up the others.
+                with patch.object(runner,'interfaces',return_value={}):
+                    self.assertIsNone(runner.radar_fallback(plan))
+                # Once the mesh has left this plan, nothing repeats it.
+                (root/'manet-dfs-radar.json').unlink()
+                runner.state['dfs_aborted_plans']=[protocol.digest(plan)]
+                with self.assertRaisesRegex(ValueError,'main detector token'):
+                    runner.apply({'5':5260})
+                self.assertFalse((root/'manet-dfs-radar.json').exists())
 
 class DfsCapabilityTests(unittest.TestCase):
     def test_gate_needs_board_loaded_driver_matching_cfg_and_actual_dfs_flags(self):

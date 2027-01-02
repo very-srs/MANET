@@ -47,11 +47,17 @@ Each radio compares these ways of sending to each neighbor and picks the best
 one automatically as you move:
 
 - **Two streams** at once for the highest speed nearby.
+- **Two steered streams**, for a neighbor at medium distance.
 - **One stream from both antennas**, matched so that they add up at the
   neighbor.
 - **A steered stream**, aimed with what the neighbor reports about the signal.
 - **Extended range** on 2.4 GHz, a slower mode for signals too weak for the
   others.
+
+While a link is quiet, the radio tests these ways on the small packets the
+mesh sends anyway, so the best one is ready before you send anything. A
+neighbor that moves behind a wall or turns its antenna away is noticed within
+seconds. Under load the radio compares the ways on the traffic itself.
 
 Broadcast and multicast traffic, such as address lookups and ATAK multicast,
 uses the same modes when a radio has only a few neighbors on a band.
@@ -286,7 +292,10 @@ agreements. A 2.4 GHz-only move cannot erase it. Only verified departure or
 verified replacement retires it. Radar without a contract stops an externally
 owned radio. The watcher checks the running BSS: explicit native ownership
 retains native evacuation, while unknown ownership still requires fencing.
-The guardian survives manager stops and config applies. Before replacing its
+A radio that arrives without a working detector, for example because its card
+restarted during the move, reports it like radar and the mesh takes the
+fallback. The guardian survives manager stops and config applies. If it
+restarts on a radar channel, it resumes the mesh on the fallback. Before replacing its
 code, updates fence DFS interfaces and stop their supplicants. They resume
 on the saved fallback only after the new guardian reports ready. A failed
 installer leaves the interface stopped and the update pending.

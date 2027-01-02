@@ -1,0 +1,959 @@
+Test on upkeep frames
+
+When a link goes quiet, BATMAN sends short unicast probes. Try the
+methods in turn on three probes out of four. Give each one try and
+raise its rate a third of a step for an answer or drop it a step for
+a loss. Leave the fourth probe to rate control.
+
+Keep the steering profile open so a single probe can use it. Set the
+rules for ordinary traffic separately for one and two streams each
+time the firmware installs a profile.
+
+After two seconds without data, a clear lead on recent probes can
+decide the method. With traffic it decides what to try first and
+the data rates still decide what to keep.
+
+Show the rates and the number of probes with a result in peer_tx_paths.
+Let the list grow to fit all the peers.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/debugfs.c
+@@ -1002,14 +1002,15 @@
+ 	[MT7915_TX_PATHS_STEER2] = "steer2",
+ };
+ 
+-/* Write "<peer MAC> <full|dual|single|joint|steer|auto>". A mode set here is kept
++/* Write "<peer MAC> <full|dual|single|joint|steer|steer2|auto>". A mode set here is kept
+  * until "auto" hands the peer back to the policy.
+  */
+ static ssize_t mt7915_peer_tx_paths_set(struct file *file,
+ 					const char __user *user_buf,
+ 					size_t count, loff_t *ppos)
+ {
+-	struct mt7915_phy *phy = file->private_data;
++	struct seq_file *seq = file->private_data;
++	struct mt7915_phy *phy = seq->private;
+ 	char buf[48], mac[18], name[8];
+ 	u8 addr[ETH_ALEN];
+ 	int mode, ret;
+@@ -1040,16 +1041,10 @@
+ 	return ret ? ret : count;
+ }
+ 
+-struct mt7915_tx_paths_list {
+-	char *buf;
+-	int len;
+-	int size;
+-};
+-
+ static void mt7915_peer_tx_paths_list(void *data, struct ieee80211_sta *sta)
+ {
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+-	struct mt7915_tx_paths_list *list = data;
++	struct seq_file *seq = data;
+ 	struct mt7915_dev *dev = msta->vif->phy->dev;
+ 	struct mt7915_streams s;
+ 	struct mt7915_reach r;
+@@ -1072,59 +1067,55 @@
+ 	retry_ms = p.backoff && time_before(jiffies, p.retry_at) ?
+ 		jiffies_to_msecs(p.retry_at - jiffies) : 0;
+ 
+-	list->len += scnprintf(list->buf + list->len, list->size - list->len,
+-			       "%pM %s%s%s power=%d%s rate=%u/%u/%u samples=%u "
+-			       "errors=%u baseline_q8=%u per=%u stable=%u retry_ms=%lu backoff_s=%u "
+-			       "signal=%d age_ms=%ld src=%s raw=%u fc=%04x "
+-			       "streams=%s stream_rate=%u other=%u trials=%u changes=%u hold_ms=%u "
+-			       "reach=%s reach_changes=%u reach_probes=%u reach_hold_ms=%u reach_lost=%u steer=%s\n",
+-			       sta->addr,
+-			       mt7915_tx_paths_names[READ_ONCE(msta->tx_paths)],
+-			       READ_ONCE(msta->tx_paths_manual) ? " manual" : "",
+-			       READ_ONCE(msta->tx_paths_failed) ? " failed" : "",
+-			       p.limit, p.dirty ? " pending" : "",
+-			       p.mcs, p.nss, p.bw, p.samples,
+-			       p.errors, p.baseline_mcs, p.baseline_per, p.stable,
+-			       retry_ms, p.backoff, signal,
+-			       stamp ? (long)jiffies_to_msecs(jiffies - stamp) : -1L,
+-			       !stamp ? "none" : by_index ? "index" : "TA", index, fc,
+-			       !s.on ? "off" : s.trial ? "trial" : "on", s.rate >> 4,
+-			       s.other >> 4, s.trials, s.changes,
+-			       s.hold * 50U, r.on ? "on" : "off",
+-			       r.changes, r.probes, jiffies_to_msecs(r.hold), r.lost,
+-			       msta->can_steer ? "ready" :
+-			       msta->steer_missing ? "missing" : "none");
+-
++	seq_printf(seq, "%pM %s%s%s power=%d%s rate=%u/%u/%u samples=%u ",
++		   sta->addr, mt7915_tx_paths_names[READ_ONCE(msta->tx_paths)],
++		   READ_ONCE(msta->tx_paths_manual) ? " manual" : "",
++		   READ_ONCE(msta->tx_paths_failed) ? " failed" : "",
++		   p.limit, p.dirty ? " pending" : "",
++		   p.mcs, p.nss, p.bw, p.samples);
++	seq_printf(seq, "errors=%u baseline_q8=%u per=%u stable=%u retry_ms=%lu backoff_s=%u ",
++		   p.errors, p.baseline_mcs, p.baseline_per, p.stable, retry_ms, p.backoff);
++	seq_printf(seq, "signal=%d age_ms=%ld src=%s raw=%u fc=%04x ",
++		   signal, stamp ? (long)jiffies_to_msecs(jiffies - stamp) : -1L,
++		   !stamp ? "none" : by_index ? "index" : "TA", index, fc);
++	seq_printf(seq, "streams=%s stream_rate=%u other=%u trials=%u changes=%u hold_ms=%u ",
++		   !s.on ? "off" : s.trial ? "trial" : "on", s.rate >> 4,
++		   s.other >> 4, s.trials, s.changes, s.hold * 50U);
++	seq_printf(seq, "reach=%s reach_changes=%u reach_probes=%u reach_hold_ms=%u ",
++		   r.on ? "on" : "off", r.changes, r.probes, jiffies_to_msecs(r.hold));
++	seq_printf(seq, "reach_lost=%u steer=%s ", r.lost, msta->can_steer ? "ready" :
++		   msta->steer_missing ? "missing" : "none");
++	seq_printf(seq, "tests=%u/%u/%u/%u test_frames=%u\n",
++		   mt7915_test_speed(&s, MT7915_TX_PATHS_FULL) >> 4,
++		   mt7915_test_speed(&s, MT7915_TX_PATHS_STEER2) >> 4,
++		   mt7915_test_speed(&s, MT7915_TX_PATHS_JOINT) >> 4,
++		   mt7915_test_speed(&s, MT7915_TX_PATHS_STEER) >> 4,
++		   s.tests);
+ }
+ 
+-static ssize_t mt7915_peer_tx_paths_get(struct file *file,
+-					char __user *user_buf,
+-					size_t count, loff_t *ppos)
++static int mt7915_peer_tx_paths_show(struct seq_file *seq, void *data)
+ {
+-	struct mt7915_phy *phy = file->private_data;
+-	struct mt7915_tx_paths_list list = { .size = 4096 };
+-	ssize_t ret;
+-
+-	list.buf = kzalloc(list.size, GFP_KERNEL);
+-	if (!list.buf)
+-		return -ENOMEM;
++	struct mt7915_phy *phy = seq->private;
+ 
+ 	mutex_lock(&phy->dev->mt76.mutex);
+ 	ieee80211_iterate_stations_atomic(phy->mt76->hw,
+-					  mt7915_peer_tx_paths_list, &list);
++					  mt7915_peer_tx_paths_list, seq);
+ 	mutex_unlock(&phy->dev->mt76.mutex);
+-	ret = simple_read_from_buffer(user_buf, count, ppos, list.buf, list.len);
+-	kfree(list.buf);
++	return 0;
++}
+ 
+-	return ret;
++static int mt7915_peer_tx_paths_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mt7915_peer_tx_paths_show, inode->i_private);
+ }
+ 
+ static const struct file_operations fops_peer_tx_paths = {
+ 	.write = mt7915_peer_tx_paths_set,
+-	.read = mt7915_peer_tx_paths_get,
+-	.open = simple_open,
++	.read = seq_read,
++	.open = mt7915_peer_tx_paths_open,
+ 	.owner = THIS_MODULE,
+-	.llseek = default_llseek,
++	.llseek = seq_lseek,
++	.release = single_release,
+ };
+ 
+ static int
+@@ -2069,7 +2060,21 @@
+ 	if (field == RATE_PARAM_FIXED && phy.type == MT_PHY_TYPE_CCK &&
+ 	    msta->vif->phy->half.want)
+ 		return -EINVAL;
++	if (!dev->peer_spe || vif->type != NL80211_IFTYPE_MESH_POINT) {
++		ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy, field);
++		return ret ? -EFAULT : (ssize_t)count;
++	}
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	msta->test_blocked = true;
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 	ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy, field);
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	if (!ret)
++		msta->fixed_rate = field == RATE_PARAM_FIXED;
++	memset(msta->streams.test, 0, sizeof(msta->streams.test));
++	msta->power.generation++;
++	msta->test_blocked = false;
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 	if (ret)
+ 		return -EFAULT;
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/etherdevice.h>
+ #include <linux/timekeeping.h>
++#include <uapi/linux/batadv_packet.h>
+ #include "coredump.h"
+ #include "mt7915.h"
+ #include "../dma.h"
+@@ -13,6 +14,8 @@
+ /* Private mt76_tx_cb flag; shared completion flags occupy bits 0..2. */
+ #define MT7915_TX_CB_TMR BIT(3)
+ #define MT7915_TX_CB_REACH GENMASK(5, 4) /* enum mt7915_reach_how */
++#define MT7915_TX_CB_TEST BIT(6)
++#define MT7915_TX_CB_UPKEEP BIT(7) /* ordinary rate, skip streams only */
+ 
+ #define to_rssi(field, rcpi)	((FIELD_GET(field, rcpi) - 220) / 2)
+ 
+@@ -982,6 +985,95 @@
+ 	txd[5] |= cpu_to_le32(FIELD_PREP(MT_TXD5_PN_HIGH, pn >> 32));
+ }
+ 
++/* batadv_v_elp_wifi_neigh_probe pads probes to exactly 200 bytes. Local
++ * mesh unicast has a four-address QoS header, six bytes of mesh control,
++ * then RFC1042. Never search arbitrary payloads or change the skb.
++ */
++#define MT7915_ELP_LEN (sizeof(struct ieee80211_qos_hdr_4addr) + 6 + 8 + 200)
++
++static bool mt7915_elp(struct mt7915_dev *dev, struct ieee80211_sta *sta,
++		       struct mt76_wcid *wcid, struct sk_buff *skb,
++		       struct mt7915_test_tx *tx)
++{
++	static const u8 snap[] = { 0xaa, 0xaa, 3, 0, 0, 0, 0x43, 0x05 };
++	const struct ieee80211_sta_he_cap *he = &sta->deflink.he_cap;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_qos_hdr_4addr *h = (void *)skb->data;
++	struct ieee80211_vif *vif = info->control.vif;
++	struct mt7915_sta *msta = (void *)sta->drv_priv;
++	struct mt7915_phy *phy = msta->vif->phy;
++	const u8 *mesh, *bat;
++	u8 max_mcs[2];
++	u16 map, qos;
++	__le16 fc;
++	int i;
++
++	if (!vif || vif->type != NL80211_IFTYPE_MESH_POINT ||
++	    (void *)vif->drv_priv != msta->vif || wcid != &msta->wcid ||
++	    !wcid->sta || wcid->sta_disabled || !mt76_wcid_known(&dev->mt76, wcid) ||
++	    FIELD_GET(MT_TX_HW_QUEUE_PHY, (u8)info->hw_queue) != phy->mt76->band_idx ||
++	    !dev->peer_spe || !READ_ONCE(msta->streams.on) ||
++	    skb_headlen(skb) < sizeof(*h) + 6 + sizeof(snap) + BATADV_ELP_HLEN ||
++	    skb_shared(skb) || skb_cloned(skb) || skb_is_nonlinear(skb) ||
++	    info->flags & (IEEE80211_TX_CTL_HW_80211_ENCAP | IEEE80211_TX_CTL_NO_ACK |
++			   IEEE80211_TX_CTL_USE_MINRATE | IEEE80211_TX_CTL_INJECTED |
++			   IEEE80211_TX_CTL_RATE_CTRL_PROBE | IEEE80211_TX_CTL_TX_OFFCHAN |
++			   IEEE80211_TX_INTFL_RETRANSMISSION | IEEE80211_TX_CTL_NO_PS_BUFFER |
++			   IEEE80211_TX_CTL_SEND_AFTER_DTIM | IEEE80211_TX_STATUS_EOSP |
++			   IEEE80211_TX_CTL_REQ_TX_STATUS | IEEE80211_TX_INTFL_RETRIED) ||
++	    info->control.flags & (IEEE80211_TX_CTRL_AMSDU | IEEE80211_TX_CTRL_PS_RESPONSE |
++				   IEEE80211_TX_CTRL_RATE_INJECT |
++				   IEEE80211_TX_CTRL_PORT_CTRL_PROTO))
++		return false;
++
++	mesh = skb->data + sizeof(*h);
++	bat = mesh + 6 + sizeof(snap);
++	fc = h->frame_control;
++	qos = le16_to_cpu(h->qos_ctrl);
++	if (!ieee80211_is_data_qos(fc) || !ieee80211_is_data_present(fc) ||
++	    !ieee80211_has_a4(fc) || ieee80211_has_order(fc) || ieee80211_has_retry(fc) ||
++	    ieee80211_has_morefrags(fc) || !ieee80211_is_first_frag(h->seq_ctrl) ||
++	    (ieee80211_has_protected(fc) && !info->control.hw_key) ||
++	    !(qos & IEEE80211_QOS_CTL_MESH_CONTROL_PRESENT) ||
++	    qos & (IEEE80211_QOS_CTL_A_MSDU_PRESENT | IEEE80211_QOS_CTL_ACK_POLICY_MASK |
++		   IEEE80211_QOS_CTL_EOSP | IEEE80211_QOS_CTL_RSPI) ||
++	    !ether_addr_equal(h->addr1, sta->addr) || !ether_addr_equal(h->addr2, vif->addr) ||
++	    !ether_addr_equal(h->addr4, vif->addr) || (mesh[0] & MESH_FLAGS_AE) ||
++	    memcmp(mesh + 6, snap, sizeof(snap)) || bat[1] != BATADV_COMPAT_VERSION)
++		return false;
++
++	/* Converted broadcasts keep a group DA. Send them as usual, but
++	 * BATMAN upkeep must not keep the idle timer alive either.
++	 */
++	if (is_multicast_ether_addr(h->addr3))
++		return bat[0] == BATADV_ELP || bat[0] == BATADV_OGM2;
++
++	if (!ether_addr_equal(h->addr3, sta->addr) || bat[0] != BATADV_ELP ||
++	    skb->len != MT7915_ELP_LEN ||
++	    !he->has_he || sta->deflink.rx_nss < 2 ||
++	    info->band >= NUM_NL80211_BANDS ||
++	    !(he->he_cap_elem.phy_cap_info[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD) ||
++	    hweight8(phy->mt76->antenna_mask) < 2 || !mt7915_align_ready(phy) ||
++	    test_bit(MT76_TXQ_RECONFIG, &phy->mt76->state) ||
++	    READ_ONCE(dev->recovery.restart) != MT7915_RESET_IDLE ||
++	    mt76_testmode_enabled(phy->mt76) || work_busy(&phy->align.work))
++		return false;
++
++	map = le16_to_cpu(he->he_mcs_nss_supp.rx_mcs_80);
++	for (i = 0; i < 2; i++, map >>= 2) {
++		u16 mask = READ_ONCE(msta->vif->bitrate_mask.control[info->band].he_mcs[i]);
++
++		if ((map & 3) == IEEE80211_HE_MCS_NOT_SUPPORTED)
++			return false;
++		max_mcs[i] = 7 + 2 * (map & 3);
++		/* Leave a restricted rate set to the ordinary rate controller. */
++		if ((mask & GENMASK(max_mcs[i], 0)) != GENMASK(max_mcs[i], 0))
++			return false;
++	}
++
++	return mt7915_test_select(dev, msta, tx, max_mcs);
++}
++
+ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			  struct ieee80211_sta *sta,
+@@ -1001,6 +1093,8 @@
+ 	bool tmr;
+ 	u8 reach = MT7915_REACH_NO, tries = 0;
+ 	u32 reach_cookie = 0;
++	struct mt7915_test_tx test = { .mode = MT7915_TX_PATHS_AUTO };
++	bool upkeep = false;
+ 
+ 	if (unlikely(tx_info->skb->len <= ETH_HLEN))
+ 		return -EINVAL;
+@@ -1010,7 +1104,12 @@
+ 
+ 	/* Snapshot selection once: debugfs may change before TX status arrives. */
+ 	tmr = mt7915_tmr_selected(dev, sta, tx_info->skb);
+-	if (tmr)
++	if (!tmr && sta && qid < MT_TXQ_PSD &&
++	    tx_info->skb->protocol == htons(ETH_P_BATMAN) &&
++	    (tx_info->skb->len == MT7915_ELP_LEN ||
++	     (skb_headlen(tx_info->skb) >= 24 && is_multicast_ether_addr(hdr->addr3))))
++		upkeep = mt7915_elp(dev, sta, wcid, tx_info->skb, &test);
++	if (tmr || test.mode != MT7915_TX_PATHS_AUTO)
+ 		/* Also keep marked frames out of the untracked WED status path. */
+ 		info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+ 	else if (sta) {
+@@ -1040,15 +1139,22 @@
+ 	/* skb_add clears the cb; its private bit then survives TXFREE and TXS. */
+ 	if (tmr)
+ 		mt76_tx_skb_cb(tx_info->skb)->flags |= MT7915_TX_CB_TMR;
+-	else if (reach == MT7915_REACH_PROBE || reach == MT7915_REACH_ON)
++	else if (test.mode != MT7915_TX_PATHS_AUTO && pid >= MT_PACKET_ID_FIRST) {
++		mt76_tx_skb_cb(tx_info->skb)->flags |= MT7915_TX_CB_TEST;
++		mt76_tx_skb_cb(tx_info->skb)->rate_generation = test.cookie;
++	} else if (reach == MT7915_REACH_PROBE || reach == MT7915_REACH_ON)
+ 		mt76_tx_skb_cb(tx_info->skb)->rate_generation = reach_cookie;
+ 	else if (sta)
+ 		mt7915_power_tx_prepare(dev, sta, tx_info->skb);
++	if (upkeep && test.mode == MT7915_TX_PATHS_AUTO)
++		mt76_tx_skb_cb(tx_info->skb)->flags |= MT7915_TX_CB_UPKEEP;
+ 	if (reach && pid >= MT_PACKET_ID_FIRST)
+ 		mt76_tx_skb_cb(tx_info->skb)->flags |=
+ 			FIELD_PREP(MT7915_TX_CB_REACH, reach);
+ 	mt7915_mac_write_txwi(mdev, txwi_ptr, tx_info->skb, wcid, pid, key,
+ 			      qid, 0);
++	if (test.mode != MT7915_TX_PATHS_AUTO && pid >= MT_PACKET_ID_FIRST)
++		mt7915_test_txwi((void *)wcid, txwi_ptr, &test);
+ 	if (reach)
+ 		mt7915_reach_txwi((struct mt7915_sta *)sta->drv_priv,
+ 				  (__le32 *)txwi_ptr, reach,
+@@ -1361,6 +1467,16 @@
+ 			struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
+ 			u8 reach = FIELD_GET(MT7915_TX_CB_REACH, cb->flags);
+ 
++			if (cb->flags & MT7915_TX_CB_TEST) {
++				struct mt7915_sta *msta = (void *)wcid;
++
++				if (wcid->sta && !(errors & MT_TXS0_QUEUE_TIMEOUT) &&
++				    mt7915_align_ready(msta->vif->phy))
++					mt7915_test_status(dev, msta, cb->rate_generation,
++							    !errors);
++				goto done;
++			}
++
+ 			/* Expiry alone is inconclusive. Complete as failed but
+ 			 * skip adaptation. A pending probe can time out as usual.
+ 			 */
+@@ -1383,7 +1499,7 @@
+ 			mt7915_power_tx_status(dev,
+ 				container_of((void *)wcid, struct ieee80211_sta,
+ 					     drv_priv), skb, txs_data);
+-			if (wcid->sta)
++			if (wcid->sta && !(cb->flags & MT7915_TX_CB_UPKEEP))
+ 				mt7915_streams_status(dev, (void *)wcid,
+ 						      le32_to_cpu(txs_data[0]),
+ 						      cb->rate_generation);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -1110,6 +1110,7 @@
+ 		mt7915_power_init(dev, sta);
+ 		mt7915_streams_init(dev, msta);
+ 		mt7915_reach_init(dev, msta);
++		msta->fixed_rate = false;
+ 		msta->steer_tries = 0;
+ 		msta->steer_refused = 0;
+ 		msta->steer_missing = false;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mcu.c
+@@ -1617,7 +1617,8 @@
+  * antennas its default leaves two streams unsteered. Every new steering
+  * record brings the default back.
+  */
+-static int mt7915_mcu_steer_two(struct mt7915_dev *dev, struct mt7915_sta *msta)
++static int mt7915_mcu_steer_rule(struct mt7915_dev *dev,
++				 struct mt7915_sta *msta, u8 nss, bool on)
+ {
+ #define MT_BF_PEER_RULE		0x21
+ #define MT_BF_PEER_RULE_SET	2
+@@ -1634,30 +1635,64 @@
+ 		.action = MT_BF_PEER_RULE,
+ 		.mode = MT_BF_PEER_RULE_SET,
+ 		.wcid = cpu_to_le16(msta->wcid.idx),
+-		.nss = 1,
+-		.rule = MT_BF_RULE_EXPLICIT,
++		.nss = nss - 1,
++		.rule = on ? MT_BF_RULE_EXPLICIT : 0,
+ 	};
+ 
+ 	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(TXBF_ACTION), &req,
+ 				 sizeof(req), true);
+ }
+ 
+-/* Steer this peer's data frames or not. The hardware steers whenever the
+- * station record names a profile. The peer's reports go on without it.
+- */
++/* W3 gates ordinary steering as well as the per-frame eBF bit. */
+ static void mt7915_mcu_set_steer(struct mt7915_dev *dev,
+ 				 struct mt7915_sta *msta, bool ready)
+ {
+-	bool on = ready && mt7915_tx_paths_steered(msta->tx_paths);
+-
+ 	spin_lock_bh(&dev->wtbl_lock);
+ 	mt76_rmw_field(dev,
+ 		       mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3),
+ 		       MT_WTBL_W3_PROFILE,
+-		       on ? msta->steer_profile : MT_WTBL_NO_PROFILE);
++		       ready ? msta->steer_profile : MT_WTBL_NO_PROFILE);
+ 	spin_unlock_bh(&dev->wtbl_lock);
+ }
+ 
++/* Block selection across sleeping firmware writes. Never hold the poll
++ * lock across a WTBL access, a worker park or an MCU command.
++ */
++static void mt7915_block_tests(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			       bool block)
++{
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	msta->test_blocked = block;
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++}
++
++static int mt7915_mcu_steer_rules(struct mt7915_dev *dev,
++				  struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (void *)sta->drv_priv;
++	bool two = msta->tx_paths == MT7915_TX_PATHS_STEER2;
++	bool on = mt7915_tx_paths_steered(msta->tx_paths);
++	int ret;
++
++	if (!msta->can_steer)
++		return on ? -ENOENT : 0;
++	if (!dev->peer_spe) {
++		mt7915_mcu_set_steer(dev, msta, on && !two);
++		return two ? -EOPNOTSUPP : 0;
++	}
++
++	mt7915_mcu_set_steer(dev, msta, false);
++	if (two && sta->deflink.rx_nss < 2)
++		return -EOPNOTSUPP;
++	ret = mt7915_mcu_steer_rule(dev, msta, 1, on);
++	if (!ret && sta->deflink.rx_nss > 1)
++		ret = mt7915_mcu_steer_rule(dev, msta, 2, two);
++	if (!ret)
++		mt7915_mcu_set_steer(dev, msta, true);
++
++	return ret;
++}
++
+ /* Apply the peer's tx_paths mode. The rate records built from the mode
+  * carry its stream and STBC limits; rebuilding them restores the
+  * firmware's default SPE. rebuild = true makes a complete transaction,
+@@ -1681,14 +1716,8 @@
+ 					  msta->tx_paths);
+ 	mt7915_align_invalidate(msta->vif->phy);
+ 	mt7915_power_invalidate(dev, sta);
+-	if (msta->can_steer && msta->tx_paths == MT7915_TX_PATHS_STEER2)
+-		ret = dev->peer_spe && sta->deflink.rx_nss > 1 ?
+-		      mt7915_mcu_steer_two(dev, msta) : -EOPNOTSUPP;
+-	/* first, so that no failure below leaves the wrong peer steered */
+-	if (msta->can_steer)
+-		mt7915_mcu_set_steer(dev, msta, !ret);
+-	else if (mt7915_tx_paths_steered(msta->tx_paths))
+-		ret = -ENOENT;
++	mt7915_block_tests(dev, msta, true);
++	ret = mt7915_mcu_steer_rules(dev, sta);
+ 	if (!ret && keep)
+ 		goto out;
+ 	if (!ret && rebuild)
+@@ -1726,6 +1755,7 @@
+ out:
+ 	msta->tx_paths_applied = ret ? MT7915_TX_PATHS_AUTO : msta->tx_paths;
+ 	mt7915_streams_restart(dev, msta);
++	mt7915_block_tests(dev, msta, false);
+ 
+ 	return ret;
+ }
+@@ -2110,8 +2140,12 @@
+ 
+ 	msta->steer_profile = !steer ? MT_WTBL_NO_PROFILE :
+ 			      mt76_get_field(dev, addr, MT_WTBL_W3_PROFILE);
++	if (dev->peer_spe)
++		mt76_rmw_field(dev, addr, MT_WTBL_W3_PROFILE, MT_WTBL_NO_PROFILE);
+ 	spin_unlock_bh(&dev->wtbl_lock);
+-	msta->can_steer = msta->steer_profile != MT_WTBL_NO_PROFILE;
++	if (dev->peer_spe && (msta->can_steer || steer))
++		mt7915_test_profile(dev, msta);
++	WRITE_ONCE(msta->can_steer, msta->steer_profile != MT_WTBL_NO_PROFILE);
+ 	if (msta->can_steer)
+ 		msta->steer_tries = 0;
+ }
+@@ -2137,42 +2171,47 @@
+ 	if (mt7915_tx_paths_steered(msta->tx_paths))
+ 		msta->tx_paths_failed = true;
+ 
+-	/* The profile may change its number. If the firmware has none left it
+-	 * keeps the old one in the station record, which must not be read back.
+-	 */
++	mt7915_block_tests(dev, msta, true);
+ 	mt7915_mcu_get_steer(dev, msta, false);
+-	spin_lock_bh(&dev->wtbl_lock);
+-	mt76_rmw_field(dev, mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 3),
+-		       MT_WTBL_W3_PROFILE, MT_WTBL_NO_PROFILE);
+-	spin_unlock_bh(&dev->wtbl_lock);
++	if (!dev->peer_spe)
++		mt7915_mcu_set_steer(dev, msta, false);
+ 
+ 	skb = mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mvif->mt76,
+ 					    &msta->wcid);
+-	if (IS_ERR(skb))
+-		return PTR_ERR(skb);
++	if (IS_ERR(skb)) {
++		ret = PTR_ERR(skb);
++		goto out;
++	}
+ 
+ 	len = skb->len;
+ 	steer = mt7915_mcu_sta_bfer_tlv(dev, skb, vif, sta);
+ 	if (!steer && (vif->type != NL80211_IFTYPE_AP || skb->len == len)) {
+ 		dev_kfree_skb(skb);
+ 		msta->steer_missing = false;
+-		return mt7915_tx_paths_steered(msta->tx_paths) ? -ENOENT : 0;
++		ret = mt7915_tx_paths_steered(msta->tx_paths) ? -ENOENT : 0;
++		goto out;
+ 	}
+ 
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_EXT_CMD(STA_REC_UPDATE), true);
+-	/* the firmware steers a hotspot client by itself from here */
+-	if (!steer)
+-		return ret;
+-
++	if (!steer) /* firmware owns a hotspot client's profile */
++		goto out;
+ 	mt7915_mcu_get_steer(dev, msta, !ret);
++
+ 	msta->steer_missing = !msta->can_steer;
+ 	if (msta->can_steer && mt7915_tx_paths_steered(msta->tx_paths))
+ 		return mt7915_mcu_set_tx_paths(dev, vif, sta, true);
+-	mt7915_mcu_set_steer(dev, msta, false);
++	if (!dev->peer_spe)
++		mt7915_mcu_set_steer(dev, msta, false);
++	else if (msta->can_steer) {
++		ret = mt7915_mcu_steer_rules(dev, sta);
++		if (ret)
++			msta->tx_paths_failed = true;
++	}
+ 	if (!ret && !msta->can_steer)
+ 		ret = -ENOSPC;
+-
++out:
++	mt7915_block_tests(dev, msta, false);
+ 	return ret;
+ }
+ 
+@@ -2247,6 +2286,11 @@
+ 		return ret;
+ 	}
+ 
++	/* ASSOC has already stopped tests in streams_init. AUTHORIZE
++	 * can replace a live record. Only success goes on to reapply.
++	 */
++	if (steer && !newly)
++		mt7915_block_tests(dev, msta, true);
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_EXT_CMD(STA_REC_UPDATE), true);
+ 	if (!steer && !msta->can_steer) {
+@@ -2254,6 +2298,7 @@
+ 		return ret;
+ 	}
+ 
++	/* The new record steers one stream until this closes the profile. */
+ 	mt7915_mcu_get_steer(dev, msta, !ret && steer);
+ 	msta->steer_missing = steer && !msta->can_steer;
+ 	msta->steer_retry_at = jiffies + HZ;
+@@ -2262,6 +2307,8 @@
+ 		msta->tx_paths_failed = true;
+ 	if (ret || conn_state != CONN_STATE_DISCONNECT)
+ 		mt7915_mcu_set_steer(dev, msta, false);
++	if (ret && steer)
++		mt7915_block_tests(dev, msta, false);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -238,6 +238,17 @@
+ 	s8 gap;
+ };
+ 
++struct mt7915_stream_test {
++	unsigned long at[8]; /* last eight conclusive statuses */
++	u8 next, count;
++	u8 level, max_level; /* thirds of an MCS */
++};
++
++struct mt7915_test_tx {
++	u32 cookie;
++	u8 mode, mcs;
++};
++
+ /* Under dev->mt76.sta_poll_lock. */
+ struct mt7915_streams {
+ 	bool on;
+@@ -269,6 +280,11 @@
+ 	u8 next_gap, n_gaps;
+ 	unsigned long moved;
+ 	struct mt7915_stream_score score[4];
++	struct mt7915_stream_test test[4];
++	unsigned long test_after;
++	u32 tests;
++	u16 data_bits;
++	u8 elp, next_test;
+ };
+ 
+ /* How a frame to a mesh peer is sent (reach.c) */
+@@ -299,6 +315,8 @@
+ struct mt7915_sta {
+ 	struct mt76_wcid wcid; /* must be first */
+ 
++	bool fixed_rate; /* manual debugfs override */
++	bool test_blocked; /* under sta_poll_lock, while steering changes */
+ 	bool can_steer; /* mesh peer with a steering profile */
+ 	u8 steer_profile; /* its number, read after each new record */
+ 	bool steer_missing; /* asked for a profile and got none */
+@@ -852,6 +870,14 @@
+ void mt7915_streams_restart(struct mt7915_dev *dev, struct mt7915_sta *msta);
+ void mt7915_streams_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
+ 			   u32 txs, u32 cookie);
++void mt7915_test_profile(struct mt7915_dev *dev, struct mt7915_sta *msta);
++u32 mt7915_test_speed(const struct mt7915_streams *s, u8 mode);
++bool mt7915_test_select(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			struct mt7915_test_tx *tx, const u8 *max_mcs);
++void mt7915_test_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			u32 cookie, bool acked);
++void mt7915_test_txwi(struct mt7915_sta *msta, __le32 *txwi,
++		       const struct mt7915_test_tx *tx);
+ void mt7915_streams_tick(struct mt7915_phy *phy);
+ void mt7915_align_invalidate(struct mt7915_phy *phy);
+ void mt7915_align_join(struct ieee80211_vif *vif, struct sk_buff *skb);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/reach.c b/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/reach.c
+@@ -68,6 +68,24 @@
+ 	txwi[7] &= ~cpu_to_le32(MT_TXD7_HW_AMSDU);
+ }
+ 
++/* One HE SU attempt on all paths of this band, including in dual. */
++void mt7915_test_txwi(struct mt7915_sta *msta, __le32 *txwi,
++		       const struct mt7915_test_tx *tx)
++{
++	u16 rate = FIELD_PREP(MT_TX_RATE_MODE, MT_PHY_TYPE_HE_SU) |
++		   FIELD_PREP(MT_TX_RATE_NSS, !mt7915_tx_paths_all(tx->mode)) |
++		   FIELD_PREP(MT_TX_RATE_IDX, tx->mcs);
++
++	mt7915_reach_word(txwi, rate, 0);
++	txwi[6] &= ~cpu_to_le32(MT_TXD6_TX_IBF | MT_TXD6_TX_EBF | MT_TXD6_SGI);
++	if (mt7915_tx_paths_steered(tx->mode))
++		txwi[6] |= cpu_to_le32(MT_TXD6_TX_EBF);
++	le32p_replace_bits(&txwi[6], 1, MT_TXD6_HELTF);
++	le32p_replace_bits(&txwi[7], 24 + msta->vif->phy->mt76->band_idx,
++			   MT_TXD7_SPE_IDX);
++	le32p_replace_bits(&txwi[3], 1, MT_TXD3_REM_TX_COUNT);
++}
++
+ /* Any frame the core has given a fixed rate, on a band at half clock */
+ void mt7915_reach_fixed(__le32 *txwi, int len)
+ {
+@@ -264,6 +282,7 @@
+ 			 */
+ 			if (!test_and_set_bit(5, &msta->wcid.ampdu_state))
+ 				r->refused |= BIT(5);
++			memset(msta->streams.test, 0, sizeof(msta->streams.test));
+ 			WRITE_ONCE(r->on, true);
+ 			/* A late WATCH ACK cannot earn more tries. */
+ 			r->misses = 0;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/streams.c b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/streams.c
+@@ -50,6 +50,7 @@
+ 	WRITE_ONCE(s->on, false);
+ 	memset_startat(s, 0, two);
+ 	s->last = jiffies - HZ;
++	s->test_after = jiffies;
+ 	msta->streams_reset = false;
+ 	msta->streams_backoff = 0;
+ 	msta->streams_retry = false;
+@@ -93,6 +94,7 @@
+ 		s->rising = 0;
+ 	}
+ 	s->last = now;
++	s->data_bits = bits;
+ 	s->clock++;
+ 	if (s->rest)
+ 		s->rest--;
+@@ -203,13 +205,188 @@
+ 	s->hold = 0;
+ }
+ 
++#define STREAMS_TEST_AGE	(60 * HZ)
++#define STREAMS_TEST_REST	(10 * HZ)
++#define STREAMS_LONG_WAIT	(32 * STREAMS_HZ)
++
++/* The low two bits of the test cookie select a method, in debugfs order. */
++static const u8 test_modes[] = {
++	MT7915_TX_PATHS_FULL, MT7915_TX_PATHS_STEER2,
++	MT7915_TX_PATHS_JOINT, MT7915_TX_PATHS_STEER
++};
++
++/* A repeated refusal must still let full and joint gather samples. */
++void mt7915_test_profile(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	struct mt7915_streams *s = &msta->streams;
++	int i;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	msta->power.generation++;
++	for (i = 0; i < ARRAY_SIZE(test_modes); i++)
++		if (mt7915_tx_paths_steered(test_modes[i]))
++			memset(&s->test[i], 0, sizeof(s->test[i]));
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++}
++
++static int mt7915_test_index(u8 mode)
++{
++	int i;
++
++	for (i = 1; i < ARRAY_SIZE(test_modes); i++)
++		if (test_modes[i] == mode)
++			return i;
++	return 0; /* full or dual */
++}
++
++/* Units as for stream_rate, with four fractional bits. */
++u32 mt7915_test_speed(const struct mt7915_streams *s, u8 mode)
++{
++	const struct mt7915_stream_test *t = &s->test[mt7915_test_index(mode)];
++	int mcs = t->level / 3, frac = t->level % 3;
++	u32 bits;
++
++	if (t->count < ARRAY_SIZE(t->at) ||
++	    time_after(jiffies, t->at[t->next] + STREAMS_TEST_AGE))
++		return 0;
++
++	bits = mt7915_streams_bits[mcs] * (3 - frac);
++	if (frac)
++		bits += mt7915_streams_bits[mcs + 1] * frac;
++	return bits * (mt7915_tx_paths_all(mode) ? 16 : 32) / 3;
++}
++
++/* Seed both stream counts at the last data throughput, rounded to an
++ * available rate. A new link starts at MCS 4 (two) or 7 (one).
++ */
++static u8 mt7915_test_seed(u16 bits, bool one)
++{
++	int i;
++
++	if (!bits)
++		return one ? 7 : 4;
++	if (!one)
++		bits /= 2;
++	for (i = 0; i < ARRAY_SIZE(mt7915_streams_bits) - 1; i++)
++		if (bits <= (mt7915_streams_bits[i] +
++			     mt7915_streams_bits[i + 1]) * 8)
++			break;
++	return i;
++}
++
++/* Called only for a local ELP probe. No locks leave this function held.
++ * Return true also for the fourth frame, which gets ordinary rate control
++ * but is no evidence of user traffic.
++ */
++bool mt7915_test_select(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			struct mt7915_test_tx *tx, const u8 *max_mcs)
++{
++	struct mt7915_phy *phy = msta->vif->phy;
++	struct mt7915_streams *s = &msta->streams;
++	struct mt7915_stream_test *t;
++	bool eligible = false, one;
++	u8 i;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	if (!s->on || msta->reach.on || msta->test_blocked || msta->fixed_rate ||
++	    READ_ONCE(msta->tx_paths_manual) || READ_ONCE(msta->tx_paths_failed) ||
++	    READ_ONCE(msta->streams_reset) || s->epoch != READ_ONCE(phy->streams_epoch) ||
++	    READ_ONCE(phy->align.mode) != MT7915_ALIGN_AUTO ||
++	    READ_ONCE(phy->align.apart))
++		goto out;
++
++	eligible = true;
++	if (!(++s->elp & 3))
++		goto out;
++	do {
++		i = s->next_test++ & 3;
++	} while (!READ_ONCE(msta->can_steer) && mt7915_tx_paths_steered(test_modes[i]));
++
++	t = &s->test[i];
++	tx->mode = test_modes[i];
++	one = mt7915_tx_paths_all(tx->mode);
++	if (!t->count || time_after(jiffies, t->at[(t->next - 1) & 7] +
++				    STREAMS_TEST_AGE)) {
++		t->count = 0;
++		t->level = 3 * mt7915_test_seed(s->data_bits, one);
++	}
++	t->max_level = 3 * max_mcs[!one];
++	t->level = min(t->level, t->max_level);
++	tx->mcs = t->level / 3;
++	tx->cookie = (msta->power.generation << 2) | i;
++out:
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++	return eligible;
++}
++
++void mt7915_test_status(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			u32 cookie, bool acked)
++{
++	struct mt7915_streams *s = &msta->streams;
++	struct mt7915_stream_test *t = &s->test[cookie & 3];
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	if (s->on && !msta->reach.on && !msta->test_blocked &&
++	    !msta->fixed_rate && !READ_ONCE(msta->tx_paths_manual) &&
++	    (cookie >> 2) == (msta->power.generation & GENMASK(29, 0)) &&
++	    s->epoch == READ_ONCE(msta->vif->phy->streams_epoch)) {
++		t->level = acked ? min_t(int, t->level + 1, t->max_level) :
++				    max_t(int, t->level - 3, 0);
++		t->at[t->next++] = jiffies;
++		t->next %= ARRAY_SIZE(t->at);
++		if (t->count < ARRAY_SIZE(t->at))
++			t->count++;
++		s->tests++;
++	}
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++}
++
++static bool mt7915_test_leads(u8 mode, u32 rate, u8 from, u32 old)
++{
++	if (!old)
++		return false;
++	if (mt7915_tx_paths_all(mode) && !mt7915_tx_paths_all(from))
++		return rate * 10 > old * 11;
++	return rate * 8 > old * 9;
++}
++
++static u8 mt7915_test_idle(struct mt7915_streams *s, u8 mode, bool steer)
++{
++	u32 old = mt7915_test_speed(s, mode), best = old;
++	u8 want = mode;
++	int i;
++
++	if (!old || time_before(jiffies, s->test_after))
++		return mode;
++	for (i = 0; i < ARRAY_SIZE(test_modes); i++) {
++		u8 m = test_modes[i];
++		u32 rate = mt7915_test_speed(s, m);
++
++		if ((!steer && mt7915_tx_paths_steered(m)) || rate <= best ||
++		    !mt7915_test_leads(m, rate, mode, old))
++			continue;
++		best = rate;
++		want = m;
++	}
++	if (want == mode)
++		return mode;
++
++	s->test_after = jiffies + STREAMS_TEST_REST;
++	s->trial = false;
++	s->changes++;
++	s->revisit = false;
++	s->other = 0;
++	mt7915_streams_wake(s);
++	return want == MT7915_TX_PATHS_FULL ? s->two : want;
++}
++
+ /* Try new methods first, then add five rate units per second of traffic. */
+ static u8 mt7915_streams_pick(struct mt7915_streams *s, u8 mode, bool steer)
+ {
+ 	u8 modes[] = { s->two, MT7915_TX_PATHS_STEER2,
+ 		       MT7915_TX_PATHS_JOINT, MT7915_TX_PATHS_STEER };
+ 	u8 want = mode;
+-	u32 best = 0;
++	u32 best = 0, old = mt7915_test_speed(s, mode);
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(modes); i++) {
+@@ -217,12 +394,21 @@
+ 		struct mt7915_stream_score *p = mt7915_streams_score(s, m);
+ 		bool cheap = mt7915_tx_paths_same_rates(mode, m);
+ 		u32 age = s->clock - p->at;
++		u32 rate = mt7915_test_speed(s, m);
++		bool leads = old && rate > old;
+ 		u32 value;
+ 
+ 		if (m == mode || (mt7915_tx_paths_steered(m) && !steer))
+ 			continue;
++		/* Charge a distant challenger its longest wait just once.
++		 * A deadline that has run out must allow a real trial.
++		 */
++		if (rate && rate * 3 < old * 2 && p->wait < STREAMS_LONG_WAIT) {
++			p->wait = STREAMS_LONG_WAIT;
++			p->retry = s->clock + p->wait;
++		}
+ 		if (mt7915_tx_paths_all(m)) {
+-			if (!mt7915_tx_paths_all(mode) && s->one_wait)
++			if (!mt7915_tx_paths_all(mode) && s->one_wait && !leads)
+ 				continue;
+ 			/* One tops out at 100. */
+ 			if (s->mean >= (cheap ? STREAMS_HIGH : 100 * 16))
+@@ -247,6 +433,9 @@
+ 			value = BIT(17) + p->won;
+ 		else if (s->revisit && cheap)
+ 			value += BIT(16);
++		/* Data still decides the trial. A lead needs no margin here. */
++		if (leads)
++			value = BIT(18) + rate;
+ 		if (value > best) {
+ 			best = value;
+ 			want = m;
+@@ -275,7 +464,7 @@
+ static void mt7915_streams_lost(struct mt7915_streams *s,
+ 				struct mt7915_stream_score *p, bool far)
+ {
+-	u16 limit = far ? 32 * STREAMS_HZ : STREAMS_REST;
++	u16 limit = far ? STREAMS_LONG_WAIT : STREAMS_REST;
+ 
+ 	p->wait = min_t(int, p->wait ? 2 * p->wait : 2 * STREAMS_HZ, limit);
+ 	p->retry = s->clock + p->wait;
+@@ -341,6 +530,12 @@
+ 	bool fresh = !time_after(jiffies, s->last + STREAMS_FRESH);
+ 	u8 want;
+ 
++	if (!busy && time_after_eq(jiffies, s->last + 2 * HZ)) {
++		want = mt7915_test_idle(s, mode, steer);
++		if (want != mode || !s->trial)
++			return want;
++	}
++
+ 	if (s->trial) {
+ 		bool done = s->clock - s->start >= STREAMS_LIMIT ||
+ 			    time_after_eq(jiffies, s->deadline);
+@@ -524,6 +719,8 @@
+ 		s->revisit = false;
+ 		s->signal = 0;
+ 		memset(s->score, 0, sizeof(s->score));
++		memset(s->test, 0, sizeof(s->test));
++		s->data_bits = 0;
+ 		mt7915_streams_wake(s);
+ 		msta->streams_reset = false;
+ 	} else if (READ_ONCE(msta->reach.on)) {

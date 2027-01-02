@@ -30,7 +30,11 @@ callbacks = r'''
 #define FIELD_GET(mask,v) le32_get_bits(v,mask)
 #define MT_TXS0_QUEUE_TIMEOUT BIT(18)
 #define mt7915_fill_txs mt76_connac2_mac_fill_txs
-struct mt7915_sta;
+struct mt7915_vif { struct mt7915_phy *phy; };
+struct mt7915_sta { struct mt76_wcid wcid; struct mt7915_vif *vif; };
+static bool mt7915_align_ready(struct mt7915_phy *phy) { assert(false); }
+static void mt7915_test_status(struct mt7915_dev *dev, struct mt7915_sta *sta,
+                               u32 generation, bool ack) { assert(false); }
 static void mt7915_reach_status(struct mt7915_dev *dev, struct mt7915_sta *sta, u8 how,
                                 bool ack, u32 generation) { assert(false); }
 static void mt7915_streams_status(struct mt7915_dev *dev, struct mt7915_sta *sta, u32 status,

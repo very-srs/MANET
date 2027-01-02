@@ -1083,6 +1083,8 @@ deadline survives daemon restarts and cannot be renewed by duplicate events.
 The daemon verifies the live frequency before saving a successful fallback.
 Failed or expired CSA uses interface-down recovery
 and a full supplicant restart with the safe fallback configuration.
+A radio that arrives without a working main detector, for example because its
+card restarted during the move, leaves the same way and takes the mesh along.
 Peers can follow CSA or the
 authenticated report over any surviving mesh path. Radar starts a 30-minute
 DFS cooldown. Peer loss alone never triggers this fallback.
@@ -1097,7 +1099,8 @@ unmanaged meshes retain native radar evacuation.
 
 The guardian survives manager stops and config applies. It reports readiness
 after subscribing and checking the startup latch. Its stop/failure hook fences
-DFS meshes before stopping their supplicants. Tools updates use the staged,
+DFS meshes before stopping their supplicants. A restarted guardian resumes
+them on the saved non-DFS fallback. Tools updates use the staged,
 standalone safety helper before replacing files and recheck after quiescing
 config producers. They restart the guardian before resuming saved non-DFS
 fallbacks, and require its readiness before committing the version. Failed

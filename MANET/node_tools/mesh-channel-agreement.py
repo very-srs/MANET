@@ -504,6 +504,11 @@ def watch_background_radar(path=None):
             if starting:
                 dfs_safety.notify_ready()
                 starting = False
+                try:
+                    # Stopping this service on a DFS channel stopped the mesh.
+                    dfs_safety.resume_dfs(guardian=True)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    print('DFS mesh not resumed: ' + str(exc), file=sys.stderr, flush=True)
             changes = events.wait()
 
 
@@ -1087,13 +1092,33 @@ class Runtime:
             raise ValueError('radar event does not match the armed DFS plan')
         if plan_id in self.state.get('dfs_aborted_plans', []):
             return
-        vacated = self.vacate_dfs(plan)
+        self.report_dfs_exit(plan, self.vacate_dfs(plan))
+
+    def abandon_dfs(self, plan):
+        """Leave a DFS channel this node reached without a working detector.
+
+        A card reset or radar during the move takes the clearance away. The
+        node then may not send, and nothing else would end that. It leaves
+        like after radar: the whole mesh takes the agreed fallback.
+        """
+        if protocol.digest(plan) in self.state.get('dfs_aborted_plans', []):
+            return
+        try:
+            vacated = self.vacate_dfs(plan, check_current=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # A restarting card answers late. The kernel keeps it silent
+            # without a clearance, and the next pass repeats the exit.
+            vacated = True
+        self.report_dfs_exit(plan, vacated)
+
+    def report_dfs_exit(self, plan, vacated):
+        """Hand a local exit to the agreement and announce it to the mesh."""
         abort = protocol.dfs_abort(plan, self.own, 'radar')
         # The block-TX request precedes this atomic event and publication.
         # Persistence lets agreement processing survive contention or restart.
         try:
             private_json_write(self.run_dir / 'manet-dfs-radar.json',
-                               dict(plan=plan_id, abort=abort,
+                               dict(plan=protocol.digest(plan), abort=abort,
                                     vacated=vacated, boot=self.boot))
         finally:
             self.publish_dfs_abort(abort)
@@ -1101,7 +1126,10 @@ class Runtime:
 
     def radar_fallback(self, plan):
         """Retune 5 GHz to the agreed non-DFS fallback, or leave it down."""
-        iface, path, _ = self.interfaces()['5']
+        interface = self.interfaces().get('5')
+        if not interface:
+            return  # The band left the mesh meanwhile. Nothing to move.
+        iface, path, _ = interface
         frequency = plan['dfs']['fallback']['5']
         csa = read_json(self.run_dir / 'manet-dfs-csa.json')
         deadlines = []
@@ -1565,7 +1593,12 @@ class Runtime:
 
         busy = set()
         for iface, freq in changes:
-            command(['iw', 'dev', iface, 'set', 'bitrates'], timeout=2)
+            try:
+                command(['iw', 'dev', iface, 'set', 'bitrates'], timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                if freq not in protocol.DFS_CHANNELS:
+                    raise
+                # Peers can still take this node along. Verify it below.
             try:
                 if freq in protocol.DFS_CHANNELS:
                     hotspot = mesh_hotspot(iface, self.run_dir)
@@ -1602,7 +1635,11 @@ class Runtime:
         for iface, freq in changes:
             def landed():
                 """Match the target MHz in this interface's iw readback."""
-                return bool(re.search(r'channel.*\(' + str(freq) + r' MHz\)', command(['iw', 'dev', iface, 'info'], timeout=2)))
+                try:
+                    info = command(['iw', 'dev', iface, 'info'], timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    return False  # A card in a reset answers late. Ask again.
+                return bool(re.search(r'channel.*\(' + str(freq) + r' MHz\)', info))
             # Allow 20 reads with 0.5 s sleeps, then restart and repeat once.
             # Command time adds to the 10 s sleep budget of each attempt set.
             reads = 20
@@ -1620,7 +1657,7 @@ class Runtime:
                 time.sleep(.5)
             if not reads and not landed():
                 if freq in protocol.DFS_CHANNELS:
-                    command(['ip', 'link', 'set', 'dev', iface, 'down'], timeout=2)
+                    self.abandon_dfs(plan)
                     raise ValueError('DFS CSA failed to land')
                 from manet_ap_mesh import pause_mesh_ap
                 pause_mesh_ap(iface)
@@ -1647,7 +1684,7 @@ class Runtime:
                     pass
                 time.sleep(.1)
             if not verified:
-                command(['ip', 'link', 'set', 'dev', interfaces['5'][0], 'down'], timeout=2)
+                self.abandon_dfs(plan)
                 raise ValueError('DFS CSA lacks the agreed main detector token')
             self.store_dfs_contract(plan, interfaces['5'][0], operating=True)
             hotspot = mesh_hotspot(interfaces['5'][0], self.run_dir)

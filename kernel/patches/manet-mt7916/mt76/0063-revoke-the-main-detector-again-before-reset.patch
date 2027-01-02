@@ -1,0 +1,27 @@
+Revoke the main detector again before reset
+
+The channel switch can finish taking a clearance from the background
+detector just as recovery stops the main detector. The background abort
+then preserves the clearance for an owner about to go away.
+
+Stop both bands' claims again with the channel setter excluded and the
+background token revoked. Do this before full and L1 recovery diverge.
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -2120,6 +2120,14 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 	if (!rdd2 && dev->rdd2_phy)
+ 		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
+ 	mt7915_hold_stop(dev);
++
++	/* A transfer under this mutex could publish main ownership
++	 * between the first stop and the abort. The token is dead now.
++	 */
++	cfg80211_hold_main_stop_v3(dev->mt76.phy.hw->wiphy);
++	if (ext_phy)
++		cfg80211_hold_main_stop_v3(ext_phy->hw->wiphy);
++
+ 	if (mt7915_bg_scan_reset(dev))
+ 		mt7915_request_full_reset(dev);
+ 	mutex_unlock(&dev->mt76.mutex);
